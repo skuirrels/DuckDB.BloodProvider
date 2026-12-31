@@ -1,0 +1,8 @@
+Package {
+    name: "duckdb.driver"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "duckdb.sys", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

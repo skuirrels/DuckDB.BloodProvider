@@ -1,0 +1,152 @@
+namespace duckdb.driver
+
+// Linear typestate Transaction owning its Connection exclusively for the duration of the tx.
+// Prevents:
+//  - forgetting to commit/rollback (linear type enforced at compile time)
+//  - accidental nested transactions (DuckDB has no savepoints)
+//  - DuckDB's silent rollback-on-COMMIT after an earlier statement failure
+pub linear struct Transaction {
+    priv conn: Connection
+    priv aborted: bool
+}
+
+pub fn Transaction.begin(move conn: Connection) -> Transaction needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let res = raw_query(conn.raw_handle(), "BEGIN TRANSACTION") catch { e => {
+        conn.close()
+        fail e
+    } }
+    duckdb.sys.DuckDbApi.destroy_result(mut res)
+    Transaction { conn: move conn, aborted: false }
+}
+
+pub fn Transaction.is_aborted(tx: Transaction) -> bool {
+    tx.aborted
+}
+
+pub fn Transaction.raw_connection_handle(tx: Transaction) -> u64 {
+    tx.conn.raw_handle()
+}
+
+pub fn Transaction.execute(mut tx: Transaction, sql: str) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let res = raw_query(tx.conn.raw_handle(), sql) catch { e => {
+        tx.aborted = true
+        fail e
+    } }
+    defer duckdb.sys.DuckDbApi.destroy_result(mut res)
+    duckdb.sys.DuckDbApi.rows_changed(mut res)
+}
+
+pub fn Transaction.query(mut tx: Transaction, sql: str) -> QueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let res = raw_query(tx.conn.raw_handle(), sql) catch { e => {
+        tx.aborted = true
+        fail e
+    } }
+    QueryResult.from_native(move res)
+}
+
+pub fn Transaction.query_scalar(mut tx: Transaction, sql: str) -> DuckDbValue needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let qr = tx.query(sql)?
+    defer qr.close()
+    if qr.next_row() {
+        qr.get_value(0)?
+    } else {
+        DuckDbValue.Null
+    }
+}
+
+pub fn Transaction.prepare(mut tx: Transaction, sql: str) -> PreparedStatement needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    PreparedStatement.prepare_raw(tx.conn.raw_handle(), sql) catch { e => {
+        tx.aborted = true
+        fail e
+    } }
+}
+
+pub fn Transaction.create_appender(mut tx: Transaction, table: str) -> Appender needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    Appender.create_ext_raw(tx.conn.raw_handle(), .None, .None, table) catch { e => {
+        tx.aborted = true
+        fail e
+    } }
+}
+
+pub fn Transaction.create_appender_ext(
+    mut tx: Transaction,
+    catalog: Option<str>,
+    schema: Option<str>,
+    table: str,
+) -> Appender needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    Appender.create_ext_raw(tx.conn.raw_handle(), catalog, schema, table) catch { e => {
+        tx.aborted = true
+        fail e
+    } }
+}
+
+pub fn Transaction.mark_aborted(mut tx: Transaction) {
+    tx.aborted = true
+}
+
+// Commit the transaction, returning the underlying Connection on success.
+// If an earlier statement failed and aborted the transaction, rolls back cleanly
+// and fails with DuckDbErrorKind.TransactionAborted (never silently committing a rollback).
+pub fn Transaction.commit(move tx: Transaction) -> Connection needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let Transaction { conn, aborted } = move tx
+    if aborted {
+        let rb = try raw_query(conn.raw_handle(), "ROLLBACK")
+        if rb is .Ok(r) {
+            let res = r
+            duckdb.sys.DuckDbApi.destroy_result(mut res)
+        }
+        conn.close()
+        fail DuckDbError.transaction_aborted()
+    }
+    let res = raw_query(conn.raw_handle(), "COMMIT") catch { e => {
+        conn.close()
+        fail e
+    } }
+    duckdb.sys.DuckDbApi.destroy_result(mut res)
+    conn
+}
+
+// Commit returning the Connection even on error, so callers in retry loops can reuse the connection.
+pub fn Transaction.try_commit(move tx: Transaction) -> (Connection, Option<DuckDbError>) needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    let Transaction { conn, aborted } = move tx
+    if aborted {
+        let rb = try raw_query(conn.raw_handle(), "ROLLBACK")
+        if rb is .Ok(r) {
+            let res = r
+            duckdb.sys.DuckDbApi.destroy_result(mut res)
+        }
+        return (move conn, .Some(DuckDbError.transaction_aborted()))
+    }
+    match try raw_query(conn.raw_handle(), "COMMIT") {
+        .Ok(r) => {
+            let res = r
+            duckdb.sys.DuckDbApi.destroy_result(mut res)
+            (move conn, .None)
+        },
+        .Err(e) => {
+            let rb = try raw_query(conn.raw_handle(), "ROLLBACK")
+            if rb is .Ok(r) {
+                let res = r
+                duckdb.sys.DuckDbApi.destroy_result(mut res)
+            }
+            (move conn, .Some(move e))
+        },
+    }
+}
+
+// Roll back the transaction and return the underlying Connection cleanly.
+pub fn Transaction.rollback(move tx: Transaction) -> Connection needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    let Transaction { conn, .. } = move tx
+    let rb = try raw_query(conn.raw_handle(), "ROLLBACK")
+    if rb is .Ok(r) {
+        let res = r
+        duckdb.sys.DuckDbApi.destroy_result(mut res)
+    }
+    conn
+}
+
+// Roll back and close connection in errdefer cleanup paths.
+pub fn Transaction.abort_and_close(move tx: Transaction) needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    let conn = tx.rollback()
+    conn.close()
+}

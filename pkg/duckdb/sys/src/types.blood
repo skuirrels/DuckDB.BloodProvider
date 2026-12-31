@@ -1,0 +1,372 @@
+namespace duckdb.sys
+
+// DuckDB C API state return code (0 = DuckDBSuccess, 1 = DuckDBError)
+pub const DUCKDB_SUCCESS: i32 = 0
+pub const DUCKDB_ERROR: i32 = 1
+
+// DUCKDB_TYPE enum constants matching duckdb.h exactly
+pub const TYPE_INVALID: u32 = 0
+pub const TYPE_BOOLEAN: u32 = 1
+pub const TYPE_TINYINT: u32 = 2
+pub const TYPE_SMALLINT: u32 = 3
+pub const TYPE_INTEGER: u32 = 4
+pub const TYPE_BIGINT: u32 = 5
+pub const TYPE_UTINYINT: u32 = 6
+pub const TYPE_USMALLINT: u32 = 7
+pub const TYPE_UINTEGER: u32 = 8
+pub const TYPE_UBIGINT: u32 = 9
+pub const TYPE_FLOAT: u32 = 10
+pub const TYPE_DOUBLE: u32 = 11
+pub const TYPE_TIMESTAMP: u32 = 12
+pub const TYPE_DATE: u32 = 13
+pub const TYPE_TIME: u32 = 14
+pub const TYPE_INTERVAL: u32 = 15
+pub const TYPE_HUGEINT: u32 = 16
+pub const TYPE_VARCHAR: u32 = 17
+pub const TYPE_BLOB: u32 = 18
+pub const TYPE_DECIMAL: u32 = 19
+pub const TYPE_TIMESTAMP_S: u32 = 20
+pub const TYPE_TIMESTAMP_MS: u32 = 21
+pub const TYPE_TIMESTAMP_NS: u32 = 22
+pub const TYPE_ENUM: u32 = 23
+pub const TYPE_LIST: u32 = 24
+pub const TYPE_STRUCT: u32 = 25
+pub const TYPE_MAP: u32 = 26
+pub const TYPE_UUID: u32 = 27
+pub const TYPE_UNION: u32 = 28
+pub const TYPE_BIT: u32 = 29
+pub const TYPE_TIME_TZ: u32 = 30
+pub const TYPE_TIMESTAMP_TZ: u32 = 31
+pub const TYPE_UHUGEINT: u32 = 32
+pub const TYPE_ARRAY: u32 = 33
+pub const TYPE_ANY: u32 = 34
+pub const TYPE_BIGNUM: u32 = 35
+pub const TYPE_SQLNULL: u32 = 36
+pub const TYPE_STRING_LITERAL: u32 = 37
+pub const TYPE_INTEGER_LITERAL: u32 = 38
+pub const TYPE_TIME_NS: u32 = 39
+pub const TYPE_GEOMETRY: u32 = 40
+pub const TYPE_VARIANT: u32 = 41
+pub const TYPE_TIMESTAMP_TZ_NS: u32 = 42
+
+// duckdb_pending_state
+pub const PENDING_RESULT_READY: u32 = 0
+pub const PENDING_RESULT_NOT_READY: u32 = 1
+pub const PENDING_ERROR: u32 = 2
+pub const PENDING_NO_TASKS_AVAILABLE: u32 = 3
+
+// duckdb_result_type
+pub const RESULT_TYPE_INVALID: u32 = 0
+pub const RESULT_TYPE_CHANGED_ROWS: u32 = 1
+pub const RESULT_TYPE_NOTHING: u32 = 2
+pub const RESULT_TYPE_QUERY_RESULT: u32 = 3
+
+// duckdb_statement_type
+pub const STMT_INVALID: u32 = 0
+pub const STMT_SELECT: u32 = 1
+pub const STMT_INSERT: u32 = 2
+pub const STMT_UPDATE: u32 = 3
+pub const STMT_EXPLAIN: u32 = 4
+pub const STMT_DELETE: u32 = 5
+pub const STMT_PREPARE: u32 = 6
+pub const STMT_CREATE: u32 = 7
+pub const STMT_EXECUTE: u32 = 8
+pub const STMT_ALTER: u32 = 9
+pub const STMT_TRANSACTION: u32 = 10
+pub const STMT_COPY: u32 = 11
+pub const STMT_ANALYZE: u32 = 12
+pub const STMT_VARIABLE_SET: u32 = 13
+pub const STMT_CREATE_FUNC: u32 = 14
+pub const STMT_DROP: u32 = 15
+pub const STMT_EXPORT: u32 = 16
+pub const STMT_PRAGMA: u32 = 17
+pub const STMT_VACUUM: u32 = 18
+pub const STMT_CALL: u32 = 19
+pub const STMT_SET: u32 = 20
+pub const STMT_LOAD: u32 = 21
+pub const STMT_RELATION: u32 = 22
+pub const STMT_EXTENSION: u32 = 23
+pub const STMT_LOGICAL_PLAN: u32 = 24
+pub const STMT_ATTACH: u32 = 25
+pub const STMT_DETACH: u32 = 26
+pub const STMT_MULTI: u32 = 27
+pub const STMT_COPY_DATABASE: u32 = 28
+pub const STMT_UPDATE_EXTENSIONS: u32 = 29
+pub const STMT_MERGE_INTO: u32 = 30
+
+// duckdb_error_type
+pub const ERR_INVALID: u32 = 0
+pub const ERR_OUT_OF_RANGE: u32 = 1
+pub const ERR_CONVERSION: u32 = 2
+pub const ERR_UNKNOWN_TYPE: u32 = 3
+pub const ERR_DECIMAL: u32 = 4
+pub const ERR_MISMATCH_TYPE: u32 = 5
+pub const ERR_DIVIDE_BY_ZERO: u32 = 6
+pub const ERR_OBJECT_SIZE: u32 = 7
+pub const ERR_INVALID_TYPE: u32 = 8
+pub const ERR_SERIALIZATION: u32 = 9
+pub const ERR_TRANSACTION: u32 = 10
+pub const ERR_NOT_IMPLEMENTED: u32 = 11
+pub const ERR_EXPRESSION: u32 = 12
+pub const ERR_CATALOG: u32 = 13
+pub const ERR_PARSER: u32 = 14
+pub const ERR_PLANNER: u32 = 15
+pub const ERR_SCHEDULER: u32 = 16
+pub const ERR_EXECUTOR: u32 = 17
+pub const ERR_CONSTRAINT: u32 = 18
+pub const ERR_INDEX: u32 = 19
+pub const ERR_STAT: u32 = 20
+pub const ERR_CONNECTION: u32 = 21
+pub const ERR_SYNTAX: u32 = 22
+pub const ERR_SETTINGS: u32 = 23
+pub const ERR_BINDER: u32 = 24
+pub const ERR_NETWORK: u32 = 25
+pub const ERR_OPTIMIZER: u32 = 26
+pub const ERR_NULL_POINTER: u32 = 27
+pub const ERR_IO: u32 = 28
+pub const ERR_INTERRUPT: u32 = 29
+pub const ERR_FATAL: u32 = 30
+pub const ERR_INTERNAL: u32 = 31
+pub const ERR_INVALID_INPUT: u32 = 32
+pub const ERR_OUT_OF_MEMORY: u32 = 33
+pub const ERR_PERMISSION: u32 = 34
+pub const ERR_PARAMETER_NOT_RESOLVED: u32 = 35
+pub const ERR_PARAMETER_NOT_ALLOWED: u32 = 36
+pub const ERR_DEPENDENCY: u32 = 37
+pub const ERR_HTTP: u32 = 38
+pub const ERR_MISSING_EXTENSION: u32 = 39
+pub const ERR_AUTOLOAD: u32 = 40
+pub const ERR_SEQUENCE: u32 = 41
+pub const ERR_INVALID_CONFIGURATION: u32 = 42
+pub const ERR_DATA_CORRUPTION: u32 = 43
+pub const ERR_RESOURCE_IN_USE: u32 = 44
+
+// C ABI Value Structs (verified against duckdb.h)
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbDate {
+    pub days: i32
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbDateStruct {
+    pub year: i32
+    pub month: i8
+    pub day: i8
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbTime {
+    pub micros: i64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbTimeStruct {
+    pub hour: i8
+    pub min: i8
+    pub sec: i8
+    pub micros: i32
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbTimeNs {
+    pub nanos: i64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbTimeTz {
+    pub bits: u64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbTimeTzStruct {
+    pub time: DuckDbTimeStruct
+    pub offset: i32
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbTimestamp {
+    pub micros: i64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbTimestampStruct {
+    pub date: DuckDbDateStruct
+    pub time: DuckDbTimeStruct
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbTimestampS {
+    pub seconds: i64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbTimestampMs {
+    pub millis: i64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbTimestampNs {
+    pub nanos: i64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbInterval {
+    pub months: i32
+    pub days: i32
+    pub micros: i64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbHugeInt {
+    pub lower: u64
+    pub upper: i64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbUHugeInt {
+    pub lower: u64
+    pub upper: u64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbDecimal {
+    pub width: u8
+    pub scale: u8
+    pub value: DuckDbHugeInt
+}
+
+@repr(C)
+@derive(Copy, Show)
+pub struct DuckDbQueryProgress {
+    pub percentage: f64
+    pub rows_processed: u64
+    pub total_rows_to_process: u64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbListEntry {
+    pub offset: u64
+    pub length: u64
+}
+
+// 16-byte DuckDB string_t representation:
+//   len <= 12: bytes [0..4] in prefix, bytes [4..12] in little-endian bytes of ptr_or_tail
+//   len >  12: ptr_or_tail holds raw const char* address
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbStringT {
+    pub len: u32
+    pub prefix: [u8; 4]
+    pub ptr_or_tail: u64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbString {
+    pub data: u64
+    pub size: u64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbBlob {
+    pub data: u64
+    pub size: u64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbBit {
+    pub data: u64
+    pub size: u64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbBignum {
+    pub data: u64
+    pub size: u64
+    pub is_negative: bool
+}
+
+// 48-byte duckdb_result struct
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct DuckDbResult {
+    pub deprecated_column_count: u64
+    pub deprecated_row_count: u64
+    pub deprecated_rows_changed: u64
+    pub deprecated_columns: u64
+    pub deprecated_error_message: u64
+    pub internal_data: u64
+}
+
+pub fn DuckDbResult.zero() -> DuckDbResult {
+    DuckDbResult {
+        deprecated_column_count: 0
+        deprecated_row_count: 0
+        deprecated_rows_changed: 0
+        deprecated_columns: 0
+        deprecated_error_message: 0
+        internal_data: 0
+    }
+}
+
+// Apache Arrow C Data Interface structs (ABI-compatible with arrow.apache.org/docs/format/CDataInterface.html)
+
+@repr(C)
+@derive(Eq, Show)
+pub struct ArrowSchema {
+    pub format: u64
+    pub name: u64
+    pub metadata: u64
+    pub flags: i64
+    pub n_children: i64
+    pub children: u64
+    pub dictionary: u64
+    pub release: u64
+    pub private_data: u64
+}
+
+@repr(C)
+@derive(Eq, Show)
+pub struct ArrowArray {
+    pub length: i64
+    pub null_count: i64
+    pub offset: i64
+    pub n_buffers: i64
+    pub n_children: i64
+    pub buffers: u64
+    pub children: u64
+    pub dictionary: u64
+    pub release: u64
+    pub private_data: u64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct ArrowArrayStream {
+    pub get_schema: u64
+    pub get_next: u64
+    pub get_last_error: u64
+    pub release: u64
+    pub private_data: u64
+}

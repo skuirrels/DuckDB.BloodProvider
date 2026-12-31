@@ -1,0 +1,92 @@
+namespace duckdb.sys
+
+test "ABI layout matches duckdb.h exactly" {
+    assert std.mem.size_of<DuckDbDate>() == 4
+    assert std.mem.align_of<DuckDbDate>() == 4
+    assert std.mem.size_of<DuckDbDateStruct>() == 8
+    assert std.mem.align_of<DuckDbDateStruct>() == 4
+    assert std.mem.size_of<DuckDbTime>() == 8
+    assert std.mem.align_of<DuckDbTime>() == 8
+    assert std.mem.size_of<DuckDbTimeStruct>() == 8
+    assert std.mem.align_of<DuckDbTimeStruct>() == 4
+    assert std.mem.size_of<DuckDbTimeNs>() == 8
+    assert std.mem.align_of<DuckDbTimeNs>() == 8
+    assert std.mem.size_of<DuckDbTimeTz>() == 8
+    assert std.mem.align_of<DuckDbTimeTz>() == 8
+    assert std.mem.size_of<DuckDbTimeTzStruct>() == 12
+    assert std.mem.align_of<DuckDbTimeTzStruct>() == 4
+    assert std.mem.size_of<DuckDbTimestamp>() == 8
+    assert std.mem.align_of<DuckDbTimestamp>() == 8
+    assert std.mem.size_of<DuckDbTimestampStruct>() == 16
+    assert std.mem.align_of<DuckDbTimestampStruct>() == 4
+    assert std.mem.size_of<DuckDbTimestampS>() == 8
+    assert std.mem.size_of<DuckDbTimestampMs>() == 8
+    assert std.mem.size_of<DuckDbTimestampNs>() == 8
+    assert std.mem.size_of<DuckDbInterval>() == 16
+    assert std.mem.align_of<DuckDbInterval>() == 8
+    assert std.mem.size_of<DuckDbHugeInt>() == 16
+    assert std.mem.align_of<DuckDbHugeInt>() == 8
+    assert std.mem.size_of<DuckDbUHugeInt>() == 16
+    assert std.mem.align_of<DuckDbUHugeInt>() == 8
+    assert std.mem.size_of<DuckDbDecimal>() == 24
+    assert std.mem.align_of<DuckDbDecimal>() == 8
+    assert std.mem.size_of<DuckDbQueryProgress>() == 24
+    assert std.mem.align_of<DuckDbQueryProgress>() == 8
+    assert std.mem.size_of<DuckDbListEntry>() == 16
+    assert std.mem.align_of<DuckDbListEntry>() == 8
+    assert std.mem.size_of<DuckDbStringT>() == 16
+    assert std.mem.align_of<DuckDbStringT>() == 8
+    assert std.mem.size_of<DuckDbString>() == 16
+    assert std.mem.size_of<DuckDbBlob>() == 16
+    assert std.mem.size_of<DuckDbBit>() == 16
+    assert std.mem.size_of<DuckDbBignum>() == 24
+    assert std.mem.align_of<DuckDbBignum>() == 8
+    assert std.mem.size_of<DuckDbResult>() == 48
+    assert std.mem.align_of<DuckDbResult>() == 8
+}
+
+test "live FFI: query, fetch_chunk, inline and long string_t decoding" {
+    provide { std.Unsafe, DuckDbApi } {
+        let ver = library_version()?
+        assert ver.starts_with("v")
+
+        let db: u64 = 0
+        assert DuckDbApi.open(.None, mut db) == DUCKDB_SUCCESS
+        defer DuckDbApi.close(mut db)
+
+        let conn: u64 = 0
+        assert DuckDbApi.connect(db, mut conn) == DUCKDB_SUCCESS
+        defer DuckDbApi.disconnect(mut conn)
+
+        let res = DuckDbResult.zero()
+        let sql = c"SELECT 42::BIGINT AS n, 'short'::VARCHAR AS s1, 'this_string_is_definitely_longer_than_12_bytes'::VARCHAR AS s2, NULL::INTEGER AS nul"
+        assert DuckDbApi.query(conn, sql, mut res) == DUCKDB_SUCCESS
+        defer DuckDbApi.destroy_result(mut res)
+
+        assert DuckDbApi.column_count(mut res) == 4
+        assert read_cstr_lossy(DuckDbApi.column_name(mut res, 0)) == "n"
+        assert DuckDbApi.column_type(mut res, 0) == TYPE_BIGINT
+
+        let chunk = DuckDbApi.fetch_chunk(move res)
+        assert chunk != 0
+        defer DuckDbApi.destroy_data_chunk(mut chunk)
+
+        assert DuckDbApi.data_chunk_get_size(chunk) == 1
+
+        let v0 = DuckDbApi.data_chunk_get_vector(chunk, 0)
+        let p0 = std.ffi.Ptr.from_raw<i64>(DuckDbApi.vector_get_data(v0))
+        assert p0.read_at(0) == 42
+
+        let v1 = DuckDbApi.data_chunk_get_vector(chunk, 1)
+        let p1 = std.ffi.Ptr.from_raw<DuckDbStringT>(DuckDbApi.vector_get_data(v1))
+        assert read_string_t_str(p1.read_at(0))? == "short"
+
+        let v2 = DuckDbApi.data_chunk_get_vector(chunk, 2)
+        let p2 = std.ffi.Ptr.from_raw<DuckDbStringT>(DuckDbApi.vector_get_data(v2))
+        assert read_string_t_str(p2.read_at(0))? == "this_string_is_definitely_longer_than_12_bytes"
+
+        let v3 = DuckDbApi.data_chunk_get_vector(chunk, 3)
+        let val3 = DuckDbApi.vector_get_validity(v3)
+        assert !validity_is_valid(val3, 0)
+    }
+}

@@ -1,0 +1,289 @@
+namespace duckdb.driver
+
+// High-throughput linear columnar Appender (mirrors Skuirrels.DuckDB.NET DuckDBAppender).
+// Must be consumed via Appender.close(move appender) so buffers are always flushed & freed.
+pub linear struct Appender {
+    priv raw: u64
+}
+
+pub fn Appender.create_ext_raw(
+    conn_raw: u64,
+    catalog: Option<str>,
+    schema: Option<str>,
+    table: str,
+) -> Appender needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let app: u64 = 0
+    let rc: i32 = duckdb.sys.DUCKDB_ERROR
+    provide { std.mem.Arena } {
+        let ctable = to_cstr(table)?
+        let ccat: Option<std.ffi.CStr> = match catalog {
+            .Some(c) => .Some(to_cstr(c)?),
+            .None => .None,
+        }
+        let csch: Option<std.ffi.CStr> = match schema {
+            .Some(s) => .Some(to_cstr(s)?),
+            .None => .None,
+        }
+        rc = duckdb.sys.DuckDbApi.appender_create_ext(conn_raw, ccat, csch, ctable, mut app)
+    }
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        let msg = if app != 0 {
+            let s = read_appender_error(app)
+            let _ = duckdb.sys.DuckDbApi.appender_destroy(mut app)
+            s
+        } else {
+            "Failed to create DuckDB appender for table '$table'"
+        }
+        fail DuckDbError.new(.Appender, move msg)
+    }
+    Appender { raw: app }
+}
+
+pub fn Appender.column_count(app: Appender) -> u64 needs { duckdb.sys.DuckDbApi } {
+    duckdb.sys.DuckDbApi.appender_column_count(app.raw)
+}
+
+pub fn Appender.column_type(app: Appender, col_idx: u64) -> LogicalType needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    let lt = duckdb.sys.DuckDbApi.appender_column_type(app.raw, col_idx)
+    defer duckdb.sys.DuckDbApi.destroy_logical_type(mut lt)
+    LogicalType.from_native(lt)
+}
+
+pub fn Appender.add_column(mut app: Appender, name: str) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let rc: i32 = duckdb.sys.DUCKDB_ERROR
+    provide { std.mem.Arena } {
+        let cname = to_cstr(name)?
+        rc = duckdb.sys.DuckDbApi.appender_add_column(app.raw, cname)
+    }
+    check_appender(app.raw, rc)?
+}
+
+pub fn Appender.clear_columns(mut app: Appender) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.appender_clear_columns(app.raw))?
+}
+
+pub fn Appender.begin_row(mut app: Appender) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.appender_begin_row(app.raw))?
+}
+
+pub fn Appender.end_row(mut app: Appender) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.appender_end_row(app.raw))?
+}
+
+pub fn Appender.append_default(mut app: Appender) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_default(app.raw))?
+}
+
+pub fn Appender.append_null(mut app: Appender) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_null(app.raw))?
+}
+
+pub fn Appender.append_bool(mut app: Appender, v: bool) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_bool(app.raw, v))?
+}
+
+pub fn Appender.append_i8(mut app: Appender, v: i8) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_int8(app.raw, v))?
+}
+
+pub fn Appender.append_i16(mut app: Appender, v: i16) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_int16(app.raw, v))?
+}
+
+pub fn Appender.append_i32(mut app: Appender, v: i32) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_int32(app.raw, v))?
+}
+
+pub fn Appender.append_i64(mut app: Appender, v: i64) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_int64(app.raw, v))?
+}
+
+pub fn Appender.append_u8(mut app: Appender, v: u8) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_uint8(app.raw, v))?
+}
+
+pub fn Appender.append_u16(mut app: Appender, v: u16) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_uint16(app.raw, v))?
+}
+
+pub fn Appender.append_u32(mut app: Appender, v: u32) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_uint32(app.raw, v))?
+}
+
+pub fn Appender.append_u64(mut app: Appender, v: u64) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_uint64(app.raw, v))?
+}
+
+pub fn Appender.append_hugeint(mut app: Appender, v: HugeInt) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_hugeint(app.raw, move v.to_c()))?
+}
+
+pub fn Appender.append_uhugeint(mut app: Appender, v: UHugeInt) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_uhugeint(app.raw, move v.to_c()))?
+}
+
+pub fn Appender.append_f32(mut app: Appender, v: f32) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_float(app.raw, v))?
+}
+
+pub fn Appender.append_f64(mut app: Appender, v: f64) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_double(app.raw, v))?
+}
+
+pub fn Appender.append_date(mut app: Appender, v: Date) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_date(app.raw, move duckdb.sys.DuckDbDate { days: v.days }))?
+}
+
+pub fn Appender.append_time(mut app: Appender, v: Time) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_time(app.raw, move duckdb.sys.DuckDbTime { micros: v.micros }))?
+}
+
+pub fn Appender.append_timestamp(mut app: Appender, v: Timestamp) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_timestamp(app.raw, move duckdb.sys.DuckDbTimestamp { micros: v.micros }))?
+}
+
+pub fn Appender.append_interval(mut app: Appender, v: Interval) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_interval(app.raw, move duckdb.sys.DuckDbInterval { months: v.months, days: v.days, micros: v.micros }))?
+}
+
+pub fn Appender.append_str(mut app: Appender, s: str) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let bytes: [u8] = s
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_varchar_length(app.raw, bytes, bytes.len()))?
+}
+
+pub fn Appender.append_blob(mut app: Appender, data: [u8]) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.append_blob(app.raw, data, data.len()))?
+}
+
+// Generic value append supporting DECIMAL, UUID, TIMESTAMP_TZ, LIST, ARRAY, STRUCT, MAP, etc.
+pub fn Appender.append_value(mut app: Appender, val: DuckDbValue) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match val {
+        .Null => app.append_null()?,
+        .Bool(v) => app.append_bool(v)?,
+        .Int8(v) => app.append_i8(v)?,
+        .Int16(v) => app.append_i16(v)?,
+        .Int32(v) => app.append_i32(v)?,
+        .Int64(v) => app.append_i64(v)?,
+        .UInt8(v) => app.append_u8(v)?,
+        .UInt16(v) => app.append_u16(v)?,
+        .UInt32(v) => app.append_u32(v)?,
+        .UInt64(v) => app.append_u64(v)?,
+        .HugeInt(v) => app.append_hugeint(v)?,
+        .UHugeInt(v) => app.append_uhugeint(v)?,
+        .Float(v) => app.append_f32(v)?,
+        .Double(v) => app.append_f64(v)?,
+        .Varchar(s) => app.append_str(s)?,
+        .Blob(b) => app.append_blob(b.view_of())?,
+        .Date(v) => app.append_date(v)?,
+        .Time(v) => app.append_time(v)?,
+        .Timestamp(v) => app.append_timestamp(v)?,
+        .Interval(v) => app.append_interval(v)?,
+        _ => {
+            let nv = create_native_value(val)?
+            defer duckdb.sys.DuckDbApi.destroy_value(mut nv)
+            check_appender(app.raw, duckdb.sys.DuckDbApi.append_value(app.raw, nv))?
+        },
+    }
+}
+
+// Callback-based row append (mirrors DuckDB.NET appender.AppendRow(row => ...)).
+pub fn Appender.append_row_with(mut app: Appender, f: (mut Appender) -> () fails E) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError, E } {
+    app.begin_row()?
+    f(mut app)?
+    app.end_row()?
+}
+
+pub fn Appender.flush(mut app: Appender) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.appender_flush(app.raw))?
+}
+
+pub fn Appender.clear(mut app: Appender) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    check_appender(app.raw, duckdb.sys.DuckDbApi.appender_clear(app.raw))?
+}
+
+// Flush, close, and destroy the appender. Fails if flushing/closing encounters a DuckDB error.
+pub fn Appender.close(move app: Appender) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let Appender { raw: h } = move app
+    if h == 0 {
+        return
+    }
+    let rc_close = duckdb.sys.DuckDbApi.appender_close(h)
+    let err_msg = if rc_close != duckdb.sys.DUCKDB_SUCCESS {
+        read_appender_error(h)
+    } else {
+        ""
+    }
+    let rc_destroy = duckdb.sys.DuckDbApi.appender_destroy(mut h)
+    if rc_close != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Appender, move err_msg)
+    }
+    if rc_destroy != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Appender, "Failed to destroy DuckDB appender")
+    }
+}
+
+// Quietly destroy appender in error cleanup paths (e.g. errdefer).
+pub fn Appender.abort(move app: Appender) needs { duckdb.sys.DuckDbApi } {
+    let Appender { raw: h } = move app
+    if h != 0 {
+        let _ = duckdb.sys.DuckDbApi.appender_destroy(mut h)
+    }
+}
+
+// Pure MappedAppender trait (mirrors DuckDB.NET DuckDBMappedAppender).
+// Traits in Blood are strictly pure, so AppenderRow emits column values without FFI needs.
+pub trait AppenderRow {
+    fn encode_row(row: Self, mut out: Vec<DuckDbValue>)
+}
+
+pub fn Appender.append_all<T: AppenderRow>(mut app: Appender, rows: [T]) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let count: u64 = 0
+    let buf: Vec<DuckDbValue> = []
+    for row in rows {
+        buf.clear()
+        AppenderRow.encode_row(row, mut buf)
+        app.begin_row()?
+        for val in buf {
+            app.append_value(val)?
+        }
+        app.end_row()?
+        count = count + 1
+    }
+    count
+}
+
+// Zero-boxing closure-based bulk append (fastest path, no intermediate DuckDbValue allocation).
+pub fn Appender.append_all_with<T>(
+    mut app: Appender,
+    rows: [T],
+    f: (T, mut Appender) -> () fails E,
+) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError, E } {
+    let count: u64 = 0
+    for row in rows {
+        app.begin_row()?
+        f(row, mut app)?
+        app.end_row()?
+        count = count + 1
+    }
+    count
+}
+
+priv fn check_appender(app_raw: u64, rc: i32) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Appender, read_appender_error(app_raw))
+    }
+}
+
+priv fn read_appender_error(app_raw: u64) -> str needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    let ed = duckdb.sys.DuckDbApi.appender_error_data(app_raw)
+    if ed != 0 {
+        defer duckdb.sys.DuckDbApi.destroy_error_data(mut ed)
+        if duckdb.sys.DuckDbApi.error_data_has_error(ed) {
+            let msg_ptr = duckdb.sys.DuckDbApi.error_data_message(ed)
+            return duckdb.sys.read_cstr_lossy(msg_ptr)
+        }
+    }
+    let ep = duckdb.sys.DuckDbApi.appender_error(app_raw)
+    let msg = duckdb.sys.read_cstr_lossy(ep)
+    if msg.is_empty() { "DuckDB appender error" } else { msg }
+}

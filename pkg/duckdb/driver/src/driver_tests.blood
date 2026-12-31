@@ -1,0 +1,417 @@
+namespace duckdb.driver
+
+@derive(Show)
+struct SampleMetric {
+    id: i32
+    sensor: str
+    reading: f64
+    tag: Option<str>
+}
+
+impl AppenderRow for SampleMetric {
+    fn encode_row(row: SampleMetric, mut out: Vec<DuckDbValue>) {
+        out.push(.Int32(row.id))
+        out.push(.Varchar(row.sensor.clone()))
+        out.push(.Double(row.reading))
+        match row.tag {
+            .Some(t) => out.push(.Varchar(t.clone())),
+            .None => out.push(.Null),
+        }
+    }
+}
+
+test "connection string parsing and normalization" {
+    let mem = ConnectionString.parse("Data Source=:memory:")?
+    assert mem.data_source is .InMemoryPrivate
+    assert !mem.is_shared_cache()
+
+    let shared = ConnectionString.parse("DataSource=:memory:?cache=shared;Access Mode=READ_ONLY;Memory Limit=2GB;threads=4")?
+    assert shared.data_source is .InMemoryShared
+    assert shared.is_shared_cache()
+    assert shared.config.get_cloned("access_mode") == .Some("READ_ONLY")
+    assert shared.config.get_cloned("memory_limit") == .Some("2GB")
+    assert shared.config.get_cloned("threads") == .Some("4")
+
+    let md = ConnectionString.parse("Data Source=md:analytics?motherduck_token=secret_tok")?
+    assert md.data_source is .MotherDuck(_)
+
+    let file = ConnectionString.parse("Data Source=\"/tmp/my db.duckdb\"")?
+    assert file.data_source == .File("/tmp/my db.duckdb")
+
+    let bad = try ConnectionString.parse("missing_equals_sign")
+    assert bad.is_err()
+}
+
+test "instance cache and connection duplication share live database" {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let cache = InstanceCache.new()
+        defer cache.close()
+
+        let c1 = Connection.open_cached(cache, "Data Source=:memory:?cache=shared")?
+        defer c1.close()
+
+        let _ = c1.execute("CREATE TABLE shared_items (id INTEGER, label VARCHAR)")?
+        let _ = c1.execute("INSERT INTO shared_items VALUES (1, 'alpha'), (2, 'beta')")?
+
+        let c2 = c1.duplicate()?
+        defer c2.close()
+
+        let cnt = c2.query_scalar("SELECT COUNT(*) FROM shared_items")?
+        assert cnt is .Int64(2)
+
+        assert c1.connection_id() != 0
+        assert c2.connection_id() != c1.connection_id()
+    }
+}
+
+test "linear transaction commit, rollback, and aborted-transaction guard" {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let conn = Connection.open_in_memory()?
+        let setup = try conn.execute("CREATE TABLE tx_items (id INTEGER PRIMARY KEY, name VARCHAR)")
+        if setup.is_err() {
+            conn.close()
+            assert false
+        }
+
+        // 1. Successful commit
+        let tx1 = conn.begin_transaction()?
+        let r1 = try tx1.execute("INSERT INTO tx_items VALUES (1, 'committed')")
+        assert r1.is_ok()
+        let (c1, err1) = tx1.try_commit()
+        assert err1.is_none()
+
+        let c_after_commit = try c1.query_scalar("SELECT COUNT(*) FROM tx_items")
+        assert c_after_commit is .Ok(.Int64(1))
+
+        // 2. Explicit rollback
+        let tx2 = c1.begin_transaction()?
+        let r2 = try tx2.execute("INSERT INTO tx_items VALUES (2, 'rolled_back')")
+        assert r2.is_ok()
+        let c2 = tx2.rollback()
+
+        let c_after_rb = try c2.query_scalar("SELECT COUNT(*) FROM tx_items")
+        assert c_after_rb is .Ok(.Int64(1))
+
+        // 3. Aborted transaction guard: failed statement must prevent silent rollback on commit
+        let tx3 = c2.begin_transaction()?
+        let r3 = try tx3.execute("INSERT INTO tx_items VALUES (3, 'before_error')")
+        assert r3.is_ok()
+        let dup_err = try tx3.execute("INSERT INTO tx_items VALUES (1, 'duplicate_pk')")
+        assert dup_err.is_err()
+        assert tx3.is_aborted()
+
+        let (c3, commit_err) = tx3.try_commit()
+        defer c3.close()
+        assert commit_err.is_some()
+        if commit_err is .Some(err) {
+            assert err.is_transaction_aborted()
+        }
+
+        // Verify row 3 was rolled back cleanly and connection is usable again
+        let c_final = c3.query_scalar("SELECT COUNT(*) FROM tx_items")?
+        assert c_final is .Int64(1)
+    }
+}
+
+test "prepared statements: positional, named, re-binding, and multi-chunk streaming" {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        let _ = conn.execute("CREATE TABLE users (id INTEGER, name VARCHAR, score DOUBLE)")?
+
+        // Positional parameters + reuse with clear_bindings
+        let ins = conn.prepare("INSERT INTO users VALUES (?, ?, ?)")?
+        defer ins.close()
+        assert ins.nparams() == 3
+
+        ins.bind_i32(1, 10)?
+        ins.bind_str(2, "Alice")?
+        ins.bind_f64(3, 98.5)?
+        let _ = ins.execute_non_query()?
+
+        ins.clear_bindings()?
+        ins.bind_i32(1, 20)?
+        ins.bind_str(2, "Bob")?
+        ins.bind_f64(3, 87.25)?
+        let _ = ins.execute_non_query()?
+
+        // Named parameters (with and without leading $)
+        let sel = conn.prepare(r#"SELECT name, score FROM users WHERE id >= $min_id AND score > $min_score ORDER BY id"#)?
+        defer sel.close()
+        sel.bind_named(r#"$min_id"#, .Int32(10))?
+        sel.bind_named("min_score", .Double(90.0))?
+
+        let qr = sel.execute()?
+        defer qr.close()
+        assert qr.column_count() == 2
+        assert qr.column_name(0)? == "name"
+        assert qr.next_row()
+        assert qr.get_str(0)? == "Alice"
+        assert qr.get_f64(1)? == 98.5
+        assert !qr.next_row()
+
+        // Streaming result spanning multiple 2048-row DataChunks (5,000 rows)
+        let stream_stmt = conn.prepare("SELECT i::BIGINT AS idx FROM range(5000) t(i)")?
+        defer stream_stmt.close()
+        let sqr = stream_stmt.execute_streaming()?
+        defer sqr.close()
+        assert sqr.is_streaming()
+
+        let count: u64 = 0
+        let total: i64 = 0
+        while sqr.next_row() {
+            total = total + sqr.get_i64(0)?
+            count = count + 1
+        }
+        assert count == 5000
+        assert total == 12497500
+    }
+}
+
+test "columnar VectorDataReader: full scalar, numeric, temporal, UUID, and string matrix" {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        let sql = "SELECT true::BOOLEAN, (-7)::TINYINT, (-300)::SMALLINT, (-42000)::INTEGER, (-9000000000)::BIGINT, 250::UTINYINT, 60000::USMALLINT, 3000000000::UINTEGER, 18000000000000000000::UBIGINT, 1.5::FLOAT, 3.25::DOUBLE, 'inline'::VARCHAR, 'a_very_long_utf8_string_日本_🦀'::VARCHAR, '\\xDE\\xAD\\xBE\\xEF'::BLOB, UUID '550e8400-e29b-41d4-a716-446655440000', DATE '2026-12-31', TIME '13:45:30.123456', TIMESTAMP '2026-12-31 13:45:30.123456', INTERVAL '1 year 2 days 3 hours', NULL::INTEGER"
+        let qr = conn.query(sql)?
+        defer qr.close()
+
+        assert qr.next_row()
+        assert qr.get_bool(0)? == true
+        assert qr.get_value(1)? is .Int8(-7)
+        assert qr.get_value(2)? is .Int16(-300)
+        assert qr.get_i32(3)? == -42000
+        assert qr.get_i64(4)? == -9000000000
+        assert qr.get_value(5)? is .UInt8(250)
+        assert qr.get_value(6)? is .UInt16(60000)
+        assert qr.get_value(7)? is .UInt32(3000000000)
+        assert qr.get_u64(8)? == 18000000000000000000u64
+        assert qr.get_f64(9)? == 1.5
+        assert qr.get_f64(10)? == 3.25
+        assert qr.get_str(11)? == "inline"
+        assert qr.get_str(12)? == "a_very_long_utf8_string_日本_🦀"
+
+        let blob = qr.get_blob(13)?
+        assert blob.len() == 4
+        assert blob[0] == 0xDEu8
+        assert blob[3] == 0xEFu8
+
+        match qr.get_value(14)? {
+            .Uuid(u) => assert u.to_canonical_str() == "550e8400-e29b-41d4-a716-446655440000",
+            _ => assert false,
+        }
+
+        assert qr.get_value(15)? is .Date(_)
+        assert qr.get_value(16)? is .Time(_)
+        assert qr.get_value(17)? is .Timestamp(_)
+        match qr.get_value(18)? {
+            .Interval(iv) => {
+                assert iv.months == 12
+                assert iv.days == 2
+                assert iv.micros == 10800000000
+            },
+            _ => assert false,
+        }
+        assert qr.is_null(19)?
+        assert qr.get_value(19)? is .Null
+    }
+}
+
+test "columnar VectorDataReader: HUGEINT, UHUGEINT, and all 4 DECIMAL physical widths" {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        let sql = "SELECT (-123456789012345678901234567890)::HUGEINT, 340282366920938463463374607431768211455::UHUGEINT, (-12.34)::DECIMAL(4,2), 123456.789::DECIMAL(9,3), (-98765432101234.5678)::DECIMAL(18,4), 123456789012345678901234567890.123456::DECIMAL(38,6)"
+        let qr = conn.query(sql)?
+        defer qr.close()
+
+        assert qr.next_row()
+        match qr.get_value(0)? {
+            .HugeInt(h) => assert h.to_decimal_str() == "-123456789012345678901234567890",
+            _ => assert false,
+        }
+        match qr.get_value(1)? {
+            .UHugeInt(u) => assert u.to_decimal_str() == "340282366920938463463374607431768211455",
+            _ => assert false,
+        }
+        match qr.get_value(2)? {
+            .Decimal(d) => assert d.to_decimal_str() == "-12.34",
+            _ => assert false,
+        }
+        match qr.get_value(3)? {
+            .Decimal(d) => assert d.to_decimal_str() == "123456.789",
+            _ => assert false,
+        }
+        match qr.get_value(4)? {
+            .Decimal(d) => assert d.to_decimal_str() == "-98765432101234.5678",
+            _ => assert false,
+        }
+        match qr.get_value(5)? {
+            .Decimal(d) => assert d.to_decimal_str() == "123456789012345678901234567890.123456",
+            _ => assert false,
+        }
+    }
+}
+
+test "columnar VectorDataReader: ENUM, LIST, nested LIST, fixed ARRAY, STRUCT, MAP, UNION" {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        let _ = conn.execute("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')")?
+        let sql = "SELECT 'happy'::mood, [10, NULL, 30]::INTEGER[], [[1, 2], [3]]::INTEGER[][], [7, 8, 9]::INTEGER[3], {'city': 'Seattle', 'zip': 98101}, MAP {'k1': 100, 'k2': 200}, union_value(txt := 'hello')::UNION(num INTEGER, txt VARCHAR)"
+        let qr = conn.query(sql)?
+        defer qr.close()
+
+        assert qr.columns()[1].logical_type.sql_name() == "INTEGER[]"
+        assert qr.columns()[2].logical_type.sql_name() == "INTEGER[][]"
+        assert qr.columns()[3].logical_type.sql_name() == "INTEGER[3]"
+        assert qr.columns()[5].logical_type.sql_name() == "MAP(VARCHAR, INTEGER)"
+
+        assert qr.next_row()
+        assert qr.get_str(0)? == "happy"
+
+        match qr.get_value(1)? {
+            .List(items) => {
+                assert items.len() == 3
+                assert items[0] is .Int32(10)
+                assert items[1] is .Null
+                assert items[2] is .Int32(30)
+            },
+            _ => assert false,
+        }
+
+        match qr.get_value(2)? {
+            .List(outer) => {
+                assert outer.len() == 2
+                assert outer[0] is .List(_)
+                assert outer[1] is .List(_)
+            },
+            _ => assert false,
+        }
+
+        match qr.get_value(3)? {
+            .Array(arr) => {
+                assert arr.len() == 3
+                assert arr[0] is .Int32(7)
+                assert arr[2] is .Int32(9)
+            },
+            _ => assert false,
+        }
+
+        match qr.get_value(4)? {
+            .Struct(fields) => {
+                assert fields.len() == 2
+                assert fields[0].name == "city"
+                assert fields[0].value is .Varchar("Seattle")
+                assert fields[1].name == "zip"
+                assert fields[1].value is .Int32(98101)
+            },
+            _ => assert false,
+        }
+
+        match qr.get_value(5)? {
+            .Map(entries) => {
+                assert entries.len() == 2
+                assert entries[0].key is .Varchar("k1")
+                assert entries[0].value is .Int32(100)
+                assert entries[1].key is .Varchar("k2")
+                assert entries[1].value is .Int32(200)
+            },
+            _ => assert false,
+        }
+
+        match qr.get_value(6)? {
+            .Union { tag, value } => {
+                assert tag == "txt"
+                assert value.view() is .Varchar("hello")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "high-throughput Appender, MappedAppender, and composite value binding" {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        let _ = conn.execute("CREATE TABLE metrics (id INTEGER, sensor VARCHAR, reading DOUBLE, tag VARCHAR)")?
+
+        // 1. Trait-based MappedAppender (AppenderRow)
+        let batch: Vec<SampleMetric> = [
+            SampleMetric { id: 1, sensor: "s1", reading: 10.5, tag: .Some("hot") },
+            SampleMetric { id: 2, sensor: "s2", reading: 20.5, tag: .None },
+        ]
+        let appended = conn.with_appender("metrics") { mut app =>
+            app.append_all(batch.view_of())?
+        }?
+        assert appended == 2
+
+        // 2. Zero-boxing closure bulk append (10,000 rows)
+        let ids: Vec<i32> = []
+        for i in 3..10003 {
+            ids.push(i.to_i32())
+        }
+        let n2 = conn.with_appender("metrics") { mut app =>
+            app.append_all_with(ids.view_of()) { id, mut a =>
+                a.append_i32(id)?
+                a.append_str("bulk")?
+                a.append_f64(id.to_f64() * 0.5)?
+                a.append_null()?
+            }?
+        }?
+        assert n2 == 10000
+
+        let cnt = conn.query_scalar("SELECT COUNT(*) FROM metrics")?
+        assert cnt is .Int64(10002)
+
+        // 3. Appender with composite MAP + UUID + DECIMAL via append_value
+        let _ = conn.execute("CREATE TABLE rich (id UUID, amount DECIMAL(10,2), attrs MAP(VARCHAR, INTEGER))")?
+        let u = Uuid.parse("123e4567-e89b-12d3-a456-426614174000")?
+        conn.with_appender("rich") { mut app =>
+            app.begin_row()?
+            app.append_value(.Uuid(u))?
+            app.append_value(.Decimal(DecimalValue.from_i64(4299, 10, 2)))?
+            app.append_value(.Map([
+                MapEntryValue { key: .Varchar("a"), value: .Int32(1) },
+                MapEntryValue { key: .Varchar("b"), value: .Int32(2) },
+            ]))?
+            app.end_row()?
+        }?
+
+        let qr = conn.query("SELECT id, amount, attrs FROM rich")?
+        defer qr.close()
+        assert qr.next_row()
+        match qr.get_value(0)? {
+            .Uuid(got) => assert got.to_canonical_str() == "123e4567-e89b-12d3-a456-426614174000",
+            _ => assert false,
+        }
+        match qr.get_value(1)? {
+            .Decimal(d) => assert d.to_decimal_str() == "42.99",
+            _ => assert false,
+        }
+        match qr.get_value(2)? {
+            .Map(m) => assert m.len() == 2,
+            _ => assert false,
+        }
+    }
+}
+
+test "write-conflict error classifier matches DuckDB and DuckLake messages" {
+    let c1 = DuckDbError.from_native(duckdb.sys.ERR_TRANSACTION, "TransactionContext Error: Conflict on update!")
+    assert c1.is_write_conflict()
+
+    let c2 = DuckDbError.from_native(duckdb.sys.ERR_TRANSACTION, "TransactionContext Error: write-write conflict on key")
+    assert c2.is_write_conflict()
+
+    let c3 = DuckDbError.transaction_aborted()
+    assert !c3.is_write_conflict()
+    assert c3.is_transaction_aborted()
+
+    let c4 = DuckDbError.from_native(duckdb.sys.ERR_CONSTRAINT, "Constraint Error: Duplicate key")
+    assert !c4.is_write_conflict()
+}

@@ -1,0 +1,84 @@
+namespace duckdb.sys
+
+pub fn library_version() -> str needs { DuckDbApi } fails { std.Malformed } {
+    DuckDbApi.library_version().to_str()?
+}
+
+// Read a NUL-terminated C string from a raw pointer into an owned Blood str.
+// Returns "" if ptr == 0. Does NOT free the C pointer.
+pub fn read_cstr_lossy(raw_ptr: u64) -> str needs { std.Unsafe } {
+    if raw_ptr == 0 {
+        return ""
+    }
+    let ptr = std.ffi.Ptr.from_raw<u8>(raw_ptr)
+    let buf = std.bytes.Bytes.new()
+    loop (i: u64 = 0) {
+        let b = ptr.read_at(i)
+        if b == 0u8 {
+            break
+        }
+        buf.push_byte(b)
+        continue(i + 1)
+    }
+    buf.to_str() ?? ""
+}
+
+// Read a NUL-terminated C string allocated by DuckDB and immediately free it via duckdb_free.
+pub fn take_duckdb_cstr(raw_ptr: u64) -> str needs { DuckDbApi, std.Unsafe } {
+    if raw_ptr == 0 {
+        return ""
+    }
+    defer DuckDbApi.free(raw_ptr)
+    read_cstr_lossy(raw_ptr)
+}
+
+// Read `len` raw bytes from an arbitrary C pointer into a Vec<u8>.
+pub fn read_raw_bytes(raw_ptr: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    if raw_ptr == 0 || len == 0 {
+        return []
+    }
+    let ptr = std.ffi.Ptr.from_raw<u8>(raw_ptr)
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(ptr.read_at(i))
+    }
+    out
+}
+
+// Decode a 16-byte DuckDbStringT (handles both <=12B inline and >12B pointer representations).
+pub fn read_string_t_bytes(s: DuckDbStringT) -> Vec<u8> needs { std.Unsafe } {
+    let n = s.len.to_u64()
+    if n == 0 {
+        return []
+    }
+    if n <= 12 {
+        let out = Vec.with_capacity<u8>(n)
+        for i in 0..n {
+            if i < 4 {
+                out.push(s.prefix[i])
+            } else {
+                let shift = (i - 4) * 8
+                let byte_val = ((s.ptr_or_tail >> shift) & 0xFFu64).to_u8()
+                out.push(byte_val)
+            }
+        }
+        return out
+    }
+    read_raw_bytes(s.ptr_or_tail, n)
+}
+
+pub fn read_string_t_str(s: DuckDbStringT) -> str needs { std.Unsafe } fails { std.Malformed } {
+    let bytes = read_string_t_bytes(s)
+    std.text.from_utf8(bytes)?
+}
+
+// Check validity bitmask for row `row_idx`. A NULL validity pointer means all rows are valid.
+pub fn validity_is_valid(validity_ptr: u64, row_idx: u64) -> bool needs { std.Unsafe } {
+    if validity_ptr == 0 {
+        return true
+    }
+    let ptr = std.ffi.Ptr.from_raw<u64>(validity_ptr)
+    let word = ptr.read_at(row_idx / 64)
+    let bit = 1u64 << (row_idx % 64)
+    (word & bit) != 0
+}

@@ -1,0 +1,341 @@
+namespace duckdb.driver
+
+pub fn library_version() -> str needs { duckdb.sys.DuckDbApi } {
+    duckdb.sys.library_version() ?? "v0.0.0"
+}
+
+pub fn vector_size() -> u64 needs { duckdb.sys.DuckDbApi } {
+    duckdb.sys.DuckDbApi.vector_size()
+}
+
+// Thread-safe native DuckDB instance cache (mirrors DuckDB.NET ConnectionManager).
+// Allows multiple connections in the same process to share a single writable file
+// or `:memory:?cache=shared` database handle safely.
+pub linear struct InstanceCache {
+    priv raw: u64
+}
+
+pub fn InstanceCache.new() -> InstanceCache needs { duckdb.sys.DuckDbApi } {
+    let raw = duckdb.sys.DuckDbApi.create_instance_cache()
+    InstanceCache { raw }
+}
+
+pub fn InstanceCache.close(move cache: InstanceCache) needs { duckdb.sys.DuckDbApi } {
+    let InstanceCache { raw: h } = move cache
+    if h != 0 {
+        duckdb.sys.DuckDbApi.destroy_instance_cache(mut h)
+    }
+}
+
+// Linear owned handle to a duckdb_database instance.
+pub linear struct Database {
+    priv raw: u64
+}
+
+pub fn Database.open_in_memory() -> Database needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    Database.open_with_connection_string(ConnectionString.in_memory())?
+}
+
+pub fn Database.open(conn_str: str) -> Database needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let parsed = ConnectionString.parse(conn_str)?
+    Database.open_with_connection_string(parsed)?
+}
+
+pub fn Database.open_with_connection_string(cs: ConnectionString) -> Database needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let cfg: u64 = 0
+    if duckdb.sys.DuckDbApi.create_config(mut cfg) != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Connection, "Failed to create DuckDB config")
+    }
+    defer duckdb.sys.DuckDbApi.destroy_config(mut cfg)
+
+    apply_config_entries(cfg, cs.config)?
+
+    let db: u64 = 0
+    let err_ptr: u64 = 0
+    let rc: i32 = duckdb.sys.DUCKDB_ERROR
+    provide { std.mem.Arena } {
+        let path_opt = cs.native_open_path()
+        rc = match path_opt {
+            .None => duckdb.sys.DuckDbApi.open_ext(.None, mut db, cfg, mut err_ptr),
+            .Some(p) => {
+                let cpath = to_cstr(p)?
+                duckdb.sys.DuckDbApi.open_ext(.Some(cpath), mut db, cfg, mut err_ptr)
+            },
+        }
+    }
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        let msg = if err_ptr != 0 {
+            duckdb.sys.take_duckdb_cstr(err_ptr)
+        } else {
+            "Failed to open DuckDB database"
+        }
+        if db != 0 {
+            duckdb.sys.DuckDbApi.close(mut db)
+        }
+        fail DuckDbError.from_native(duckdb.sys.ERR_CONNECTION, move msg)
+    }
+    if err_ptr != 0 {
+        duckdb.sys.DuckDbApi.free(err_ptr)
+    }
+    Database { raw: db }
+}
+
+pub fn Database.open_cached(cache: InstanceCache, cs: ConnectionString) -> Database needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let cfg: u64 = 0
+    if duckdb.sys.DuckDbApi.create_config(mut cfg) != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Connection, "Failed to create DuckDB config")
+    }
+    defer duckdb.sys.DuckDbApi.destroy_config(mut cfg)
+
+    apply_config_entries(cfg, cs.config)?
+
+    let db: u64 = 0
+    let err_ptr: u64 = 0
+    let rc: i32 = duckdb.sys.DUCKDB_ERROR
+    provide { std.mem.Arena } {
+        let path_opt = cs.native_open_path()
+        rc = match path_opt {
+            .None => duckdb.sys.DuckDbApi.get_or_create_from_cache(cache.raw, .None, mut db, cfg, mut err_ptr),
+            .Some(p) => {
+                let cpath = to_cstr(p)?
+                duckdb.sys.DuckDbApi.get_or_create_from_cache(cache.raw, .Some(cpath), mut db, cfg, mut err_ptr)
+            },
+        }
+    }
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        let msg = if err_ptr != 0 {
+            duckdb.sys.take_duckdb_cstr(err_ptr)
+        } else {
+            "Failed to open cached DuckDB database"
+        }
+        if db != 0 {
+            duckdb.sys.DuckDbApi.close(mut db)
+        }
+        fail DuckDbError.from_native(duckdb.sys.ERR_CONNECTION, move msg)
+    }
+    if err_ptr != 0 {
+        duckdb.sys.DuckDbApi.free(err_ptr)
+    }
+    Database { raw: db }
+}
+
+pub fn Database.connect(db: Database) -> Connection needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    let conn: u64 = 0
+    if duckdb.sys.DuckDbApi.connect(db.raw, mut conn) != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Connection, "Failed to connect to DuckDB database")
+    }
+    Connection { raw: conn, owned_db: 0, parent_db: db.raw }
+}
+
+pub fn Database.raw_handle(db: Database) -> u64 {
+    db.raw
+}
+
+pub fn Database.close(move db: Database) needs { duckdb.sys.DuckDbApi } {
+    let Database { raw: h } = move db
+    if h != 0 {
+        duckdb.sys.DuckDbApi.close(mut h)
+    }
+}
+
+// Linear owned handle to a duckdb_connection.
+// If opened via Connection.open / open_in_memory, owns its underlying duckdb_database
+// and closes both on Connection.close(move conn).
+pub linear struct Connection {
+    priv raw: u64
+    priv owned_db: u64
+    priv parent_db: u64
+}
+
+pub fn Connection.open_in_memory() -> Connection needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    Connection.open_with_connection_string(ConnectionString.in_memory())?
+}
+
+pub fn Connection.open(conn_str: str) -> Connection needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let parsed = ConnectionString.parse(conn_str)?
+    Connection.open_with_connection_string(parsed)?
+}
+
+pub fn Connection.open_with_connection_string(cs: ConnectionString) -> Connection needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let db = Database.open_with_connection_string(cs)?
+    let db_raw = db.raw
+    let conn: u64 = 0
+    if duckdb.sys.DuckDbApi.connect(db_raw, mut conn) != duckdb.sys.DUCKDB_SUCCESS {
+        db.close()
+        fail DuckDbError.new(.Connection, "Failed to open connection to DuckDB database")
+    }
+    // Transfer ownership of db_raw into Connection without closing db
+    let Database { raw: transferred } = move db
+    Connection { raw: conn, owned_db: transferred, parent_db: transferred }
+}
+
+pub fn Connection.open_cached(cache: InstanceCache, conn_str: str) -> Connection needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let parsed = ConnectionString.parse(conn_str)?
+    let db = Database.open_cached(cache, parsed)?
+    let db_raw = db.raw
+    let conn: u64 = 0
+    if duckdb.sys.DuckDbApi.connect(db_raw, mut conn) != duckdb.sys.DUCKDB_SUCCESS {
+        db.close()
+        fail DuckDbError.new(.Connection, "Failed to connect to cached DuckDB database")
+    }
+    let Database { raw: transferred } = move db
+    Connection { raw: conn, owned_db: transferred, parent_db: transferred }
+}
+
+// Opens a second connection against the same underlying duckdb_database instance.
+// The duplicated connection does NOT close the database handle when closed.
+pub fn Connection.duplicate(conn: Connection) -> Connection needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    if conn.parent_db == 0 {
+        fail DuckDbError.new(.InvalidState, "Cannot duplicate connection without parent database")
+    }
+    let new_conn: u64 = 0
+    if duckdb.sys.DuckDbApi.connect(conn.parent_db, mut new_conn) != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Connection, "Failed to duplicate DuckDB connection")
+    }
+    Connection { raw: new_conn, owned_db: 0, parent_db: conn.parent_db }
+}
+
+pub fn Connection.raw_handle(conn: Connection) -> u64 {
+    conn.raw
+}
+
+pub fn Connection.interrupt(conn: Connection) needs { duckdb.sys.DuckDbApi } {
+    duckdb.sys.DuckDbApi.interrupt(conn.raw)
+}
+
+pub fn Connection.query_progress(conn: Connection) -> duckdb.sys.DuckDbQueryProgress needs { duckdb.sys.DuckDbApi } {
+    duckdb.sys.DuckDbApi.query_progress(conn.raw)
+}
+
+pub fn Connection.connection_id(conn: Connection) -> u64 needs { duckdb.sys.DuckDbApi } {
+    let ctx: u64 = 0
+    duckdb.sys.DuckDbApi.connection_get_client_context(conn.raw, mut ctx)
+    if ctx == 0 {
+        return 0
+    }
+    defer duckdb.sys.DuckDbApi.destroy_client_context(mut ctx)
+    duckdb.sys.DuckDbApi.client_context_get_connection_id(ctx)
+}
+
+// Execute a SQL statement and return rows_changed (DDL/DML).
+pub fn Connection.execute(conn: Connection, sql: str) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let res = raw_query(conn.raw, sql)?
+    defer duckdb.sys.DuckDbApi.destroy_result(mut res)
+    duckdb.sys.DuckDbApi.rows_changed(mut res)
+}
+
+// Execute a SQL query and return a linear columnar QueryResult.
+pub fn Connection.query(conn: Connection, sql: str) -> QueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let res = raw_query(conn.raw, sql)?
+    QueryResult.from_native(move res)
+}
+
+// Execute a SQL query and return the first column of the first row (or Null if empty).
+pub fn Connection.query_scalar(conn: Connection, sql: str) -> DuckDbValue needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let qr = conn.query(sql)?
+    defer qr.close()
+    if qr.next_row() {
+        qr.get_value(0)?
+    } else {
+        DuckDbValue.Null
+    }
+}
+
+pub fn Connection.prepare(conn: Connection, sql: str) -> PreparedStatement needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    PreparedStatement.prepare_raw(conn.raw, sql)?
+}
+
+pub fn Connection.create_appender(conn: Connection, table: str) -> Appender needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    Appender.create_ext_raw(conn.raw, .None, .None, table)?
+}
+
+pub fn Connection.create_appender_ext(
+    conn: Connection,
+    catalog: Option<str>,
+    schema: Option<str>,
+    table: str,
+) -> Appender needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    Appender.create_ext_raw(conn.raw, catalog, schema, table)?
+}
+
+// Scoped RAII-style appender helper: guarantees flush+close on exit (existing errors win during unwind).
+pub fn Connection.with_appender<R>(
+    conn: Connection,
+    table: str,
+    f: (mut Appender) -> R fails E,
+) -> R needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError, E } {
+    let app = conn.create_appender(table)?
+    defer app.close()?
+    f(mut app)?
+}
+
+pub fn Connection.with_appender_ext<R>(
+    conn: Connection,
+    catalog: Option<str>,
+    schema: Option<str>,
+    table: str,
+    f: (mut Appender) -> R fails E,
+) -> R needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError, E } {
+    let app = conn.create_appender_ext(catalog, schema, table)?
+    defer app.close()?
+    f(mut app)?
+}
+
+pub fn Connection.begin_transaction(move conn: Connection) -> Transaction needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    Transaction.begin(move conn)?
+}
+
+pub fn Connection.close(move conn: Connection) needs { duckdb.sys.DuckDbApi } {
+    let Connection { raw: c, owned_db: d, .. } = move conn
+    if c != 0 {
+        duckdb.sys.DuckDbApi.disconnect(mut c)
+    }
+    if d != 0 {
+        duckdb.sys.DuckDbApi.close(mut d)
+    }
+}
+
+// --- Internal helpers shared across driver modules ---
+
+priv fn apply_config_entries(cfg: u64, config: Map<str, str>) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    for k in config.keys_view() {
+        if config.get_view(k) is .Some(v) {
+            let rc: i32 = duckdb.sys.DUCKDB_ERROR
+            provide { std.mem.Arena } {
+                let ck = to_cstr(k)?
+                let cv = to_cstr(v)?
+                rc = duckdb.sys.DuckDbApi.set_config(cfg, ck, cv)
+            }
+            if rc != duckdb.sys.DUCKDB_SUCCESS {
+                fail DuckDbError.new(.InvalidConfiguration, "Failed to set DuckDB config option '$k' = '$v'")
+            }
+        }
+    }
+}
+
+priv fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { DuckDbError } {
+    std.ffi.CStr.from_str(s) catch { std.Malformed { at } => {
+        fail DuckDbError.new(.InvalidInput, "String contains interior NUL byte at offset $at")
+    } }
+}
+
+priv fn raw_query(conn_raw: u64, sql: str) -> duckdb.sys.DuckDbResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let res = duckdb.sys.DuckDbResult.zero()
+    let rc: i32 = duckdb.sys.DUCKDB_ERROR
+    provide { std.mem.Arena } {
+        let csql = to_cstr(sql)?
+        rc = duckdb.sys.DuckDbApi.query(conn_raw, csql, mut res)
+    }
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        let err_ptr = duckdb.sys.DuckDbApi.result_error(mut res)
+        let err_code = duckdb.sys.DuckDbApi.result_error_type(mut res)
+        let msg = if err_ptr != 0 {
+            duckdb.sys.read_cstr_lossy(err_ptr)
+        } else {
+            "DuckDB query failed"
+        }
+        duckdb.sys.DuckDbApi.destroy_result(mut res)
+        fail DuckDbError.from_native(err_code, move msg)
+    }
+    res
+}

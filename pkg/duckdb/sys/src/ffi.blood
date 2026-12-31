@@ -1,0 +1,371 @@
+namespace duckdb.sys
+
+// Complete DuckDB C API bindings (DuckDB 1.5.6+ baseline & 2.0.x compatible)
+pub shareable extern service DuckDbApi {
+    // --- Database, Instance Cache & Config ---
+    fn library_version() -> std.ffi.CStr = "duckdb_library_version"
+    fn vector_size() -> u64 = "duckdb_vector_size"
+    fn malloc(size: std.ffi.CSize) -> u64 = "duckdb_malloc"
+    fn free(ptr: u64) -> () = "duckdb_free"
+
+    fn create_instance_cache() -> u64 = "duckdb_create_instance_cache"
+    fn get_or_create_from_cache(
+        cache: u64,
+        path: Option<std.ffi.CStr>,
+        mut out_database: u64,
+        config: u64,
+        mut out_error: u64,
+    ) -> i32 = "duckdb_get_or_create_from_cache"
+    fn destroy_instance_cache(mut cache: u64) -> () = "duckdb_destroy_instance_cache"
+
+    fn open(path: Option<std.ffi.CStr>, mut out_database: u64) -> i32 = "duckdb_open"
+    fn open_ext(
+        path: Option<std.ffi.CStr>,
+        mut out_database: u64,
+        config: u64,
+        mut out_error: u64,
+    ) -> i32 = "duckdb_open_ext"
+    fn close(mut database: u64) -> () = "duckdb_close"
+
+    fn create_config(mut out_config: u64) -> i32 = "duckdb_create_config"
+    fn config_count() -> std.ffi.CSize = "duckdb_config_count"
+    fn get_config_flag(
+        index: std.ffi.CSize,
+        mut out_name: u64,
+        mut out_description: u64,
+    ) -> i32 = "duckdb_get_config_flag"
+    fn set_config(config: u64, name: std.ffi.CStr, option: std.ffi.CStr) -> i32 = "duckdb_set_config"
+    fn destroy_config(mut config: u64) -> () = "duckdb_destroy_config"
+
+    // --- Connection & Execution Control ---
+    fn connect(database: u64, mut out_connection: u64) -> i32 = "duckdb_connect"
+    fn disconnect(mut connection: u64) -> () = "duckdb_disconnect"
+    fn interrupt(connection: u64) -> () = "duckdb_interrupt"
+    fn query_progress(connection: u64) -> DuckDbQueryProgress = "duckdb_query_progress"
+    fn connection_get_client_context(connection: u64, mut out_context: u64) -> () = "duckdb_connection_get_client_context"
+    fn client_context_get_connection_id(context: u64) -> u64 = "duckdb_client_context_get_connection_id"
+    fn destroy_client_context(mut context: u64) -> () = "duckdb_destroy_client_context"
+    fn connection_get_arrow_options(connection: u64, mut out_options: u64) -> () = "duckdb_connection_get_arrow_options"
+    fn destroy_arrow_options(mut options: u64) -> () = "duckdb_destroy_arrow_options"
+    fn get_table_names(connection: u64, query: std.ffi.CStr, qualified: bool) -> u64 = "duckdb_get_table_names"
+
+    // --- Query Execution & Result Inspection ---
+    fn query(connection: u64, sql: std.ffi.CStr, mut out_result: DuckDbResult) -> i32 = "duckdb_query"
+    fn destroy_result(mut result: DuckDbResult) -> () = "duckdb_destroy_result"
+    fn column_count(mut result: DuckDbResult) -> u64 = "duckdb_column_count"
+    fn column_name(mut result: DuckDbResult, col: u64) -> u64 = "duckdb_column_name"
+    fn column_type(mut result: DuckDbResult, col: u64) -> u32 = "duckdb_column_type"
+    fn column_logical_type(mut result: DuckDbResult, col: u64) -> u64 = "duckdb_column_logical_type"
+    fn rows_changed(mut result: DuckDbResult) -> u64 = "duckdb_rows_changed"
+    fn result_error(mut result: DuckDbResult) -> u64 = "duckdb_result_error"
+    fn result_error_type(mut result: DuckDbResult) -> u32 = "duckdb_result_error_type"
+    fn result_statement_type(move result: DuckDbResult) -> u32 = "duckdb_result_statement_type"
+    fn result_return_type(move result: DuckDbResult) -> u32 = "duckdb_result_return_type"
+    fn result_is_streaming(move result: DuckDbResult) -> bool = "duckdb_result_is_streaming"
+    fn fetch_chunk(move result: DuckDbResult) -> u64 = "duckdb_fetch_chunk"
+    fn stream_fetch_chunk(move result: DuckDbResult) -> u64 = "duckdb_stream_fetch_chunk"
+
+    // --- Error Data ---
+    fn create_error_data(err_type: u32, message: std.ffi.CStr) -> u64 = "duckdb_create_error_data"
+    fn destroy_error_data(mut error_data: u64) -> () = "duckdb_destroy_error_data"
+    fn error_data_error_type(error_data: u64) -> u32 = "duckdb_error_data_error_type"
+    fn error_data_message(error_data: u64) -> u64 = "duckdb_error_data_message"
+    fn error_data_has_error(error_data: u64) -> bool = "duckdb_error_data_has_error"
+
+    // --- Prepared Statements & Extracted Statements ---
+    fn prepare(connection: u64, sql: std.ffi.CStr, mut out_stmt: u64) -> i32 = "duckdb_prepare"
+    fn destroy_prepare(mut stmt: u64) -> () = "duckdb_destroy_prepare"
+    fn prepare_error(stmt: u64) -> u64 = "duckdb_prepare_error"
+    fn nparams(stmt: u64) -> u64 = "duckdb_nparams"
+    fn parameter_name(stmt: u64, index: u64) -> u64 = "duckdb_parameter_name"
+    fn param_type(stmt: u64, param_idx: u64) -> u32 = "duckdb_param_type"
+    fn param_logical_type(stmt: u64, param_idx: u64) -> u64 = "duckdb_param_logical_type"
+    fn clear_bindings(stmt: u64) -> i32 = "duckdb_clear_bindings"
+    fn prepared_statement_type(stmt: u64) -> u32 = "duckdb_prepared_statement_type"
+    fn prepared_statement_column_count(stmt: u64) -> u64 = "duckdb_prepared_statement_column_count"
+    fn prepared_statement_column_name(stmt: u64, col_idx: u64) -> u64 = "duckdb_prepared_statement_column_name"
+    fn prepared_statement_column_logical_type(stmt: u64, col_idx: u64) -> u64 = "duckdb_prepared_statement_column_logical_type"
+    fn prepared_statement_column_type(stmt: u64, col_idx: u64) -> u32 = "duckdb_prepared_statement_column_type"
+
+    fn bind_parameter_index(stmt: u64, mut param_idx_out: u64, name: std.ffi.CStr) -> i32 = "duckdb_bind_parameter_index"
+    fn bind_value(stmt: u64, param_idx: u64, val: u64) -> i32 = "duckdb_bind_value"
+    fn bind_boolean(stmt: u64, param_idx: u64, val: bool) -> i32 = "duckdb_bind_boolean"
+    fn bind_int8(stmt: u64, param_idx: u64, val: i8) -> i32 = "duckdb_bind_int8"
+    fn bind_int16(stmt: u64, param_idx: u64, val: i16) -> i32 = "duckdb_bind_int16"
+    fn bind_int32(stmt: u64, param_idx: u64, val: i32) -> i32 = "duckdb_bind_int32"
+    fn bind_int64(stmt: u64, param_idx: u64, val: i64) -> i32 = "duckdb_bind_int64"
+    fn bind_hugeint(stmt: u64, param_idx: u64, move val: DuckDbHugeInt) -> i32 = "duckdb_bind_hugeint"
+    fn bind_uhugeint(stmt: u64, param_idx: u64, move val: DuckDbUHugeInt) -> i32 = "duckdb_bind_uhugeint"
+    fn bind_decimal(stmt: u64, param_idx: u64, move val: DuckDbDecimal) -> i32 = "duckdb_bind_decimal"
+    fn bind_uint8(stmt: u64, param_idx: u64, val: u8) -> i32 = "duckdb_bind_uint8"
+    fn bind_uint16(stmt: u64, param_idx: u64, val: u16) -> i32 = "duckdb_bind_uint16"
+    fn bind_uint32(stmt: u64, param_idx: u64, val: u32) -> i32 = "duckdb_bind_uint32"
+    fn bind_uint64(stmt: u64, param_idx: u64, val: u64) -> i32 = "duckdb_bind_uint64"
+    fn bind_float(stmt: u64, param_idx: u64, val: f32) -> i32 = "duckdb_bind_float"
+    fn bind_double(stmt: u64, param_idx: u64, val: f64) -> i32 = "duckdb_bind_double"
+    fn bind_date(stmt: u64, param_idx: u64, move val: DuckDbDate) -> i32 = "duckdb_bind_date"
+    fn bind_time(stmt: u64, param_idx: u64, move val: DuckDbTime) -> i32 = "duckdb_bind_time"
+    fn bind_timestamp(stmt: u64, param_idx: u64, move val: DuckDbTimestamp) -> i32 = "duckdb_bind_timestamp"
+    fn bind_timestamp_tz(stmt: u64, param_idx: u64, move val: DuckDbTimestamp) -> i32 = "duckdb_bind_timestamp_tz"
+    fn bind_interval(stmt: u64, param_idx: u64, move val: DuckDbInterval) -> i32 = "duckdb_bind_interval"
+    fn bind_varchar(stmt: u64, param_idx: u64, val: std.ffi.CStr) -> i32 = "duckdb_bind_varchar"
+    fn bind_varchar_length(stmt: u64, param_idx: u64, @ptr val: [u8], length: u64) -> i32 = "duckdb_bind_varchar_length"
+    fn bind_blob(stmt: u64, param_idx: u64, @ptr data: [u8], length: u64) -> i32 = "duckdb_bind_blob"
+    fn bind_null(stmt: u64, param_idx: u64) -> i32 = "duckdb_bind_null"
+
+    fn execute_prepared(stmt: u64, mut out_result: DuckDbResult) -> i32 = "duckdb_execute_prepared"
+    fn execute_prepared_streaming(stmt: u64, mut out_result: DuckDbResult) -> i32 = "duckdb_execute_prepared_streaming"
+    fn extract_statements(connection: u64, sql: std.ffi.CStr, mut out_extracted: u64) -> u64 = "duckdb_extract_statements"
+    fn prepare_extracted_statement(connection: u64, extracted: u64, index: u64, mut out_stmt: u64) -> i32 = "duckdb_prepare_extracted_statement"
+    fn extract_statements_error(extracted: u64) -> u64 = "duckdb_extract_statements_error"
+    fn destroy_extracted(mut extracted: u64) -> () = "duckdb_destroy_extracted"
+
+    // --- Pending Results ---
+    fn pending_prepared(stmt: u64, mut out_pending: u64) -> i32 = "duckdb_pending_prepared"
+    fn pending_prepared_streaming(stmt: u64, mut out_pending: u64) -> i32 = "duckdb_pending_prepared_streaming"
+    fn destroy_pending(mut pending: u64) -> () = "duckdb_destroy_pending"
+    fn pending_error(pending: u64) -> u64 = "duckdb_pending_error"
+    fn pending_execute_task(pending: u64) -> u32 = "duckdb_pending_execute_task"
+    fn pending_execute_check_state(pending: u64) -> u32 = "duckdb_pending_execute_check_state"
+    fn execute_pending(pending: u64, mut out_result: DuckDbResult) -> i32 = "duckdb_execute_pending"
+    fn pending_execution_is_finished(state: u32) -> bool = "duckdb_pending_execution_is_finished"
+
+    // --- Data Chunks & Vectors ---
+    fn create_data_chunk(@ptr types: [u64], column_count: u64) -> u64 = "duckdb_create_data_chunk"
+    fn destroy_data_chunk(mut chunk: u64) -> () = "duckdb_destroy_data_chunk"
+    fn data_chunk_reset(chunk: u64) -> () = "duckdb_data_chunk_reset"
+    fn data_chunk_get_column_count(chunk: u64) -> u64 = "duckdb_data_chunk_get_column_count"
+    fn data_chunk_get_vector(chunk: u64, col_idx: u64) -> u64 = "duckdb_data_chunk_get_vector"
+    fn data_chunk_get_size(chunk: u64) -> u64 = "duckdb_data_chunk_get_size"
+    fn data_chunk_set_size(chunk: u64, size: u64) -> () = "duckdb_data_chunk_set_size"
+
+    fn create_vector(logical_type: u64, capacity: u64) -> u64 = "duckdb_create_vector"
+    fn destroy_vector(mut vec: u64) -> () = "duckdb_destroy_vector"
+    fn vector_get_column_type(vec: u64) -> u64 = "duckdb_vector_get_column_type"
+    fn vector_get_data(vec: u64) -> u64 = "duckdb_vector_get_data"
+    fn vector_get_validity(vec: u64) -> u64 = "duckdb_vector_get_validity"
+    fn vector_ensure_validity_writable(vec: u64) -> () = "duckdb_vector_ensure_validity_writable"
+    fn vector_assign_string_element(vec: u64, index: u64, s: std.ffi.CStr) -> () = "duckdb_vector_assign_string_element"
+    fn vector_assign_string_element_len(vec: u64, index: u64, @ptr s: [u8], len: u64) -> () = "duckdb_vector_assign_string_element_len"
+    fn list_vector_get_child(vec: u64) -> u64 = "duckdb_list_vector_get_child"
+    fn list_vector_get_size(vec: u64) -> u64 = "duckdb_list_vector_get_size"
+    fn list_vector_set_size(vec: u64, size: u64) -> i32 = "duckdb_list_vector_set_size"
+    fn list_vector_reserve(vec: u64, cap: u64) -> i32 = "duckdb_list_vector_reserve"
+    fn struct_vector_get_child(vec: u64, index: u64) -> u64 = "duckdb_struct_vector_get_child"
+    fn array_vector_get_child(vec: u64) -> u64 = "duckdb_array_vector_get_child"
+    fn validity_row_is_valid(validity: u64, row: u64) -> bool = "duckdb_validity_row_is_valid"
+    fn validity_set_row_validity(validity: u64, row: u64, valid: bool) -> () = "duckdb_validity_set_row_validity"
+    fn validity_set_row_invalid(validity: u64, row: u64) -> () = "duckdb_validity_set_row_invalid"
+    fn validity_set_row_valid(validity: u64, row: u64) -> () = "duckdb_validity_set_row_valid"
+
+    // --- Logical Types ---
+    fn create_logical_type(type_id: u32) -> u64 = "duckdb_create_logical_type"
+    fn logical_type_get_alias(logical_type: u64) -> u64 = "duckdb_logical_type_get_alias"
+    fn logical_type_set_alias(logical_type: u64, alias: std.ffi.CStr) -> () = "duckdb_logical_type_set_alias"
+    fn create_list_type(child_type: u64) -> u64 = "duckdb_create_list_type"
+    fn create_array_type(child_type: u64, array_size: u64) -> u64 = "duckdb_create_array_type"
+    fn create_map_type(key_type: u64, value_type: u64) -> u64 = "duckdb_create_map_type"
+    fn create_struct_type(@ptr member_types: [u64], @ptr member_names: [u64], member_count: u64) -> u64 = "duckdb_create_struct_type"
+    fn create_union_type(@ptr member_types: [u64], @ptr member_names: [u64], member_count: u64) -> u64 = "duckdb_create_union_type"
+    fn create_enum_type(@ptr member_names: [u64], member_count: u64) -> u64 = "duckdb_create_enum_type"
+    fn create_decimal_type(width: u8, scale: u8) -> u64 = "duckdb_create_decimal_type"
+    fn get_type_id(logical_type: u64) -> u32 = "duckdb_get_type_id"
+    fn decimal_width(logical_type: u64) -> u8 = "duckdb_decimal_width"
+    fn decimal_scale(logical_type: u64) -> u8 = "duckdb_decimal_scale"
+    fn decimal_internal_type(logical_type: u64) -> u32 = "duckdb_decimal_internal_type"
+    fn enum_internal_type(logical_type: u64) -> u32 = "duckdb_enum_internal_type"
+    fn enum_dictionary_size(logical_type: u64) -> u32 = "duckdb_enum_dictionary_size"
+    fn enum_dictionary_value(logical_type: u64, index: u64) -> u64 = "duckdb_enum_dictionary_value"
+    fn list_type_child_type(logical_type: u64) -> u64 = "duckdb_list_type_child_type"
+    fn array_type_child_type(logical_type: u64) -> u64 = "duckdb_array_type_child_type"
+    fn array_type_array_size(logical_type: u64) -> u64 = "duckdb_array_type_array_size"
+    fn map_type_key_type(logical_type: u64) -> u64 = "duckdb_map_type_key_type"
+    fn map_type_value_type(logical_type: u64) -> u64 = "duckdb_map_type_value_type"
+    fn struct_type_child_count(logical_type: u64) -> u64 = "duckdb_struct_type_child_count"
+    fn struct_type_child_name(logical_type: u64, index: u64) -> u64 = "duckdb_struct_type_child_name"
+    fn struct_type_child_type(logical_type: u64, index: u64) -> u64 = "duckdb_struct_type_child_type"
+    fn union_type_member_count(logical_type: u64) -> u64 = "duckdb_union_type_member_count"
+    fn union_type_member_name(logical_type: u64, index: u64) -> u64 = "duckdb_union_type_member_name"
+    fn union_type_member_type(logical_type: u64, index: u64) -> u64 = "duckdb_union_type_member_type"
+    fn geometry_type_get_crs(logical_type: u64) -> u64 = "duckdb_geometry_type_get_crs"
+    fn destroy_logical_type(mut logical_type: u64) -> () = "duckdb_destroy_logical_type"
+
+    // --- DuckDB Values (for composite parameter binding & appender_value) ---
+    fn destroy_value(mut value: u64) -> () = "duckdb_destroy_value"
+    fn create_null_value() -> u64 = "duckdb_create_null_value"
+    fn is_null_value(val: u64) -> bool = "duckdb_is_null_value"
+    fn create_bool(input: bool) -> u64 = "duckdb_create_bool"
+    fn create_int8(input: i8) -> u64 = "duckdb_create_int8"
+    fn create_uint8(input: u8) -> u64 = "duckdb_create_uint8"
+    fn create_int16(input: i16) -> u64 = "duckdb_create_int16"
+    fn create_uint16(input: u16) -> u64 = "duckdb_create_uint16"
+    fn create_int32(input: i32) -> u64 = "duckdb_create_int32"
+    fn create_uint32(input: u32) -> u64 = "duckdb_create_uint32"
+    fn create_int64(input: i64) -> u64 = "duckdb_create_int64"
+    fn create_uint64(input: u64) -> u64 = "duckdb_create_uint64"
+    fn create_hugeint(move input: DuckDbHugeInt) -> u64 = "duckdb_create_hugeint"
+    fn create_uhugeint(move input: DuckDbUHugeInt) -> u64 = "duckdb_create_uhugeint"
+    fn create_bignum(move input: DuckDbBignum) -> u64 = "duckdb_create_bignum"
+    fn create_decimal(move input: DuckDbDecimal) -> u64 = "duckdb_create_decimal"
+    fn create_float(input: f32) -> u64 = "duckdb_create_float"
+    fn create_double(input: f64) -> u64 = "duckdb_create_double"
+    fn create_date(move input: DuckDbDate) -> u64 = "duckdb_create_date"
+    fn create_time(move input: DuckDbTime) -> u64 = "duckdb_create_time"
+    fn create_time_ns(move input: DuckDbTimeNs) -> u64 = "duckdb_create_time_ns"
+    fn create_time_tz_value(move input: DuckDbTimeTz) -> u64 = "duckdb_create_time_tz_value"
+    fn create_timestamp(move input: DuckDbTimestamp) -> u64 = "duckdb_create_timestamp"
+    fn create_timestamp_tz(move input: DuckDbTimestamp) -> u64 = "duckdb_create_timestamp_tz"
+    fn create_timestamp_tz_ns(move input: DuckDbTimestampNs) -> u64 = "duckdb_create_timestamp_tz_ns"
+    fn create_timestamp_s(move input: DuckDbTimestampS) -> u64 = "duckdb_create_timestamp_s"
+    fn create_timestamp_ms(move input: DuckDbTimestampMs) -> u64 = "duckdb_create_timestamp_ms"
+    fn create_timestamp_ns(move input: DuckDbTimestampNs) -> u64 = "duckdb_create_timestamp_ns"
+    fn create_interval(move input: DuckDbInterval) -> u64 = "duckdb_create_interval"
+    fn create_varchar_length(@ptr text: [u8], length: u64) -> u64 = "duckdb_create_varchar_length"
+    fn create_blob(@ptr data: [u8], length: u64) -> u64 = "duckdb_create_blob"
+    fn create_bit(move input: DuckDbBit) -> u64 = "duckdb_create_bit"
+    fn create_uuid(move input: DuckDbUHugeInt) -> u64 = "duckdb_create_uuid"
+    fn create_enum_value(logical_type: u64, value: u64) -> u64 = "duckdb_create_enum_value"
+    fn create_list_value(child_type: u64, @ptr values: [u64], value_count: u64) -> u64 = "duckdb_create_list_value"
+    fn create_array_value(child_type: u64, @ptr values: [u64], value_count: u64) -> u64 = "duckdb_create_array_value"
+    fn create_struct_value(struct_type: u64, @ptr values: [u64]) -> u64 = "duckdb_create_struct_value"
+    fn create_map_value(map_type: u64, @ptr keys: [u64], @ptr values: [u64], entry_count: u64) -> u64 = "duckdb_create_map_value"
+    fn create_union_value(union_type: u64, tag_index: u64, value: u64) -> u64 = "duckdb_create_union_value"
+    fn value_to_string(value: u64) -> u64 = "duckdb_value_to_string"
+
+    // --- Appender (High-Throughput Bulk Load) ---
+    fn appender_create(connection: u64, schema: Option<std.ffi.CStr>, table: std.ffi.CStr, mut out_appender: u64) -> i32 = "duckdb_appender_create"
+    fn appender_create_ext(connection: u64, catalog: Option<std.ffi.CStr>, schema: Option<std.ffi.CStr>, table: std.ffi.CStr, mut out_appender: u64) -> i32 = "duckdb_appender_create_ext"
+    fn appender_column_count(appender: u64) -> u64 = "duckdb_appender_column_count"
+    fn appender_column_type(appender: u64, col_idx: u64) -> u64 = "duckdb_appender_column_type"
+    fn appender_error(appender: u64) -> u64 = "duckdb_appender_error"
+    fn appender_error_data(appender: u64) -> u64 = "duckdb_appender_error_data"
+    fn appender_flush(appender: u64) -> i32 = "duckdb_appender_flush"
+    fn appender_clear(appender: u64) -> i32 = "duckdb_appender_clear"
+    fn appender_close(appender: u64) -> i32 = "duckdb_appender_close"
+    fn appender_destroy(mut appender: u64) -> i32 = "duckdb_appender_destroy"
+    fn appender_add_column(appender: u64, name: std.ffi.CStr) -> i32 = "duckdb_appender_add_column"
+    fn appender_clear_columns(appender: u64) -> i32 = "duckdb_appender_clear_columns"
+    fn appender_begin_row(appender: u64) -> i32 = "duckdb_appender_begin_row"
+    fn appender_end_row(appender: u64) -> i32 = "duckdb_appender_end_row"
+    fn append_default(appender: u64) -> i32 = "duckdb_append_default"
+    fn append_bool(appender: u64, value: bool) -> i32 = "duckdb_append_bool"
+    fn append_int8(appender: u64, value: i8) -> i32 = "duckdb_append_int8"
+    fn append_int16(appender: u64, value: i16) -> i32 = "duckdb_append_int16"
+    fn append_int32(appender: u64, value: i32) -> i32 = "duckdb_append_int32"
+    fn append_int64(appender: u64, value: i64) -> i32 = "duckdb_append_int64"
+    fn append_hugeint(appender: u64, move value: DuckDbHugeInt) -> i32 = "duckdb_append_hugeint"
+    fn append_uint8(appender: u64, value: u8) -> i32 = "duckdb_append_uint8"
+    fn append_uint16(appender: u64, value: u16) -> i32 = "duckdb_append_uint16"
+    fn append_uint32(appender: u64, value: u32) -> i32 = "duckdb_append_uint32"
+    fn append_uint64(appender: u64, value: u64) -> i32 = "duckdb_append_uint64"
+    fn append_uhugeint(appender: u64, move value: DuckDbUHugeInt) -> i32 = "duckdb_append_uhugeint"
+    fn append_float(appender: u64, value: f32) -> i32 = "duckdb_append_float"
+    fn append_double(appender: u64, value: f64) -> i32 = "duckdb_append_double"
+    fn append_date(appender: u64, move value: DuckDbDate) -> i32 = "duckdb_append_date"
+    fn append_time(appender: u64, move value: DuckDbTime) -> i32 = "duckdb_append_time"
+    fn append_timestamp(appender: u64, move value: DuckDbTimestamp) -> i32 = "duckdb_append_timestamp"
+    fn append_interval(appender: u64, move value: DuckDbInterval) -> i32 = "duckdb_append_interval"
+    fn append_varchar_length(appender: u64, @ptr val: [u8], length: u64) -> i32 = "duckdb_append_varchar_length"
+    fn append_blob(appender: u64, @ptr data: [u8], length: u64) -> i32 = "duckdb_append_blob"
+    fn append_null(appender: u64) -> i32 = "duckdb_append_null"
+    fn append_value(appender: u64, value: u64) -> i32 = "duckdb_append_value"
+    fn append_data_chunk(appender: u64, chunk: u64) -> i32 = "duckdb_append_data_chunk"
+
+    // --- Table Description ---
+    fn table_description_create_ext(connection: u64, catalog: Option<std.ffi.CStr>, schema: Option<std.ffi.CStr>, table: std.ffi.CStr, mut out_desc: u64) -> i32 = "duckdb_table_description_create_ext"
+    fn table_description_destroy(mut desc: u64) -> () = "duckdb_table_description_destroy"
+    fn table_description_error(desc: u64) -> u64 = "duckdb_table_description_error"
+    fn column_has_default(desc: u64, index: u64, mut out_has_default: bool) -> i32 = "duckdb_column_has_default"
+    fn table_description_get_column_count(desc: u64) -> u64 = "duckdb_table_description_get_column_count"
+    fn table_description_get_column_name(desc: u64, index: u64) -> u64 = "duckdb_table_description_get_column_name"
+    fn table_description_get_column_type(desc: u64, index: u64) -> u64 = "duckdb_table_description_get_column_type"
+
+    // --- DateTime & Numeric Helpers ---
+    fn from_date(move date: DuckDbDate) -> DuckDbDateStruct = "duckdb_from_date"
+    fn to_date(move date: DuckDbDateStruct) -> DuckDbDate = "duckdb_to_date"
+    fn is_finite_date(move date: DuckDbDate) -> bool = "duckdb_is_finite_date"
+    fn from_time(move time: DuckDbTime) -> DuckDbTimeStruct = "duckdb_from_time"
+    fn to_time(move time: DuckDbTimeStruct) -> DuckDbTime = "duckdb_to_time"
+    fn create_time_tz(micros: i64, offset: i32) -> DuckDbTimeTz = "duckdb_create_time_tz"
+    fn from_time_tz(move tz: DuckDbTimeTz) -> DuckDbTimeTzStruct = "duckdb_from_time_tz"
+    fn from_timestamp(move ts: DuckDbTimestamp) -> DuckDbTimestampStruct = "duckdb_from_timestamp"
+    fn to_timestamp(move ts: DuckDbTimestampStruct) -> DuckDbTimestamp = "duckdb_to_timestamp"
+    fn is_finite_timestamp(move ts: DuckDbTimestamp) -> bool = "duckdb_is_finite_timestamp"
+    fn hugeint_to_double(move val: DuckDbHugeInt) -> f64 = "duckdb_hugeint_to_double"
+    fn double_to_hugeint(val: f64) -> DuckDbHugeInt = "duckdb_double_to_hugeint"
+    fn uhugeint_to_double(move val: DuckDbUHugeInt) -> f64 = "duckdb_uhugeint_to_double"
+    fn double_to_uhugeint(val: f64) -> DuckDbUHugeInt = "duckdb_double_to_uhugeint"
+    fn decimal_to_double(move val: DuckDbDecimal) -> f64 = "duckdb_decimal_to_double"
+    fn double_to_decimal(val: f64, width: u8, scale: u8) -> DuckDbDecimal = "duckdb_double_to_decimal"
+
+    // --- Arrow C Data Interface ---
+    fn to_arrow_schema(
+        arrow_options: u64,
+        @ptr types: [u64],
+        @ptr names: [u64],
+        column_count: u64,
+        mut out_schema: ArrowSchema,
+    ) -> u64 = "duckdb_to_arrow_schema"
+    fn data_chunk_to_arrow(
+        arrow_options: u64,
+        chunk: u64,
+        mut out_array: ArrowArray,
+    ) -> u64 = "duckdb_data_chunk_to_arrow"
+    fn schema_from_arrow(
+        connection: u64,
+        mut schema: ArrowSchema,
+        mut out_converted: u64,
+    ) -> u64 = "duckdb_schema_from_arrow"
+    fn data_chunk_from_arrow(
+        connection: u64,
+        mut array: ArrowArray,
+        converted_schema: u64,
+        mut out_chunk: u64,
+    ) -> u64 = "duckdb_data_chunk_from_arrow"
+    fn destroy_arrow_converted_schema(mut converted: u64) -> () = "duckdb_destroy_arrow_converted_schema"
+
+    // --- Scalar, Table & Aggregate UDF Registration ---
+    fn create_scalar_function() -> u64 = "duckdb_create_scalar_function"
+    fn destroy_scalar_function(mut func: u64) -> () = "duckdb_destroy_scalar_function"
+    fn scalar_function_set_name(func: u64, name: std.ffi.CStr) -> () = "duckdb_scalar_function_set_name"
+    fn scalar_function_set_varargs(func: u64, logical_type: u64) -> () = "duckdb_scalar_function_set_varargs"
+    fn scalar_function_set_special_handling(func: u64) -> () = "duckdb_scalar_function_set_special_handling"
+    fn scalar_function_set_volatile(func: u64) -> () = "duckdb_scalar_function_set_volatile"
+    fn scalar_function_add_parameter(func: u64, logical_type: u64) -> () = "duckdb_scalar_function_add_parameter"
+    fn scalar_function_set_return_type(func: u64, logical_type: u64) -> () = "duckdb_scalar_function_set_return_type"
+    fn scalar_function_set_extra_info(func: u64, extra_info: u64, destroy_cb: u64) -> () = "duckdb_scalar_function_set_extra_info"
+    fn scalar_function_set_function(func: u64, callback: u64) -> () = "duckdb_scalar_function_set_function"
+    fn register_scalar_function(con: u64, func: u64) -> i32 = "duckdb_register_scalar_function"
+    fn scalar_function_get_extra_info(info: u64) -> u64 = "duckdb_scalar_function_get_extra_info"
+    fn scalar_function_set_error(info: u64, err: std.ffi.CStr) -> () = "duckdb_scalar_function_set_error"
+
+    fn create_table_function() -> u64 = "duckdb_create_table_function"
+    fn destroy_table_function(mut func: u64) -> () = "duckdb_destroy_table_function"
+    fn table_function_set_name(func: u64, name: std.ffi.CStr) -> () = "duckdb_table_function_set_name"
+    fn table_function_add_parameter(func: u64, logical_type: u64) -> () = "duckdb_table_function_add_parameter"
+    fn table_function_add_named_parameter(func: u64, name: std.ffi.CStr, logical_type: u64) -> () = "duckdb_table_function_add_named_parameter"
+    fn table_function_set_extra_info(func: u64, extra_info: u64, destroy_cb: u64) -> () = "duckdb_table_function_set_extra_info"
+    fn table_function_set_bind(func: u64, bind_cb: u64) -> () = "duckdb_table_function_set_bind"
+    fn table_function_set_init(func: u64, init_cb: u64) -> () = "duckdb_table_function_set_init"
+    fn table_function_set_local_init(func: u64, init_cb: u64) -> () = "duckdb_table_function_set_local_init"
+    fn table_function_set_function(func: u64, scan_cb: u64) -> () = "duckdb_table_function_set_function"
+    fn table_function_supports_projection_pushdown(func: u64, pushdown: bool) -> () = "duckdb_table_function_supports_projection_pushdown"
+    fn register_table_function(con: u64, func: u64) -> i32 = "duckdb_register_table_function"
+    fn bind_get_extra_info(info: u64) -> u64 = "duckdb_bind_get_extra_info"
+    fn bind_add_result_column(info: u64, name: std.ffi.CStr, logical_type: u64) -> () = "duckdb_bind_add_result_column"
+    fn bind_get_parameter_count(info: u64) -> u64 = "duckdb_bind_get_parameter_count"
+    fn bind_get_parameter(info: u64, index: u64) -> u64 = "duckdb_bind_get_parameter"
+    fn bind_get_named_parameter(info: u64, name: std.ffi.CStr) -> u64 = "duckdb_bind_get_named_parameter"
+    fn bind_set_bind_data(info: u64, bind_data: u64, destroy_cb: u64) -> () = "duckdb_bind_set_bind_data"
+    fn bind_set_cardinality(info: u64, cardinality: u64, is_exact: bool) -> () = "duckdb_bind_set_cardinality"
+    fn bind_set_error(info: u64, err: std.ffi.CStr) -> () = "duckdb_bind_set_error"
+    fn init_get_bind_data(info: u64) -> u64 = "duckdb_init_get_bind_data"
+    fn init_set_init_data(info: u64, init_data: u64, destroy_cb: u64) -> () = "duckdb_init_set_init_data"
+    fn init_get_column_count(info: u64) -> u64 = "duckdb_init_get_column_count"
+    fn init_get_column_index(info: u64, col_idx: u64) -> u64 = "duckdb_init_get_column_index"
+    fn init_set_max_threads(info: u64, max_threads: u64) -> () = "duckdb_init_set_max_threads"
+    fn init_set_error(info: u64, err: std.ffi.CStr) -> () = "duckdb_init_set_error"
+    fn function_get_bind_data(info: u64) -> u64 = "duckdb_function_get_bind_data"
+    fn function_get_init_data(info: u64) -> u64 = "duckdb_function_get_init_data"
+    fn function_set_error(info: u64, err: std.ffi.CStr) -> () = "duckdb_function_set_error"
+}

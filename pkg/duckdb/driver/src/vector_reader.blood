@@ -1,0 +1,388 @@
+namespace duckdb.driver
+
+@derive(Eq, Show)
+pub struct ColumnMeta {
+    pub name: str
+    pub type_id: LogicalTypeId
+    pub logical_type: LogicalType
+}
+
+// High-performance pull-based columnar QueryResult (mirrors DuckDB.NET DuckDBDataReader + VectorDataReader).
+// Fetches one DuckDB DataChunk (up to 2,048 rows) at a time and reads column vectors directly without row boxing.
+pub linear struct QueryResult {
+    priv raw: duckdb.sys.DuckDbResult
+    priv columns: Vec<ColumnMeta>
+    priv current_chunk: u64
+    priv chunk_size: u64
+    priv row_in_chunk: u64
+    priv has_current_row: bool
+    priv exhausted: bool
+    priv is_streaming: bool
+}
+
+pub fn QueryResult.from_native(move raw: duckdb.sys.DuckDbResult) -> QueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    let col_count = duckdb.sys.DuckDbApi.column_count(mut raw)
+    let cols = Vec.with_capacity<ColumnMeta>(col_count)
+    for i in 0..col_count {
+        let name_ptr = duckdb.sys.DuckDbApi.column_name(mut raw, i)
+        let name = duckdb.sys.read_cstr_lossy(name_ptr)
+        let type_id = LogicalTypeId.from_c(duckdb.sys.DuckDbApi.column_type(mut raw, i))
+        let lt_h = duckdb.sys.DuckDbApi.column_logical_type(mut raw, i)
+        let lt = LogicalType.from_native(lt_h)
+        if lt_h != 0 {
+            duckdb.sys.DuckDbApi.destroy_logical_type(mut lt_h)
+        }
+        cols.push(ColumnMeta { name: move name, type_id, logical_type: move lt })
+    }
+    let streaming = duckdb.sys.DuckDbApi.result_is_streaming(move raw)
+    QueryResult {
+        raw: move raw
+        columns: move cols
+        current_chunk: 0
+        chunk_size: 0
+        row_in_chunk: 0
+        has_current_row: false
+        exhausted: false
+        is_streaming: streaming
+    }
+}
+
+pub fn QueryResult.column_count(qr: QueryResult) -> u64 {
+    qr.columns.len()
+}
+
+pub fn QueryResult.columns(qr: QueryResult) -> [ColumnMeta] {
+    qr.columns.view_of()
+}
+
+pub fn QueryResult.column_name(qr: QueryResult, col_idx: u64) -> str fails { DuckDbError } {
+    if col_idx >= qr.columns.len() {
+        fail DuckDbError.new(.ColumnOutOfRange, "Column index $col_idx out of range (count=${qr.columns.len()})")
+    }
+    qr.columns[col_idx].name.clone()
+}
+
+pub fn QueryResult.rows_changed(mut qr: QueryResult) -> u64 needs { duckdb.sys.DuckDbApi } {
+    duckdb.sys.DuckDbApi.rows_changed(mut qr.raw)
+}
+
+pub fn QueryResult.statement_type(qr: QueryResult) -> u32 needs { duckdb.sys.DuckDbApi } {
+    duckdb.sys.DuckDbApi.result_statement_type(move qr.raw)
+}
+
+pub fn QueryResult.is_streaming(qr: QueryResult) -> bool {
+    qr.is_streaming
+}
+
+// Advance cursor to the next row, lazily fetching the next columnar DataChunk when needed.
+pub fn QueryResult.next_row(mut qr: QueryResult) -> bool needs { duckdb.sys.DuckDbApi } {
+    if qr.exhausted {
+        return false
+    }
+    if qr.has_current_row {
+        let next = qr.row_in_chunk + 1
+        if next < qr.chunk_size {
+            qr.row_in_chunk = next
+            return true
+        }
+    }
+    // Fetch next non-empty chunk
+    loop {
+        if qr.current_chunk != 0 {
+            let old = qr.current_chunk
+            qr.current_chunk = 0
+            duckdb.sys.DuckDbApi.destroy_data_chunk(mut old)
+        }
+        let chunk = if qr.is_streaming {
+            duckdb.sys.DuckDbApi.stream_fetch_chunk(move qr.raw)
+        } else {
+            duckdb.sys.DuckDbApi.fetch_chunk(move qr.raw)
+        }
+        if chunk == 0 {
+            qr.exhausted = true
+            qr.has_current_row = false
+            qr.chunk_size = 0
+            qr.row_in_chunk = 0
+            return false
+        }
+        let sz = duckdb.sys.DuckDbApi.data_chunk_get_size(chunk)
+        if sz == 0 {
+            let empty = chunk
+            duckdb.sys.DuckDbApi.destroy_data_chunk(mut empty)
+            continue
+        }
+        qr.current_chunk = chunk
+        qr.chunk_size = sz
+        qr.row_in_chunk = 0
+        qr.has_current_row = true
+        return true
+    }
+}
+
+pub fn QueryResult.is_null(qr: QueryResult, col_idx: u64) -> bool needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    ensure_row_and_col(qr, col_idx)?
+    let vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(qr.current_chunk, col_idx)
+    let validity = duckdb.sys.DuckDbApi.vector_get_validity(vec)
+    !duckdb.sys.validity_is_valid(validity, qr.row_in_chunk)
+}
+
+// --- Zero-boxing typed column getters on the active row ---
+
+pub fn QueryResult.get_bool(qr: QueryResult, col_idx: u64) -> bool needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match qr.get_value(col_idx)? {
+        .Bool(v) => v,
+        _ => fail DuckDbError.new(.TypeMismatch, "Column $col_idx is not BOOLEAN"),
+    }
+}
+
+pub fn QueryResult.get_i32(qr: QueryResult, col_idx: u64) -> i32 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match qr.get_value(col_idx)? {
+        .Int32(v) => v,
+        .Int16(v) => v.to_i32(),
+        .Int8(v) => v.to_i32(),
+        _ => fail DuckDbError.new(.TypeMismatch, "Column $col_idx is not INTEGER"),
+    }
+}
+
+pub fn QueryResult.get_i64(qr: QueryResult, col_idx: u64) -> i64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match qr.get_value(col_idx)? {
+        .Int64(v) => v,
+        .Int32(v) => v.to_i64(),
+        .Int16(v) => v.to_i64(),
+        .Int8(v) => v.to_i64(),
+        _ => fail DuckDbError.new(.TypeMismatch, "Column $col_idx is not BIGINT"),
+    }
+}
+
+pub fn QueryResult.get_u64(qr: QueryResult, col_idx: u64) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match qr.get_value(col_idx)? {
+        .UInt64(v) => v,
+        .UInt32(v) => v.to_u64(),
+        .UInt16(v) => v.to_u64(),
+        .UInt8(v) => v.to_u64(),
+        _ => fail DuckDbError.new(.TypeMismatch, "Column $col_idx is not UBIGINT"),
+    }
+}
+
+pub fn QueryResult.get_f64(qr: QueryResult, col_idx: u64) -> f64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match qr.get_value(col_idx)? {
+        .Double(v) => v,
+        .Float(v) => v.to_f64(),
+        _ => fail DuckDbError.new(.TypeMismatch, "Column $col_idx is not DOUBLE"),
+    }
+}
+
+pub fn QueryResult.get_str(qr: QueryResult, col_idx: u64) -> str needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match qr.get_value(col_idx)? {
+        .Varchar(s) => s,
+        .Enum(s) => s,
+        _ => fail DuckDbError.new(.TypeMismatch, "Column $col_idx is not VARCHAR"),
+    }
+}
+
+pub fn QueryResult.get_blob(qr: QueryResult, col_idx: u64) -> Vec<u8> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match qr.get_value(col_idx)? {
+        .Blob(b) => b,
+        .Geometry(b) => b,
+        _ => fail DuckDbError.new(.TypeMismatch, "Column $col_idx is not BLOB"),
+    }
+}
+
+pub fn QueryResult.get_value(qr: QueryResult, col_idx: u64) -> DuckDbValue needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    ensure_row_and_col(qr, col_idx)?
+    let vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(qr.current_chunk, col_idx)
+    read_vector_value(vec, qr.columns[col_idx].logical_type, qr.row_in_chunk)?
+}
+
+// Read the entire current row as owned DuckDbValues (for unknown-shape dynamic SQL streaming).
+pub fn QueryResult.read_row_values(qr: QueryResult) -> Vec<DuckDbValue> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    if !qr.has_current_row || qr.current_chunk == 0 {
+        fail DuckDbError.new(.InvalidState, "No active row; call next_row() first")
+    }
+    let n = qr.columns.len()
+    let row = Vec.with_capacity<DuckDbValue>(n)
+    for col in 0..n {
+        let vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(qr.current_chunk, col)
+        row.push(read_vector_value(vec, qr.columns[col].logical_type, qr.row_in_chunk)?)
+    }
+    row
+}
+
+pub fn QueryResult.close(move qr: QueryResult) needs { duckdb.sys.DuckDbApi } {
+    let QueryResult { raw, current_chunk, .. } = move qr
+    if current_chunk != 0 {
+        let c = current_chunk
+        duckdb.sys.DuckDbApi.destroy_data_chunk(mut c)
+    }
+    let res = raw
+    duckdb.sys.DuckDbApi.destroy_result(mut res)
+}
+
+priv fn ensure_row_and_col(qr: QueryResult, col_idx: u64) fails { DuckDbError } {
+    if !qr.has_current_row || qr.current_chunk == 0 {
+        fail DuckDbError.new(.InvalidState, "No active row; call next_row() first")
+    }
+    if col_idx >= qr.columns.len() {
+        fail DuckDbError.new(.ColumnOutOfRange, "Column index $col_idx out of range (count=${qr.columns.len()})")
+    }
+}
+
+// Recursive columnar VectorDataReader decoding every DuckDB type directly from native vector memory.
+priv fn read_vector_value(vec: u64, lt: LogicalType, row_idx: u64) -> DuckDbValue needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let validity = duckdb.sys.DuckDbApi.vector_get_validity(vec)
+    if !duckdb.sys.validity_is_valid(validity, row_idx) {
+        return .Null
+    }
+    let data_ptr = duckdb.sys.DuckDbApi.vector_get_data(vec)
+
+    match lt {
+        .Alias { inner, .. } => read_vector_value(vec, inner.view(), row_idx)?,
+        .Primitive(id) => read_primitive_vector(data_ptr, id, row_idx)?,
+        .Decimal { width, scale, internal } => {
+            let unscaled = match internal {
+                .SmallInt => HugeInt.from_i64(std.ffi.Ptr.from_raw<i16>(data_ptr).read_at(row_idx).to_i64()),
+                .Integer => HugeInt.from_i64(std.ffi.Ptr.from_raw<i32>(data_ptr).read_at(row_idx).to_i64()),
+                .BigInt => HugeInt.from_i64(std.ffi.Ptr.from_raw<i64>(data_ptr).read_at(row_idx)),
+                .HugeInt => HugeInt.from_c(std.ffi.Ptr.from_raw<duckdb.sys.DuckDbHugeInt>(data_ptr).read_at(row_idx)),
+                _ => fail DuckDbError.new(.InvalidType, "Unexpected decimal physical type"),
+            }
+            DuckDbValue.Decimal(DecimalValue { width, scale, unscaled })
+        },
+        .Enum { values, internal } => {
+            let idx: u64 = match internal {
+                .UTinyInt => std.ffi.Ptr.from_raw<u8>(data_ptr).read_at(row_idx).to_u64(),
+                .USmallInt => std.ffi.Ptr.from_raw<u16>(data_ptr).read_at(row_idx).to_u64(),
+                .UInteger => std.ffi.Ptr.from_raw<u32>(data_ptr).read_at(row_idx).to_u64(),
+                _ => fail DuckDbError.new(.InvalidType, "Unexpected ENUM physical type"),
+            }
+            if idx >= values.len() {
+                fail DuckDbError.new(.DataCorruption, "ENUM index $idx out of bounds")
+            }
+            DuckDbValue.Enum(values[idx].clone())
+        },
+        .Geometry { .. } => {
+            let st = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbStringT>(data_ptr).read_at(row_idx)
+            DuckDbValue.Geometry(duckdb.sys.read_string_t_bytes(st))
+        },
+        .List(child_lt) => {
+            let entry = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbListEntry>(data_ptr).read_at(row_idx)
+            let child_vec = duckdb.sys.DuckDbApi.list_vector_get_child(vec)
+            let out = Vec.with_capacity<DuckDbValue>(entry.length)
+            for i in 0..entry.length {
+                out.push(read_vector_value(child_vec, child_lt.view(), entry.offset + i)?)
+            }
+            DuckDbValue.List(move out)
+        },
+        .Array { child, size } => {
+            let child_vec = duckdb.sys.DuckDbApi.array_vector_get_child(vec)
+            let base = row_idx * size
+            let out = Vec.with_capacity<DuckDbValue>(size)
+            for i in 0..size {
+                out.push(read_vector_value(child_vec, child.view(), base + i)?)
+            }
+            DuckDbValue.Array(move out)
+        },
+        .Struct(fields) => {
+            let out = Vec.with_capacity<StructFieldValue>(fields.len())
+            for i in 0..fields.len() {
+                let child_vec = duckdb.sys.DuckDbApi.struct_vector_get_child(vec, i)
+                let val = read_vector_value(child_vec, fields[i].field_type, row_idx)?
+                out.push(StructFieldValue { name: fields[i].name.clone(), value: move val })
+            }
+            DuckDbValue.Struct(move out)
+        },
+        .Map { key, value } => {
+            // DuckDB represents MAP(K, V) physically as LIST<STRUCT<key: K, value: V>>
+            let entry = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbListEntry>(data_ptr).read_at(row_idx)
+            let struct_vec = duckdb.sys.DuckDbApi.list_vector_get_child(vec)
+            let key_vec = duckdb.sys.DuckDbApi.struct_vector_get_child(struct_vec, 0)
+            let val_vec = duckdb.sys.DuckDbApi.struct_vector_get_child(struct_vec, 1)
+            let out = Vec.with_capacity<MapEntryValue>(entry.length)
+            for i in 0..entry.length {
+                let pos = entry.offset + i
+                let k = read_vector_value(key_vec, key.view(), pos)?
+                let v = read_vector_value(val_vec, value.view(), pos)?
+                out.push(MapEntryValue { key: move k, value: move v })
+            }
+            DuckDbValue.Map(move out)
+        },
+        .Union(members) => {
+            // DuckDB UNION child 0 is a UTINYINT tag; child (tag + 1) is the active member
+            let tag_vec = duckdb.sys.DuckDbApi.struct_vector_get_child(vec, 0)
+            let tag_data = duckdb.sys.DuckDbApi.vector_get_data(tag_vec)
+            let tag_idx = std.ffi.Ptr.from_raw<u8>(tag_data).read_at(row_idx).to_u64()
+            if tag_idx >= members.len() {
+                fail DuckDbError.new(.DataCorruption, "UNION tag index $tag_idx out of bounds")
+            }
+            let member_vec = duckdb.sys.DuckDbApi.struct_vector_get_child(vec, tag_idx + 1)
+            let member_val = read_vector_value(member_vec, members[tag_idx].field_type, row_idx)?
+            DuckDbValue.Union {
+                tag: members[tag_idx].name.clone()
+                value: Box.new(move member_val)
+            }
+        },
+    }
+}
+
+priv fn read_primitive_vector(data_ptr: u64, id: LogicalTypeId, row_idx: u64) -> DuckDbValue needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match id {
+        .Boolean => .Bool(std.ffi.Ptr.from_raw<bool>(data_ptr).read_at(row_idx)),
+        .TinyInt => .Int8(std.ffi.Ptr.from_raw<i8>(data_ptr).read_at(row_idx)),
+        .SmallInt => .Int16(std.ffi.Ptr.from_raw<i16>(data_ptr).read_at(row_idx)),
+        .Integer => .Int32(std.ffi.Ptr.from_raw<i32>(data_ptr).read_at(row_idx)),
+        .BigInt => .Int64(std.ffi.Ptr.from_raw<i64>(data_ptr).read_at(row_idx)),
+        .UTinyInt => .UInt8(std.ffi.Ptr.from_raw<u8>(data_ptr).read_at(row_idx)),
+        .USmallInt => .UInt16(std.ffi.Ptr.from_raw<u16>(data_ptr).read_at(row_idx)),
+        .UInteger => .UInt32(std.ffi.Ptr.from_raw<u32>(data_ptr).read_at(row_idx)),
+        .UBigInt => .UInt64(std.ffi.Ptr.from_raw<u64>(data_ptr).read_at(row_idx)),
+        .Float => .Float(std.ffi.Ptr.from_raw<f32>(data_ptr).read_at(row_idx)),
+        .Double => .Double(std.ffi.Ptr.from_raw<f64>(data_ptr).read_at(row_idx)),
+        .HugeInt => .HugeInt(HugeInt.from_c(std.ffi.Ptr.from_raw<duckdb.sys.DuckDbHugeInt>(data_ptr).read_at(row_idx))),
+        .UHugeInt => .UHugeInt(UHugeInt.from_c(std.ffi.Ptr.from_raw<duckdb.sys.DuckDbUHugeInt>(data_ptr).read_at(row_idx))),
+        .Uuid => {
+            let h = HugeInt.from_c(std.ffi.Ptr.from_raw<duckdb.sys.DuckDbHugeInt>(data_ptr).read_at(row_idx))
+            .Uuid(Uuid.from_duckdb_hugeint(h))
+        },
+        .Date => .Date(Date { days: std.ffi.Ptr.from_raw<i32>(data_ptr).read_at(row_idx) }),
+        .Time => .Time(Time { micros: std.ffi.Ptr.from_raw<i64>(data_ptr).read_at(row_idx) }),
+        .TimeNs => .TimeNs(TimeNs { nanos: std.ffi.Ptr.from_raw<i64>(data_ptr).read_at(row_idx) }),
+        .TimeTz => {
+            let raw_tz = duckdb.sys.DuckDbTimeTz { bits: std.ffi.Ptr.from_raw<u64>(data_ptr).read_at(row_idx) }
+            let dec = duckdb.sys.DuckDbApi.from_time_tz(move raw_tz)
+            let micros = dec.time.hour.to_i64() * 3600000000 + dec.time.min.to_i64() * 60000000 + dec.time.sec.to_i64() * 1000000 + dec.time.micros.to_i64()
+            .TimeTz(TimeTz { micros, offset_seconds: dec.offset })
+        },
+        .Timestamp => .Timestamp(Timestamp { micros: std.ffi.Ptr.from_raw<i64>(data_ptr).read_at(row_idx) }),
+        .TimestampS => .TimestampS(TimestampS { seconds: std.ffi.Ptr.from_raw<i64>(data_ptr).read_at(row_idx) }),
+        .TimestampMs => .TimestampMs(TimestampMs { millis: std.ffi.Ptr.from_raw<i64>(data_ptr).read_at(row_idx) }),
+        .TimestampNs => .TimestampNs(TimestampNs { nanos: std.ffi.Ptr.from_raw<i64>(data_ptr).read_at(row_idx) }),
+        .TimestampTz => .TimestampTz(TimestampTz { micros: std.ffi.Ptr.from_raw<i64>(data_ptr).read_at(row_idx) }),
+        .TimestampTzNs => .TimestampTzNs(TimestampTzNs { nanos: std.ffi.Ptr.from_raw<i64>(data_ptr).read_at(row_idx) }),
+        .Interval => {
+            let iv = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbInterval>(data_ptr).read_at(row_idx)
+            .Interval(Interval { months: iv.months, days: iv.days, micros: iv.micros })
+        },
+        .Varchar | .StringLiteral => {
+            let st = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbStringT>(data_ptr).read_at(row_idx)
+            let s = duckdb.sys.read_string_t_str(st) catch { std.Malformed { at } => {
+                fail DuckDbError.new(.Conversion, "Invalid UTF-8 in VARCHAR at byte $at")
+            } }
+            .Varchar(move s)
+        },
+        .Blob => {
+            let st = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbStringT>(data_ptr).read_at(row_idx)
+            .Blob(duckdb.sys.read_string_t_bytes(st))
+        },
+        .Bit => {
+            let st = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbStringT>(data_ptr).read_at(row_idx)
+            .Bit(BitString { bytes: duckdb.sys.read_string_t_bytes(st) })
+        },
+        .Bignum => {
+            let st = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbStringT>(data_ptr).read_at(row_idx)
+            let bytes = duckdb.sys.read_string_t_bytes(st)
+            .Bignum(Bignum { bytes: move bytes, is_negative: false })
+        },
+        .SqlNull => .Null,
+        _ => fail DuckDbError.new(.UnknownType, "Unsupported primitive DuckDB type: $id"),
+    }
+}

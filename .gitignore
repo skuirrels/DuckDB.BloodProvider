@@ -1,0 +1,19 @@
+# Blood build/cache outputs
+.blood/
+target/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.wasm
+
+# DuckDB temp/test databases
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp/
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,166 @@
+namespace duckdb.driver
+
+@derive(Copy, Eq, Show)
+pub enum DuckDbErrorKind {
+    Invalid,
+    OutOfRange,
+    Conversion,
+    UnknownType,
+    Decimal,
+    MismatchType,
+    DivideByZero,
+    ObjectSize,
+    InvalidType,
+    Serialization,
+    Transaction,
+    TransactionAborted,
+    NotImplemented,
+    Expression,
+    Catalog,
+    Parser,
+    Planner,
+    Scheduler,
+    Executor,
+    Constraint,
+    Index,
+    Stat,
+    Connection,
+    Syntax,
+    Settings,
+    Binder,
+    Network,
+    Optimizer,
+    NullPointer,
+    Io,
+    Interrupt,
+    Fatal,
+    Internal,
+    InvalidInput,
+    OutOfMemory,
+    Permission,
+    ParameterNotResolved,
+    ParameterNotAllowed,
+    Dependency,
+    Http,
+    MissingExtension,
+    Autoload,
+    Sequence,
+    InvalidConfiguration,
+    DataCorruption,
+    ResourceInUse,
+    Appender,
+    TypeMismatch,
+    ColumnOutOfRange,
+    InvalidState,
+    Other,
+}
+
+@derive(Eq, Show)
+pub struct DuckDbError {
+    pub kind: DuckDbErrorKind
+    pub message: str
+    pub code: u32
+}
+
+pub fn DuckDbErrorKind.from_c_code(code: u32) -> DuckDbErrorKind {
+    match code {
+        0 => .Invalid,
+        1 => .OutOfRange,
+        2 => .Conversion,
+        3 => .UnknownType,
+        4 => .Decimal,
+        5 => .MismatchType,
+        6 => .DivideByZero,
+        7 => .ObjectSize,
+        8 => .InvalidType,
+        9 => .Serialization,
+        10 => .Transaction,
+        11 => .NotImplemented,
+        12 => .Expression,
+        13 => .Catalog,
+        14 => .Parser,
+        15 => .Planner,
+        16 => .Scheduler,
+        17 => .Executor,
+        18 => .Constraint,
+        19 => .Index,
+        20 => .Stat,
+        21 => .Connection,
+        22 => .Syntax,
+        23 => .Settings,
+        24 => .Binder,
+        25 => .Network,
+        26 => .Optimizer,
+        27 => .NullPointer,
+        28 => .Io,
+        29 => .Interrupt,
+        30 => .Fatal,
+        31 => .Internal,
+        32 => .InvalidInput,
+        33 => .OutOfMemory,
+        34 => .Permission,
+        35 => .ParameterNotResolved,
+        36 => .ParameterNotAllowed,
+        37 => .Dependency,
+        38 => .Http,
+        39 => .MissingExtension,
+        40 => .Autoload,
+        41 => .Sequence,
+        42 => .InvalidConfiguration,
+        43 => .DataCorruption,
+        44 => .ResourceInUse,
+        _ => .Other,
+    }
+}
+
+pub fn DuckDbError.new(kind: DuckDbErrorKind, move message: str) -> DuckDbError {
+    DuckDbError { kind, message, code: 0 }
+}
+
+pub fn DuckDbError.from_native(code: u32, move message: str) -> DuckDbError {
+    let kind = DuckDbErrorKind.from_c_code(code)
+    let resolved = if message.contains("Current transaction is aborted") {
+        DuckDbErrorKind.TransactionAborted
+    } else {
+        kind
+    }
+    DuckDbError { kind: resolved, message, code }
+}
+
+pub fn DuckDbError.transaction_aborted() -> DuckDbError {
+    DuckDbError {
+        kind: .TransactionAborted
+        message: "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
+        code: duckdb.sys.ERR_TRANSACTION
+    }
+}
+
+// Mirrors DuckDBTransientExceptionDetector.IsWriteConflict from DuckDB.EFCoreProvider:
+// matches native DuckDB write-write conflicts and DuckLake catalog commit conflicts.
+pub fn DuckDbError.is_write_conflict(e: DuckDbError) -> bool {
+    if e.kind is .TransactionAborted {
+        return false
+    }
+    let msg = e.message
+    let lower = std.text.ascii_lower_str(msg)
+    if lower.contains("write-write conflict") {
+        return true
+    }
+    if lower.contains("transaction conflict") {
+        return true
+    }
+    if lower.contains("conflict on update") || lower.contains("conflict on tuple") {
+        return true
+    }
+    if lower.contains("failed to commit") && lower.contains("conflict") {
+        return true
+    }
+    if e.kind is .Transaction && lower.contains("conflict") {
+        return true
+    }
+    false
+}
+
+pub fn DuckDbError.is_transaction_aborted(e: DuckDbError) -> bool {
+    e.kind is .TransactionAborted || e.message.contains("Current transaction is aborted")
+}

@@ -1,0 +1,477 @@
+namespace duckdb.driver
+
+pub linear struct PreparedStatement {
+    priv raw: u64
+}
+
+pub fn PreparedStatement.prepare_raw(conn_raw: u64, sql: str) -> PreparedStatement needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let stmt: u64 = 0
+    let rc: i32 = duckdb.sys.DUCKDB_ERROR
+    provide { std.mem.Arena } {
+        let csql = to_cstr(sql)?
+        rc = duckdb.sys.DuckDbApi.prepare(conn_raw, csql, mut stmt)
+    }
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        let msg = if stmt != 0 {
+            let err_ptr = duckdb.sys.DuckDbApi.prepare_error(stmt)
+            let s = duckdb.sys.read_cstr_lossy(err_ptr)
+            duckdb.sys.DuckDbApi.destroy_prepare(mut stmt)
+            s
+        } else {
+            "Failed to prepare DuckDB statement"
+        }
+        fail DuckDbError.from_native(duckdb.sys.ERR_BINDER, move msg)
+    }
+    PreparedStatement { raw: stmt }
+}
+
+pub fn PreparedStatement.nparams(stmt: PreparedStatement) -> u64 needs { duckdb.sys.DuckDbApi } {
+    duckdb.sys.DuckDbApi.nparams(stmt.raw)
+}
+
+pub fn PreparedStatement.parameter_name(stmt: PreparedStatement, index_1based: u64) -> str needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    let p = duckdb.sys.DuckDbApi.parameter_name(stmt.raw, index_1based)
+    duckdb.sys.take_duckdb_cstr(p)
+}
+
+pub fn PreparedStatement.param_type(stmt: PreparedStatement, index_1based: u64) -> LogicalTypeId needs { duckdb.sys.DuckDbApi } {
+    LogicalTypeId.from_c(duckdb.sys.DuckDbApi.param_type(stmt.raw, index_1based))
+}
+
+pub fn PreparedStatement.statement_type(stmt: PreparedStatement) -> u32 needs { duckdb.sys.DuckDbApi } {
+    duckdb.sys.DuckDbApi.prepared_statement_type(stmt.raw)
+}
+
+pub fn PreparedStatement.column_count(stmt: PreparedStatement) -> u64 needs { duckdb.sys.DuckDbApi } {
+    duckdb.sys.DuckDbApi.prepared_statement_column_count(stmt.raw)
+}
+
+pub fn PreparedStatement.column_name(stmt: PreparedStatement, col_idx: u64) -> str needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    let p = duckdb.sys.DuckDbApi.prepared_statement_column_name(stmt.raw, col_idx)
+    duckdb.sys.take_duckdb_cstr(p)
+}
+
+pub fn PreparedStatement.clear_bindings(mut stmt: PreparedStatement) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    if duckdb.sys.DuckDbApi.clear_bindings(stmt.raw) != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.InvalidState, "Failed to clear statement bindings")
+    }
+}
+
+// Resolve a named parameter (accepts either "$name" or "name") to its 1-based parameter index.
+pub fn PreparedStatement.find_parameter_index(stmt: PreparedStatement, name: str) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let stripped = if name.starts_with("$") { name[1..name.len()].clone() } else { name.clone() }
+    let idx: u64 = 0
+    let rc: i32 = duckdb.sys.DUCKDB_ERROR
+    provide { std.mem.Arena } {
+        let cname = to_cstr(stripped)?
+        rc = duckdb.sys.DuckDbApi.bind_parameter_index(stmt.raw, mut idx, cname)
+    }
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.ParameterNotResolved, "Named parameter '$name' not found in prepared statement")
+    }
+    idx
+}
+
+// --- Typed positional bindings (1-based index) ---
+
+pub fn PreparedStatement.bind_null(mut stmt: PreparedStatement, idx: u64) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_null(stmt.raw, idx), idx)?
+}
+
+pub fn PreparedStatement.bind_bool(mut stmt: PreparedStatement, idx: u64, val: bool) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_boolean(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_i8(mut stmt: PreparedStatement, idx: u64, val: i8) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_int8(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_i16(mut stmt: PreparedStatement, idx: u64, val: i16) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_int16(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_i32(mut stmt: PreparedStatement, idx: u64, val: i32) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_int32(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_i64(mut stmt: PreparedStatement, idx: u64, val: i64) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_int64(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_u8(mut stmt: PreparedStatement, idx: u64, val: u8) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_uint8(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_u16(mut stmt: PreparedStatement, idx: u64, val: u16) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_uint16(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_u32(mut stmt: PreparedStatement, idx: u64, val: u32) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_uint32(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_u64(mut stmt: PreparedStatement, idx: u64, val: u64) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_uint64(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_f32(mut stmt: PreparedStatement, idx: u64, val: f32) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_float(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_f64(mut stmt: PreparedStatement, idx: u64, val: f64) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_double(stmt.raw, idx, val), idx)?
+}
+
+pub fn PreparedStatement.bind_hugeint(mut stmt: PreparedStatement, idx: u64, val: HugeInt) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_hugeint(stmt.raw, idx, move val.to_c()), idx)?
+}
+
+pub fn PreparedStatement.bind_uhugeint(mut stmt: PreparedStatement, idx: u64, val: UHugeInt) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_uhugeint(stmt.raw, idx, move val.to_c()), idx)?
+}
+
+pub fn PreparedStatement.bind_decimal(mut stmt: PreparedStatement, idx: u64, val: DecimalValue) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_decimal(stmt.raw, idx, move val.to_c()), idx)?
+}
+
+pub fn PreparedStatement.bind_date(mut stmt: PreparedStatement, idx: u64, val: Date) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_date(stmt.raw, idx, move duckdb.sys.DuckDbDate { days: val.days }), idx)?
+}
+
+pub fn PreparedStatement.bind_time(mut stmt: PreparedStatement, idx: u64, val: Time) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_time(stmt.raw, idx, move duckdb.sys.DuckDbTime { micros: val.micros }), idx)?
+}
+
+pub fn PreparedStatement.bind_timestamp(mut stmt: PreparedStatement, idx: u64, val: Timestamp) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_timestamp(stmt.raw, idx, move duckdb.sys.DuckDbTimestamp { micros: val.micros }), idx)?
+}
+
+pub fn PreparedStatement.bind_timestamp_tz(mut stmt: PreparedStatement, idx: u64, val: TimestampTz) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_timestamp_tz(stmt.raw, idx, move duckdb.sys.DuckDbTimestamp { micros: val.micros }), idx)?
+}
+
+pub fn PreparedStatement.bind_interval(mut stmt: PreparedStatement, idx: u64, val: Interval) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_interval(stmt.raw, idx, move duckdb.sys.DuckDbInterval { months: val.months, days: val.days, micros: val.micros }), idx)?
+}
+
+pub fn PreparedStatement.bind_str(mut stmt: PreparedStatement, idx: u64, val: str) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    let bytes: [u8] = val
+    check_bind(duckdb.sys.DuckDbApi.bind_varchar_length(stmt.raw, idx, bytes, bytes.len()), idx)?
+}
+
+pub fn PreparedStatement.bind_blob(mut stmt: PreparedStatement, idx: u64, val: [u8]) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    check_bind(duckdb.sys.DuckDbApi.bind_blob(stmt.raw, idx, val, val.len()), idx)?
+}
+
+// Generic binding supporting every scalar AND composite DuckDbValue (LIST, ARRAY, STRUCT, MAP, UUID, etc.)
+pub fn PreparedStatement.bind_value(mut stmt: PreparedStatement, idx: u64, val: DuckDbValue) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match val {
+        .Null => stmt.bind_null(idx)?,
+        .Bool(b) => stmt.bind_bool(idx, b)?,
+        .Int8(v) => stmt.bind_i8(idx, v)?,
+        .Int16(v) => stmt.bind_i16(idx, v)?,
+        .Int32(v) => stmt.bind_i32(idx, v)?,
+        .Int64(v) => stmt.bind_i64(idx, v)?,
+        .UInt8(v) => stmt.bind_u8(idx, v)?,
+        .UInt16(v) => stmt.bind_u16(idx, v)?,
+        .UInt32(v) => stmt.bind_u32(idx, v)?,
+        .UInt64(v) => stmt.bind_u64(idx, v)?,
+        .HugeInt(v) => stmt.bind_hugeint(idx, v)?,
+        .UHugeInt(v) => stmt.bind_uhugeint(idx, v)?,
+        .Float(v) => stmt.bind_f32(idx, v)?,
+        .Double(v) => stmt.bind_f64(idx, v)?,
+        .Decimal(v) => stmt.bind_decimal(idx, v)?,
+        .Varchar(s) => stmt.bind_str(idx, s)?,
+        .Blob(b) => stmt.bind_blob(idx, b.view_of())?,
+        .Date(v) => stmt.bind_date(idx, v)?,
+        .Time(v) => stmt.bind_time(idx, v)?,
+        .Timestamp(v) => stmt.bind_timestamp(idx, v)?,
+        .TimestampTz(v) => stmt.bind_timestamp_tz(idx, v)?,
+        .Interval(v) => stmt.bind_interval(idx, v)?,
+        _ => {
+            let native_val = create_native_value(val)?
+            defer duckdb.sys.DuckDbApi.destroy_value(mut native_val)
+            check_bind(duckdb.sys.DuckDbApi.bind_value(stmt.raw, idx, native_val), idx)?
+        },
+    }
+}
+
+pub fn PreparedStatement.bind_named(mut stmt: PreparedStatement, name: str, val: DuckDbValue) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let idx = stmt.find_parameter_index(name)?
+    stmt.bind_value(idx, val)?
+}
+
+// --- Execution ---
+
+pub fn PreparedStatement.execute(mut stmt: PreparedStatement) -> QueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let res = duckdb.sys.DuckDbResult.zero()
+    let rc = duckdb.sys.DuckDbApi.execute_prepared(stmt.raw, mut res)
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        let err_ptr = duckdb.sys.DuckDbApi.result_error(mut res)
+        let err_code = duckdb.sys.DuckDbApi.result_error_type(mut res)
+        let msg = if err_ptr != 0 {
+            duckdb.sys.read_cstr_lossy(err_ptr)
+        } else {
+            "DuckDB prepared execution failed"
+        }
+        duckdb.sys.DuckDbApi.destroy_result(mut res)
+        fail DuckDbError.from_native(err_code, move msg)
+    }
+    QueryResult.from_native(move res)
+}
+
+pub fn PreparedStatement.execute_streaming(mut stmt: PreparedStatement) -> QueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let res = duckdb.sys.DuckDbResult.zero()
+    let rc = duckdb.sys.DuckDbApi.execute_prepared_streaming(stmt.raw, mut res)
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        let err_ptr = duckdb.sys.DuckDbApi.result_error(mut res)
+        let err_code = duckdb.sys.DuckDbApi.result_error_type(mut res)
+        let msg = if err_ptr != 0 {
+            duckdb.sys.read_cstr_lossy(err_ptr)
+        } else {
+            "DuckDB streaming prepared execution failed"
+        }
+        duckdb.sys.DuckDbApi.destroy_result(mut res)
+        fail DuckDbError.from_native(err_code, move msg)
+    }
+    QueryResult.from_native(move res)
+}
+
+pub fn PreparedStatement.execute_non_query(mut stmt: PreparedStatement) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let qr = stmt.execute()?
+    let changed = qr.rows_changed()
+    qr.close()
+    changed
+}
+
+pub fn PreparedStatement.close(move stmt: PreparedStatement) needs { duckdb.sys.DuckDbApi } {
+    let PreparedStatement { raw: h } = move stmt
+    if h != 0 {
+        duckdb.sys.DuckDbApi.destroy_prepare(mut h)
+    }
+}
+
+priv fn check_bind(rc: i32, idx: u64) fails { DuckDbError } {
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.InvalidInput, "Failed to bind parameter at index $idx")
+    }
+}
+
+// Convert any DuckDbValue (including nested LIST/ARRAY/STRUCT/MAP/UUID/TIME_TZ/etc.) into a native duckdb_value handle.
+// Caller MUST destroy the returned handle via duckdb_destroy_value.
+priv fn create_native_value(val: DuckDbValue) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match val {
+        .Null => duckdb.sys.DuckDbApi.create_null_value(),
+        .Bool(b) => duckdb.sys.DuckDbApi.create_bool(b),
+        .Int8(v) => duckdb.sys.DuckDbApi.create_int8(v),
+        .Int16(v) => duckdb.sys.DuckDbApi.create_int16(v),
+        .Int32(v) => duckdb.sys.DuckDbApi.create_int32(v),
+        .Int64(v) => duckdb.sys.DuckDbApi.create_int64(v),
+        .UInt8(v) => duckdb.sys.DuckDbApi.create_uint8(v),
+        .UInt16(v) => duckdb.sys.DuckDbApi.create_uint16(v),
+        .UInt32(v) => duckdb.sys.DuckDbApi.create_uint32(v),
+        .UInt64(v) => duckdb.sys.DuckDbApi.create_uint64(v),
+        .HugeInt(v) => duckdb.sys.DuckDbApi.create_hugeint(move v.to_c()),
+        .UHugeInt(v) => duckdb.sys.DuckDbApi.create_uhugeint(move v.to_c()),
+        .Float(v) => duckdb.sys.DuckDbApi.create_float(v),
+        .Double(v) => duckdb.sys.DuckDbApi.create_double(v),
+        .Decimal(v) => duckdb.sys.DuckDbApi.create_decimal(move v.to_c()),
+        .Varchar(s) => {
+            let bytes: [u8] = s
+            duckdb.sys.DuckDbApi.create_varchar_length(bytes, bytes.len())
+        },
+        .Blob(b) => duckdb.sys.DuckDbApi.create_blob(b.view_of(), b.len()),
+        .Date(v) => duckdb.sys.DuckDbApi.create_date(move duckdb.sys.DuckDbDate { days: v.days }),
+        .Time(v) => duckdb.sys.DuckDbApi.create_time(move duckdb.sys.DuckDbTime { micros: v.micros }),
+        .TimeNs(v) => duckdb.sys.DuckDbApi.create_time_ns(move duckdb.sys.DuckDbTimeNs { nanos: v.nanos }),
+        .TimeTz(v) => {
+            let packed = duckdb.sys.DuckDbApi.create_time_tz(v.micros, v.offset_seconds)
+            duckdb.sys.DuckDbApi.create_time_tz_value(move packed)
+        },
+        .Timestamp(v) => duckdb.sys.DuckDbApi.create_timestamp(move duckdb.sys.DuckDbTimestamp { micros: v.micros }),
+        .TimestampS(v) => duckdb.sys.DuckDbApi.create_timestamp_s(move duckdb.sys.DuckDbTimestampS { seconds: v.seconds }),
+        .TimestampMs(v) => duckdb.sys.DuckDbApi.create_timestamp_ms(move duckdb.sys.DuckDbTimestampMs { millis: v.millis }),
+        .TimestampNs(v) => duckdb.sys.DuckDbApi.create_timestamp_ns(move duckdb.sys.DuckDbTimestampNs { nanos: v.nanos }),
+        .TimestampTz(v) => duckdb.sys.DuckDbApi.create_timestamp_tz(move duckdb.sys.DuckDbTimestamp { micros: v.micros }),
+        .TimestampTzNs(v) => duckdb.sys.DuckDbApi.create_timestamp_tz_ns(move duckdb.sys.DuckDbTimestampNs { nanos: v.nanos }),
+        .Interval(v) => duckdb.sys.DuckDbApi.create_interval(move duckdb.sys.DuckDbInterval { months: v.months, days: v.days, micros: v.micros }),
+        .Uuid(u) => duckdb.sys.DuckDbApi.create_uuid(move u.to_duckdb_uhugeint().to_c()),
+        .List(items) => {
+            let child_type = infer_element_logical_type(items)?
+            defer duckdb.sys.DuckDbApi.destroy_logical_type(mut child_type)
+            let native_items = Vec.with_capacity<u64>(items.len())
+            for item in items {
+                native_items.push(create_native_value(item)?)
+            }
+            defer destroy_native_values(mut native_items)
+            duckdb.sys.DuckDbApi.create_list_value(child_type, native_items.view_of(), native_items.len())
+        },
+        .Array(items) => {
+            let child_type = infer_element_logical_type(items)?
+            defer duckdb.sys.DuckDbApi.destroy_logical_type(mut child_type)
+            let native_items = Vec.with_capacity<u64>(items.len())
+            for item in items {
+                native_items.push(create_native_value(item)?)
+            }
+            defer destroy_native_values(mut native_items)
+            duckdb.sys.DuckDbApi.create_array_value(child_type, native_items.view_of(), native_items.len())
+        },
+        .Map(entries) => {
+            let key_vals: Vec<DuckDbValue> = []
+            let val_vals: Vec<DuckDbValue> = []
+            for e in entries {
+                key_vals.push(e.key.clone())
+                val_vals.push(e.value.clone())
+            }
+            let kt = infer_element_logical_type(key_vals)?
+            defer duckdb.sys.DuckDbApi.destroy_logical_type(mut kt)
+            let vt = infer_element_logical_type(val_vals)?
+            defer duckdb.sys.DuckDbApi.destroy_logical_type(mut vt)
+            let mt = duckdb.sys.DuckDbApi.create_map_type(kt, vt)
+            defer duckdb.sys.DuckDbApi.destroy_logical_type(mut mt)
+
+            let nkeys = Vec.with_capacity<u64>(entries.len())
+            let nvals = Vec.with_capacity<u64>(entries.len())
+            for e in entries {
+                nkeys.push(create_native_value(e.key)?)
+                nvals.push(create_native_value(e.value)?)
+            }
+            defer destroy_native_values(mut nkeys)
+            defer destroy_native_values(mut nvals)
+            duckdb.sys.DuckDbApi.create_map_value(mt, nkeys.view_of(), nvals.view_of(), entries.len())
+        },
+        .Struct(fields) => {
+            let ftypes = Vec.with_capacity<u64>(fields.len())
+            let fvals = Vec.with_capacity<u64>(fields.len())
+            for f in fields {
+                ftypes.push(infer_value_logical_type(f.value)?)
+                fvals.push(create_native_value(f.value)?)
+            }
+            defer destroy_native_types(mut ftypes)
+            defer destroy_native_values(mut fvals)
+
+            let struct_val: u64 = 0
+            provide { std.mem.Arena } {
+                let name_ptrs = Vec.with_capacity<u64>(fields.len())
+                for f in fields {
+                    let cn = to_cstr(f.name)?
+                    name_ptrs.push(cn.as_ptr())
+                }
+                let stype = duckdb.sys.DuckDbApi.create_struct_type(ftypes.view_of(), name_ptrs.view_of(), fields.len())
+                defer duckdb.sys.DuckDbApi.destroy_logical_type(mut stype)
+                struct_val = duckdb.sys.DuckDbApi.create_struct_value(stype, fvals.view_of())
+            }
+            struct_val
+        },
+        .Enum(s) => {
+            let bytes: [u8] = s
+            duckdb.sys.DuckDbApi.create_varchar_length(bytes, bytes.len())
+        },
+        .Geometry(b) => duckdb.sys.DuckDbApi.create_blob(b.view_of(), b.len()),
+        _ => {
+            fail DuckDbError.new(.NotImplemented, "Direct duckdb_value creation for this variant is not yet supported")
+        },
+    }
+}
+
+priv fn infer_element_logical_type(items: [DuckDbValue]) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    for item in items {
+        if !(item is .Null) {
+            return infer_value_logical_type(item)?
+        }
+    }
+    duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_SQLNULL)
+}
+
+priv fn infer_value_logical_type(val: DuckDbValue) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    match val {
+        .Null => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_SQLNULL),
+        .Bool(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_BOOLEAN),
+        .Int8(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_TINYINT),
+        .Int16(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_SMALLINT),
+        .Int32(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_INTEGER),
+        .Int64(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_BIGINT),
+        .UInt8(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_UTINYINT),
+        .UInt16(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_USMALLINT),
+        .UInt32(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_UINTEGER),
+        .UInt64(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_UBIGINT),
+        .HugeInt(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_HUGEINT),
+        .UHugeInt(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_UHUGEINT),
+        .Float(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_FLOAT),
+        .Double(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_DOUBLE),
+        .Decimal(d) => duckdb.sys.DuckDbApi.create_decimal_type(d.width, d.scale),
+        .Varchar(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_VARCHAR),
+        .Blob(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_BLOB),
+        .Date(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_DATE),
+        .Time(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_TIME),
+        .TimeNs(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_TIME_NS),
+        .TimeTz(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_TIME_TZ),
+        .Timestamp(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_TIMESTAMP),
+        .TimestampS(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_TIMESTAMP_S),
+        .TimestampMs(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_TIMESTAMP_MS),
+        .TimestampNs(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_TIMESTAMP_NS),
+        .TimestampTz(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_TIMESTAMP_TZ),
+        .TimestampTzNs(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_TIMESTAMP_TZ_NS),
+        .Interval(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_INTERVAL),
+        .Uuid(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_UUID),
+        .List(items) => {
+            let child = infer_element_logical_type(items)?
+            defer duckdb.sys.DuckDbApi.destroy_logical_type(mut child)
+            duckdb.sys.DuckDbApi.create_list_type(child)
+        },
+        .Array(items) => {
+            let child = infer_element_logical_type(items)?
+            defer duckdb.sys.DuckDbApi.destroy_logical_type(mut child)
+            duckdb.sys.DuckDbApi.create_array_type(child, items.len())
+        },
+        .Map(entries) => {
+            let kvs: Vec<DuckDbValue> = []
+            let vvs: Vec<DuckDbValue> = []
+            for e in entries {
+                kvs.push(e.key.clone())
+                vvs.push(e.value.clone())
+            }
+            let kt = infer_element_logical_type(kvs)?
+            defer duckdb.sys.DuckDbApi.destroy_logical_type(mut kt)
+            let vt = infer_element_logical_type(vvs)?
+            defer duckdb.sys.DuckDbApi.destroy_logical_type(mut vt)
+            duckdb.sys.DuckDbApi.create_map_type(kt, vt)
+        },
+        .Struct(fields) => {
+            let ftypes = Vec.with_capacity<u64>(fields.len())
+            for f in fields {
+                ftypes.push(infer_value_logical_type(f.value)?)
+            }
+            defer destroy_native_types(mut ftypes)
+            let stype: u64 = 0
+            provide { std.mem.Arena } {
+                let name_ptrs = Vec.with_capacity<u64>(fields.len())
+                for f in fields {
+                    let cn = to_cstr(f.name)?
+                    name_ptrs.push(cn.as_ptr())
+                }
+                stype = duckdb.sys.DuckDbApi.create_struct_type(ftypes.view_of(), name_ptrs.view_of(), fields.len())
+            }
+            stype
+        },
+        _ => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_VARCHAR),
+    }
+}
+
+priv fn destroy_native_values(mut vals: Vec<u64>) needs { duckdb.sys.DuckDbApi } {
+    for i in 0..vals.len() {
+        let h = vals[i]
+        if h != 0 {
+            duckdb.sys.DuckDbApi.destroy_value(mut h)
+        }
+    }
+}
+
+priv fn destroy_native_types(mut types: Vec<u64>) needs { duckdb.sys.DuckDbApi } {
+    for i in 0..types.len() {
+        let h = types[i]
+        if h != 0 {
+            duckdb.sys.DuckDbApi.destroy_logical_type(mut h)
+        }
+    }
+}
