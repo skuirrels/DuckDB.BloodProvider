@@ -428,17 +428,18 @@ DuckDB aborts the entire active transaction on statement error and silently roll
 
 ## Performance
 
-Measured on Apple M4 Pro (DuckDB 2.0.1, Blood 0.0.28 release build, `blood run --release sample_benchmarks.main`):
+Measured on Apple M4 Pro (Blood `0.0.28` release build) comparing `DuckDB.BloodProvider` `v2.0.0` against `DuckDB.EFCoreProvider` (.NET 11) across DuckDB `1.5.6` and `2.0.1` — see [`docs/BENCHMARK-COMPARISON.md`](docs/BENCHMARK-COMPARISON.md) for the full 13-workload comparison:
 
-| Workload | Time | Notes |
-|---|---|---|
-| Build 100,000 plain Blood structs | **~1.8 ms** | Zero per-row `Map` allocations |
-| `BulkInsertTyped` (100,000 rows) | **~23.3 ms** | ~4.3M rows/s via columnar `Appender` |
-| Columnar Read (100,000 rows) | **~7.2 ms** | Zero-copy `VectorDataReader` chunk decoding |
-| `UpsertTyped` (10,000 into 100,000) | **~5.3 ms** | Temp-table `Appender` staging + `ON CONFLICT` |
-| Batched `SaveChanges` (200 rows) | **~2.4 ms** | Multi-row `INSERT ... VALUES ... RETURNING` |
+| Workload | DuckDB 1.5.6 (ms) | DuckDB 2.0.1 (ms) | Peak RSS vs EF Core |
+|---|---:|---:|---:|
+| `BulkInsertTyped` (100,000 rows) | **21.1** | **22.0** | **64–70 MiB** (vs 167–177 MiB) |
+| `BulkInsertTyped` + build 100,000 structs | **22.8** | **23.0** | **1.56×–1.68× faster**, 3× less alloc |
+| `UpsertTyped` (10,000 into 100,000) | **4.7** | **5.7** | **64–70 MiB** (vs 178–185 MiB) |
+| Read 100,000 rows | **7.5** | **8.1** | **3.65× faster** (vs 27.4–30.1 ms) |
+| Insert 1,000 rows (batched) | **5.7** | **11.8** | **1.48×–1.67× faster** |
+| Cold start to first row (whole process) | **17.2** | **24.4** | **13.9×–19.3× faster** |
 
-Prefer `bulk_insert_typed` / `upsert_typed` over the `Map`-based overloads for high-volume ingestion (>1,000 rows) to avoid per-row map allocation overhead.
+Prefer `bulk_insert_typed` / `upsert_typed` over the `Map`-based overloads for high-volume ingestion (>1,000 rows) to avoid per-row map allocation overhead. You can also run the self-contained workspace benchmark anytime with `blood run --release sample_benchmarks.main`.
 
 ---
 

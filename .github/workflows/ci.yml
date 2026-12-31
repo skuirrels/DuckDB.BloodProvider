@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.os_label }} (DuckDB ${{ matrix.duckdb_version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            os_label: macos-arm64
+            duckdb_version: "2.0.1"
+          - os: macos-15
+            os_label: macos-arm64
+            duckdb_version: "1.5.6"
+          - os: ubuntu-latest
+            os_label: linux-amd64
+            duckdb_version: "2.0.1"
+          - os: ubuntu-latest
+            os_label: linux-amd64
+            duckdb_version: "1.5.6"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install_blood.sh
+          sh /tmp/install_blood.sh --yes
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install DuckDB ${{ matrix.duckdb_version }} shared library and CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ matrix.duckdb_version }}"
+          TMP_DIR="$(mktemp -d)"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            sudo mkdir -p /opt/homebrew/lib
+            if [[ "$VER" == 2.* ]]; then
+              curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${VER}/duckdb-shared-libs-osx-universal.tar.gz" -o "$TMP_DIR/lib.tar.gz"
+              curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${VER}/duckdb-cli-osx-universal.tar.gz" -o "$TMP_DIR/cli.tar.gz"
+              tar -xzf "$TMP_DIR/lib.tar.gz" -C "$TMP_DIR"
+              tar -xzf "$TMP_DIR/cli.tar.gz" -C "$TMP_DIR"
+            else
+              curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${VER}/libduckdb-osx-universal.zip" -o "$TMP_DIR/lib.zip"
+              curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${VER}/duckdb_cli-osx-universal.zip" -o "$TMP_DIR/cli.zip"
+              unzip -q "$TMP_DIR/lib.zip" -d "$TMP_DIR"
+              unzip -q "$TMP_DIR/cli.zip" -d "$TMP_DIR"
+            fi
+            sudo install -m 0755 "$TMP_DIR/libduckdb.dylib" /opt/homebrew/lib/libduckdb.dylib
+            install_name_tool -id /opt/homebrew/lib/libduckdb.dylib /opt/homebrew/lib/libduckdb.dylib || true
+          else
+            if [[ "$VER" == 2.* ]]; then
+              curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${VER}/duckdb-shared-libs-linux-amd64.tar.gz" -o "$TMP_DIR/lib.tar.gz"
+              curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${VER}/duckdb-cli-linux-amd64.tar.gz" -o "$TMP_DIR/cli.tar.gz"
+              tar -xzf "$TMP_DIR/lib.tar.gz" -C "$TMP_DIR"
+              tar -xzf "$TMP_DIR/cli.tar.gz" -C "$TMP_DIR"
+            else
+              curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${VER}/libduckdb-linux-amd64.zip" -o "$TMP_DIR/lib.zip"
+              curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${VER}/duckdb_cli-linux-amd64.zip" -o "$TMP_DIR/cli.zip"
+              unzip -q "$TMP_DIR/lib.zip" -d "$TMP_DIR"
+              unzip -q "$TMP_DIR/cli.zip" -d "$TMP_DIR"
+            fi
+            sudo install -m 0755 "$TMP_DIR/libduckdb.so" /usr/local/lib/libduckdb.so
+            sudo ldconfig
+            echo "LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          fi
+          "$TMP_DIR/duckdb" -c "INSTALL spatial; INSTALL ducklake;"
+
+      - name: Typecheck workspace
+        run: blood check --all-errors
+
+      - name: Run full test suite
+        run: blood test --show-output
+
+      - name: Run full test suite under AddressSanitizer
+        run: blood test --asan
+
+      - name: Run zero-finding linter
+        run: blood lint
+
+      - name: Build CLI and native extension cdylib
+        run: |
+          mkdir -p target
+          EXT="so"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then EXT="dylib"; fi
+          blood build blood_duckdb_cli.main -o target/blood_duckdb_cli
+          blood build blood_ext --emit cdylib -o "target/libblood_ext.${EXT}"
+          ./target/blood_duckdb_cli --help
+          ./target/blood_duckdb_cli migrations script --profile native --version 1.5
