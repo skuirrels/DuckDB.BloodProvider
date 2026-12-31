@@ -1,0 +1,167 @@
+namespace duckdb.provider
+
+@derive(Copy, Eq, Show)
+pub enum BackendProfile {
+    Native,
+    DuckLake,
+    Encrypted,
+    Quack,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MigrationLockStrategy {
+    KeyedInsert,
+    ConditionalUpdate,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpsertStrategy {
+    InsertOnConflict,
+    Merge,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EngineVersion {
+    pub major: u32
+    pub minor: u32
+    pub patch: u32
+}
+
+pub fn EngineVersion.baseline() -> EngineVersion {
+    EngineVersion { major: 1, minor: 5, patch: 0 }
+}
+
+pub fn EngineVersion.cyanoptera() -> EngineVersion {
+    EngineVersion { major: 2, minor: 0, patch: 0 }
+}
+
+pub fn EngineVersion.at_least(v: EngineVersion, min: EngineVersion) -> bool {
+    if v.major != min.major {
+        return v.major > min.major
+    }
+    if v.minor != min.minor {
+        return v.minor > min.minor
+    }
+    v.patch >= min.patch
+}
+
+// Parses library versions like "v1.5.6", "v2.0.1", "v2.0.0-0-g9a97642349".
+pub fn EngineVersion.parse(raw: str) -> EngineVersion {
+    let s = raw.trim()
+    let trimmed = if s.starts_with("v") || s.starts_with("V") {
+        s[1..s.len()].clone()
+    } else {
+        s
+    }
+    let parts = trimmed.split(".")
+    if parts.len() < 3 {
+        return EngineVersion.baseline()
+    }
+    let maj = parse_leading_u32(parts[0]) ?? return EngineVersion.baseline()
+    let min = parse_leading_u32(parts[1]) ?? return EngineVersion.baseline()
+    let pat = parse_leading_u32(parts[2]) ?? return EngineVersion.baseline()
+    EngineVersion { major: maj, minor: min, patch: pat }
+}
+
+priv fn parse_leading_u32(s: str) -> Option<u32> {
+    let end: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            end = i + 1
+        } else {
+            break
+        }
+    }
+    if end == 0 {
+        return .None
+    }
+    let n = std.num.parse_u64(s[0..end]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n > 4294967295u64 {
+        return .None
+    }
+    .Some(n.to_u32())
+}
+
+// Immutable capability matrix derived once from (BackendProfile, EngineVersion).
+// Mirrors DuckDB.EFCoreProvider/Internal/DuckDBEngineCapabilities.cs exactly.
+@derive(Copy, Eq, Show)
+pub struct EngineCapabilities {
+    pub profile: BackendProfile
+    pub engine_version: EngineVersion
+    pub supports_returning: bool
+    pub supports_store_generated_values: bool
+    pub supports_returning_on_referenced_table_updates: bool
+    pub supports_conflict_detecting_returning_updates: bool
+    pub supports_referenced_table_fk_updates: bool
+    pub supports_save_changes_batching: bool
+    pub supports_sequences: bool
+    pub supports_generated_columns: bool
+    pub supports_sql_default_expressions: bool
+    pub supports_indexes: bool
+    pub supports_schema_constraints: bool
+    pub supports_tiered_storage: bool
+    pub supports_migrations: bool
+    pub migration_lock_strategy: MigrationLockStrategy
+    pub supports_column_type_conversions: bool
+    pub supports_table_schema_transfer: bool
+    pub supports_typed_add_column_defaults: bool
+    pub supports_set_not_null_on_added_columns: bool
+    pub supports_schema_management: bool
+    pub supports_database_deletion: bool
+    pub supports_remote_command_execution: bool
+    pub supports_remote_bulk_insert: bool
+    pub supports_remote_bulk_insert_in_transaction: bool
+    pub supports_multiple_statements_per_command: bool
+    pub supports_bulk_insert_key_reservation: bool
+    pub supports_hilo_key_generation: bool
+    pub supports_add_column_constraints: bool
+    pub supports_add_unique_constraint: bool
+    pub supports_sequence_set_value: bool
+    pub supports_ducklake_version_selection: bool
+    pub upsert_strategy: UpsertStrategy
+}
+
+pub fn EngineCapabilities.resolve(profile: BackendProfile, version: EngineVersion) -> EngineCapabilities {
+    let is_ducklake = profile is .DuckLake
+    let is_quack = profile is .Quack
+    let is_local_native = !is_ducklake && !is_quack
+    let is_cyanoptera = version.at_least(EngineVersion.cyanoptera())
+    let is_local_cyanoptera = is_local_native && is_cyanoptera
+
+    EngineCapabilities {
+        profile
+        engine_version: version
+        supports_returning: !is_ducklake
+        supports_store_generated_values: !is_ducklake
+        supports_returning_on_referenced_table_updates: false
+        supports_conflict_detecting_returning_updates: false
+        supports_referenced_table_fk_updates: is_ducklake
+        supports_save_changes_batching: true
+        supports_sequences: !is_ducklake
+        supports_generated_columns: !is_ducklake
+        supports_sql_default_expressions: !is_ducklake
+        supports_indexes: !is_ducklake
+        supports_schema_constraints: !is_ducklake
+        supports_tiered_storage: is_local_native
+        supports_migrations: !is_quack
+        migration_lock_strategy: if is_ducklake { .ConditionalUpdate } else { .KeyedInsert }
+        supports_column_type_conversions: !is_ducklake
+        supports_table_schema_transfer: !is_ducklake
+        supports_typed_add_column_defaults: !is_ducklake
+        supports_set_not_null_on_added_columns: !is_ducklake
+        supports_schema_management: true
+        supports_database_deletion: is_local_native
+        supports_remote_command_execution: is_quack
+        supports_remote_bulk_insert: is_quack
+        supports_remote_bulk_insert_in_transaction: is_quack && !is_cyanoptera
+        supports_multiple_statements_per_command: !is_quack
+        supports_bulk_insert_key_reservation: !is_ducklake
+        supports_hilo_key_generation: !is_quack
+        supports_add_column_constraints: is_local_cyanoptera
+        supports_add_unique_constraint: is_local_cyanoptera
+        supports_sequence_set_value: is_local_cyanoptera
+        supports_ducklake_version_selection: is_ducklake && is_cyanoptera
+        upsert_strategy: if is_ducklake { .Merge } else { .InsertOnConflict }
+    }
+}

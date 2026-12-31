@@ -1,0 +1,100 @@
+namespace duckdb.provider
+
+// Algebraic Effect Services & Layers replacing .NET DiagnosticSource, ILogger,
+// IRetryingExecutionStrategy, Func<string> keyProvider, and IDuckDBTierFailureInjector.
+
+@derive(Copy, Eq, Show)
+pub enum DuckDbEventId {
+    BulkInsertStarting,
+    BulkInsertCompleted,
+    BulkInsertFailed,
+    UpsertStarting,
+    UpsertCompleted,
+    UpsertFailed,
+    ParquetExportStarting,
+    ParquetExportCompleted,
+    ParquetExportFailed,
+    TieredStorageStarting,
+    TieredStorageCompleted,
+    TieredStorageFailed,
+    ExtensionLoadStarting,
+    ExtensionLoadCompleted,
+    ExtensionLoadFailed,
+    DuckLakeAttachStarting,
+    DuckLakeAttachCompleted,
+    DuckLakeAttachFailed,
+    EncryptedAttachStarting,
+    EncryptedAttachCompleted,
+    EncryptedAttachFailed,
+    QuackServerStarting,
+    QuackServerStopped,
+    QuackDiagnosticsCaptured,
+}
+
+@derive(Eq, Show)
+pub struct OperationEventData {
+    pub event_id: DuckDbEventId
+    pub operation: str
+    pub target: str
+    pub duration_us: u64
+    pub rows_affected: Option<i64>
+    pub error_message: Option<str>
+}
+
+pub service DbDiagnostics default DbDiagnostics.Noop {
+    fn emit(data: OperationEventData)
+}
+
+pub layer DbDiagnostics.Noop: DbDiagnostics {
+    fn emit(_data: OperationEventData) {}
+}
+
+// Thread-safe event sink for structured diagnostics & test assertions.
+pub linear struct DiagnosticsSink {
+    priv events: std.sync.Shared<std.sync.Mutex<Vec<OperationEventData>>>
+}
+
+pub fn DiagnosticsSink.new() -> DiagnosticsSink {
+    DiagnosticsSink { events: std.sync.Shared.new_mutex<Vec<OperationEventData>>([]) }
+}
+
+pub fn DiagnosticsSink.share(s: DiagnosticsSink) -> DiagnosticsSink {
+    DiagnosticsSink { events: s.events.share() }
+}
+
+pub fn DiagnosticsSink.push(s: DiagnosticsSink, move ev: OperationEventData) {
+    std.sync.Shared.with_mutex(s.events) { mut v =>
+        v.push(move ev)
+    }
+}
+
+pub fn DiagnosticsSink.snapshot(s: DiagnosticsSink) -> Vec<OperationEventData> {
+    std.sync.Shared.with_mutex(s.events) { mut v =>
+        v.clone()
+    }
+}
+
+pub fn DiagnosticsSink.close(move s: DiagnosticsSink) {
+    let DiagnosticsSink { events } = move s
+    std.sync.Shared.release_mutex(move events)
+}
+
+pub layer DbDiagnostics.Capture(sink: view DiagnosticsSink): DbDiagnostics {
+    fn emit(data: OperationEventData) {
+        sink.push(data.clone())
+    }
+}
+
+// Secret-free encryption key resolution service (used by Phase 7 Encrypted DuckDB profile).
+pub service KeyVault {
+    fn resolve_key(alias: str) -> str fails { ProviderError }
+}
+
+// Deterministic failure-injection service (used by Phase 7 Tiered Storage crash-recovery tests).
+pub service TierFailureHook default TierFailureHook.Noop {
+    fn checkpoint(stage: str) fails { ProviderError }
+}
+
+pub layer TierFailureHook.Noop: TierFailureHook {
+    fn checkpoint(_stage: str) fails { ProviderError } {}
+}

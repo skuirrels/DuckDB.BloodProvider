@@ -1,0 +1,362 @@
+namespace duckdb.provider
+
+test "EngineCapabilities matrix and model validation across Native, DuckLake, and Quack" {
+    let v15 = EngineVersion.parse("v1.5.6")
+    assert v15 == EngineVersion { major: 1, minor: 5, patch: 6 }
+    let v20 = EngineVersion.parse("v2.0.1-0-g8d78114e90")
+    assert v20 == EngineVersion { major: 2, minor: 0, patch: 1 }
+
+    let nat15 = EngineCapabilities.resolve(.Native, v15)
+    assert nat15.supports_returning
+    assert nat15.supports_sequences
+    assert !nat15.supports_add_column_constraints
+    assert !nat15.supports_add_unique_constraint
+    assert !nat15.supports_sequence_set_value
+    assert nat15.upsert_strategy is .InsertOnConflict
+
+    let nat20 = EngineCapabilities.resolve(.Native, v20)
+    assert nat20.supports_add_column_constraints
+    assert nat20.supports_add_unique_constraint
+    assert nat20.supports_sequence_set_value
+
+    let lake20 = EngineCapabilities.resolve(.DuckLake, v20)
+    assert !lake20.supports_returning
+    assert !lake20.supports_sequences
+    assert lake20.supports_hilo_key_generation
+    assert lake20.supports_ducklake_version_selection
+    assert lake20.migration_lock_strategy is .ConditionalUpdate
+    assert lake20.upsert_strategy is .Merge
+
+    let quack15 = EngineCapabilities.resolve(.Quack, v15)
+    assert quack15.supports_remote_bulk_insert_in_transaction
+    assert !quack15.supports_hilo_key_generation
+    let quack20 = EngineCapabilities.resolve(.Quack, v20)
+    assert !quack20.supports_remote_bulk_insert_in_transaction
+
+    // Validate model rules: AutoIncrement rejected on DuckLake, allowed on Native
+    let rec = EntityMeta.table("records")
+        .with_column(ColumnDef.new("id", "INTEGER").as_primary_key().with_auto_increment())
+    assert (try rec.validate(nat20)).is_ok()
+    assert (try rec.validate(lake20)).is_err()
+
+    // Composite / physical-table STRUCT FKs rejected; single file-backed STRUCT FK accepted
+    let bad_sfk = EntityMeta.table("orders")
+        .with_foreign_key(ForeignKeyDef {
+            name: "fk_bad"
+            columns: ["customer_id"]
+            principal_table: "customers"
+            principal_columns: ["id"]
+            is_struct_fk: true
+        })
+    assert (try bad_sfk.validate(nat20)).is_err()
+
+    let good_sfk = EntityMeta.from_parquet("orders", "orders.parquet")
+        .with_foreign_key(ForeignKeyDef {
+            name: "fk_good"
+            columns: ["customer_id"]
+            principal_table: "customers"
+            principal_columns: ["id"]
+            is_struct_fk: true
+        })
+    assert (try good_sfk.validate(nat20)).is_ok()
+}
+
+test "StoreTypeInspector enforces ORM vs RawReaderOnly dual type contract" {
+    let i8_t = inspect_store_type("INT8")
+    assert i8_t.support is .ScalarProperty
+    assert i8_t.store_type == "BIGINT"
+    assert i8_t.blood_type == .Some("i64")
+
+    let u64_t = inspect_store_type("UINT64")
+    assert u64_t.support is .ScalarProperty
+    assert u64_t.store_type == "UBIGINT"
+    assert u64_t.blood_type == .Some("u64")
+
+    let dec_t = inspect_store_type("DECIMAL(12, 2)")
+    assert dec_t.support is .ScalarProperty
+    assert dec_t.store_type == "DECIMAL(12,2)"
+
+    let list_t = inspect_store_type("INTEGER[][]")
+    assert list_t.support is .ScalarProperty
+    assert list_t.store_type == "INTEGER[][]"
+    assert list_t.blood_type == .Some("Vec<Vec<i32>>")
+
+    let fixed_arr = inspect_store_type("INTEGER[3]")
+    assert fixed_arr.support is .RawReaderOnly
+
+    let map_ok = inspect_store_type("MAP(VARCHAR, INTEGER)")
+    assert map_ok.support is .ScalarProperty
+    assert map_ok.store_type == "MAP(VARCHAR, INTEGER)"
+
+    let map_nested = inspect_store_type("MAP(VARCHAR, INTEGER[])")
+    assert map_nested.support is .RawReaderOnly
+
+    let st = inspect_store_type("STRUCT(city VARCHAR, zip INT)")
+    assert st.support is .ComplexProperty
+
+    assert inspect_store_type("HUGEINT").support is .RawReaderOnly
+    assert inspect_store_type("UHUGEINT").support is .RawReaderOnly
+    assert inspect_store_type("UNION(a INT, b VARCHAR)").support is .RawReaderOnly
+    assert inspect_store_type("ENUM('a', 'b')").support is .RawReaderOnly
+    assert inspect_store_type("BIT").support is .RawReaderOnly
+    assert inspect_store_type("INTERVAL").support is .RawReaderOnly
+    assert inspect_store_type("GEOMETRY").support is .RawReaderOnly
+}
+
+test "Analytical SQL execution: ASOF JOIN, QUALIFY, ROLLUP, CUBE, GROUPING SETS" {
+    provide { std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+
+        // 1. ASOF JOIN + LEFT ASOF JOIN
+        let _ = ctx.execute_sql("CREATE TABLE trades (id INTEGER, symbol VARCHAR, ts INTEGER, qty INTEGER)")?
+        let _ = ctx.execute_sql("CREATE TABLE prices (symbol VARCHAR, ts INTEGER, price DOUBLE)")?
+        let _ = ctx.execute_sql("INSERT INTO trades VALUES (1, 'AAPL', 105, 10), (2, 'AAPL', 120, 5), (3, 'MSFT', 90, 2)")?
+        let _ = ctx.execute_sql("INSERT INTO prices VALUES ('AAPL', 100, 150.0), ('AAPL', 115, 155.0), ('MSFT', 100, 400.0)")?
+
+        let asof_q = QueryBuilder.from_table("trades")
+            .with_alias("t")
+            .as_of_join(
+                .Table { schema: .None, name: "prices" },
+                "p",
+                qcol("t", "symbol").eq(qcol("p", "symbol")).and(qcol("t", "ts").ge(qcol("p", "ts"))),
+            )
+            .select([
+                select_as(qcol("t", "id"), "id"),
+                select_as(qcol("p", "price"), "price"),
+            ])
+            .order_by(qcol("t", "id"), false)
+
+        let rows = ctx.execute_query(asof_q)?.collect_and_close()?
+        assert rows.len() == 2
+        assert rows[0][0] is .Int32(1) && rows[0][1] is .Double(p0) && p0 == 150.0
+        assert rows[1][0] is .Int32(2) && rows[1][1] is .Double(p1) && p1 == 155.0
+
+        let left_asof_q = QueryBuilder.from_table("trades")
+            .with_alias("t")
+            .left_as_of_join(
+                .Table { schema: .None, name: "prices" },
+                "p",
+                qcol("t", "symbol").eq(qcol("p", "symbol")).and(qcol("t", "ts").ge(qcol("p", "ts"))),
+            )
+            .select([select_as(qcol("t", "id"), "id"), select_as(qcol("p", "price"), "price")])
+            .order_by(qcol("t", "id"), false)
+        let lrows = ctx.execute_query(left_asof_q)?.collect_and_close()?
+        assert lrows.len() == 3
+        assert lrows[2][0] is .Int32(3) && lrows[2][1] is .Null
+
+        // ASOF validation: 0 inequalities or OR must fail closed
+        let bad_asof = QueryBuilder.from_table("trades")
+            .with_alias("t")
+            .as_of_join(.Table { schema: .None, name: "prices" }, "p", qcol("t", "symbol").eq(qcol("p", "symbol")))
+        assert (try CommandPlan.from_query(bad_asof, ProviderOptions.in_memory())).is_err()
+
+        // 2. QUALIFY ranking (latest order per customer)
+        let _ = ctx.execute_sql("CREATE TABLE orders (id INTEGER, customer VARCHAR, placed_at INTEGER, amount DOUBLE)")?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1, 'c1', 10, 50.0), (2, 'c1', 20, 75.0), (3, 'c2', 15, 30.0)")?
+
+        let qual_q = QueryBuilder.from_table("orders")
+            .select([select_expr(col("id")), select_expr(col("customer"))])
+            .order_by(col("placed_at"), true)
+            .qualify_ranking(.RowNumber, [col("customer")], .Eq, 1)?
+            .order_by(col("customer"), false)
+        let qrows = ctx.execute_query(qual_q)?.collect_and_close()?
+        assert qrows.len() == 2
+        assert qrows[0][0] is .Int32(2)
+        assert qrows[1][0] is .Int32(3)
+
+        // QUALIFY without ordering fails closed
+        let bad_qual = try QueryBuilder.from_table("orders").qualify_ranking(.RowNumber, [col("customer")], .Eq, 1)
+        assert bad_qual.is_err()
+
+        // 3. GROUP BY ROLLUP + GROUPING(...)
+        let _ = ctx.execute_sql("CREATE TABLE sales (region VARCHAR, category VARCHAR, amount BIGINT)")?
+        let _ = ctx.execute_sql("INSERT INTO sales VALUES ('West', 'A', 10), ('West', 'B', 20), ('East', 'A', 30)")?
+
+        let rollup_q = QueryBuilder.from_table("sales")
+            .select([
+                select_expr(col("region")),
+                select_expr(col("category")),
+                select_as(fn_sum(col("amount")).cast("BIGINT"), "rev"),
+                select_as(fn_grouping([col("region"), col("category")]).cast("BIGINT"), "lvl"),
+            ])
+            .group_by_rollup([col("region"), col("category")])
+            .order_by(col("lvl"), false)
+        let rrows = ctx.execute_query(rollup_q)?.collect_and_close()?
+        // 3 detail rows + 2 region subtotals + 1 grand total = 6
+        assert rrows.len() == 6
+        let last_row = rrows[5]
+        assert last_row[2] is .Int64(60)
+        assert last_row[3] is .Int64(3)
+    }
+}
+
+test "Case-insensitive string search escaping, COLLATE nocase guards, STRUCT/LIST/MAP/JSON translation" {
+    provide { std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let opts = ProviderOptions.in_memory()
+            .with_case_insensitive_string_searches()
+            .with_case_insensitive_string_comparisons()
+
+        let ctx = DbContext.open(opts)?
+        defer ctx.close()
+
+        let _ = ctx.execute_sql("CREATE TABLE docs (id INTEGER, code VARCHAR, loc STRUCT(city VARCHAR, zip INTEGER), matrix INTEGER[][], labels MAP(VARCHAR, VARCHAR), payload JSON)")?
+        let _ = ctx.execute_sql(r#"INSERT INTO docs VALUES (1, '50%_off', {'city': 'Seattle', 'zip': 98101}, [[10, 20], [30]], MAP {'env': 'prod'}, '{"author":"Ada"}'), (2, '50X_off', {'city': 'Portland', 'zip': 97201}, [[1]], MAP {'env': 'dev'}, '{"author":"Grace"}')"#)?
+
+        // Literal % and _ in StartsWith must be escaped even under case-insensitive search!
+        let q1 = QueryBuilder.from_table("docs")
+            .select([
+                select_expr(col("id")),
+                select_as(col("loc").field("city"), "city"),
+                select_as(col("matrix").list_at(0).list_at(1), "m01"),
+                select_as(col("labels").map_get(lit_str("env")), "env"),
+                select_as(col("labels").map_count().cast("BIGINT"), "lcnt"),
+                select_as(col("payload").json_extract_str("$.author"), "author"),
+            ])
+            .filter(str_col("code").starts_with("50%_OFF"))
+            .filter(col("labels").map_contains_key(lit_str("env")))
+
+        let rows = ctx.execute_query(q1)?.collect_and_close()?
+        assert rows.len() == 1
+        assert rows[0][0] is .Int32(1)
+        assert rows[0][1] is .Varchar("Seattle")
+        assert rows[0][2] is .Int32(20)
+        assert rows[0][3] is .Varchar("prod")
+        assert rows[0][4] is .Int64(1)
+        assert rows[0][5] is .Varchar("Ada")
+
+        // Verify COLLATE nocase is emitted for normal string ==, but omitted for FK columns
+        let normal_plan = ctx.get_command_plan(
+            QueryBuilder.from_table("docs").filter(str_col("code").eq(param(.Varchar("50%_OFF")))),
+        )?
+        assert normal_plan.command_text.contains("COLLATE nocase")
+
+        let fk_plan = ctx.get_command_plan(
+            QueryBuilder.from_table("docs").filter(str_col("code").as_fk().eq(param(.Varchar("50%_OFF")))),
+        )?
+        assert !fk_plan.command_text.contains("COLLATE nocase")
+    }
+}
+
+test "Non-executing CommandPlan terminal extractors, split-query rejection, and dynamic replay" {
+    // Extract plans WITHOUT opening any database connection
+    let base_q = QueryBuilder.from_table("events")
+        .filter(col("amount").ge(param(.Int64(10))))
+
+    let opts = ProviderOptions.in_memory()
+    let q_plan = CommandPlan.from_query(base_q, opts)?
+    let cnt_plan = CommandPlan.count(base_q, opts)?
+    let lcnt_plan = CommandPlan.long_count(base_q, opts)?
+    let any_plan = CommandPlan.any(base_q, opts)?
+    let min_plan = CommandPlan.min(base_q, col("amount"), opts)?
+    let max_plan = CommandPlan.max(base_q, col("amount"), opts)?
+    let sum_plan = CommandPlan.sum(base_q, col("amount").cast("BIGINT"), opts)?
+    let avg_plan = CommandPlan.average(base_q, col("amount"), opts)?
+
+    assert q_plan.parameters.len() == 1
+    assert cnt_plan.command_text.contains("COUNT(*)::INTEGER")
+    assert lcnt_plan.command_text.contains("COUNT(*)::BIGINT")
+    assert any_plan.command_text.contains("EXISTS")
+
+    // Split query MUST be rejected explicitly
+    let split_q = base_q.clone().as_split_query()
+    let split_err = try CommandPlan.from_query(split_q, opts)
+    assert split_err is .Err(ProviderError { kind: .SplitQueryNotSupported, .. })
+
+    // Replay captured plans against a live DbContext
+    provide { std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+
+        let _ = ctx.execute_sql("CREATE TABLE events (id INTEGER, amount BIGINT)")?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1, 5), (2, 10), (3, 20), (4, 30)")?
+
+        let cnt_rows = ctx.sql_query_dynamic_plan(cnt_plan)?.collect_and_close()?
+        assert cnt_rows[0][0] is .Int32(3)
+
+        let any_rows = ctx.sql_query_dynamic_plan(any_plan)?.collect_and_close()?
+        assert any_rows[0][0] is .Bool(true)
+
+        let min_rows = ctx.sql_query_dynamic_plan(min_plan)?.collect_and_close()?
+        assert min_rows[0][0] is .Int64(10)
+
+        let max_rows = ctx.sql_query_dynamic_plan(max_plan)?.collect_and_close()?
+        assert max_rows[0][0] is .Int64(30)
+
+        let sum_rows = ctx.sql_query_dynamic_plan(sum_plan)?.collect_and_close()?
+        assert sum_rows[0][0] is .HugeInt(h) && h.to_i64() == .Some(60)
+
+        let avg_rows = ctx.sql_query_dynamic_plan(avg_plan)?.collect_and_close()?
+        assert avg_rows[0][0] is .Double(av) && av == 20.0
+
+        // Dynamic named-parameter command preserves literal DuckDB STRUCT/MAP braces unchanged
+        let dyn = ctx.sql_query_dynamic_command(
+            r#"SELECT {'id': id, 'amt': amount} AS rec FROM events WHERE amount >= $min_amt ORDER BY id"#,
+            [CommandParameter { name: r#"$min_amt"#, value: .Int64(20) }],
+        )?
+        assert dyn.columns()[0].name == "rec"
+        assert dyn.columns()[0].duckdb_type_name.starts_with("STRUCT(")
+        let dyn_rows = dyn.collect_and_close()?
+        assert dyn_rows.len() == 2
+    }
+}
+
+test "File-backed entity queries: FromParquet, FromCsv, FromJsonFile + DiagnosticsSink" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        let tmp = std.r#test.TempDir.with_prefix("duckdb_blood_p4_")?
+        defer tmp.close()?
+
+        let parquet_path = tmp.join("records.parquet")?
+        let csv_path = tmp.join("groups.csv")?
+        let json_path = tmp.join("events.json")?
+
+        let sink = DiagnosticsSink.new()
+        defer sink.close()
+
+        provide { DbDiagnostics.Capture(sink) } {
+            let opts = ProviderOptions.in_memory()
+                .with_memory_limit("512MB")
+                .with_threads(2)
+                .with_checkpoint_threshold("64MB")
+                .with_extension("json", .LoadOnly)
+
+            let ctx = DbContext.open(opts)?
+            defer ctx.close()
+
+            // Generate real Parquet, CSV, and JSON files via DuckDB
+            let _ = ctx.execute_sql("COPY (SELECT 1 AS id, 'rec-1' AS code UNION ALL SELECT 2, 'rec-2') TO ${quote_sql_str(parquet_path)} (FORMAT PARQUET)")?
+            let _ = ctx.execute_sql("COPY (SELECT 10 AS id, 'alpha' AS name UNION ALL SELECT 20, 'beta') TO ${quote_sql_str(csv_path)} (FORMAT CSV, HEADER true)")?
+            let _ = ctx.execute_sql("COPY (SELECT 100 AS id, 'login' AS kind) TO ${quote_sql_str(json_path)} (FORMAT JSON)")?
+
+            // Query each file-backed entity via EntityMeta + QueryBuilder
+            let pq_ent = EntityMeta.from_parquet("RecordSnapshot", parquet_path)
+            let pq_rows = ctx.execute_query(
+                QueryBuilder.from_entity(pq_ent)
+                    .filter(col("id").eq(param(.Int32(2))))
+                    .select([select_expr(col("code"))]),
+            )?.collect_and_close()?
+            assert pq_rows.len() == 1
+            assert pq_rows[0][0] is .Varchar("rec-2")
+
+            let csv_ent = EntityMeta.from_csv("Group", csv_path)
+            let csv_rows = ctx.execute_query(
+                QueryBuilder.from_entity(csv_ent)
+                    .select([select_as(fn_count_all(), "cnt")]),
+            )?.collect_and_close()?
+            assert csv_rows[0][0] is .Int64(2)
+
+            let js_ent = EntityMeta.from_json_file("AuditEvent", json_path)
+            let js_rows = ctx.execute_query(
+                QueryBuilder.from_entity(js_ent).select([select_expr(col("kind"))]),
+            )?.collect_and_close()?
+            assert js_rows[0][0] is .Varchar("login")
+        }
+
+        // Verify DbDiagnostics captured structured ExtensionLoad lifecycle events
+        let events = sink.snapshot()
+        assert events.len() == 2
+        assert events[0].event_id is .ExtensionLoadStarting
+        assert events[0].target == "json"
+        assert events[1].event_id is .ExtensionLoadCompleted
+    }
+}

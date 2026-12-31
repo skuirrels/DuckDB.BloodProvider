@@ -1,0 +1,46 @@
+namespace duckdb.provider
+
+@derive(Copy, Eq, Show)
+pub enum ProviderErrorKind {
+    Driver,
+    UnsupportedOperation,
+    ModelValidation,
+    ConcurrencyConflict,
+    QueryTranslation,
+    SplitQueryNotSupported,
+    InvalidOption,
+    EncryptionKeyError,
+    TierConflict,
+    MigrationLockTimeout,
+}
+
+@derive(Eq, Show)
+pub struct ProviderError {
+    pub kind: ProviderErrorKind
+    pub message: str
+    pub driver_kind: Option<duckdb.driver.DuckDbErrorKind>
+    pub write_conflict: bool
+}
+
+pub fn ProviderError.new(kind: ProviderErrorKind, move message: str) -> ProviderError {
+    ProviderError {
+        kind
+        message
+        driver_kind: .None
+        write_conflict: false
+    }
+}
+
+pub fn ProviderError.from_driver(e: duckdb.driver.DuckDbError) -> ProviderError {
+    let conflict = e.is_write_conflict()
+    ProviderError {
+        kind: .Driver
+        message: e.message.clone()
+        driver_kind: .Some(e.kind)
+        write_conflict: conflict
+    }
+}
+
+pub fn ProviderError.is_write_conflict(e: ProviderError) -> bool {
+    e.write_conflict
+}

@@ -1,0 +1,136 @@
+namespace duckdb.provider
+
+@derive(Copy, Eq, Show)
+pub enum ExtensionLoadMode {
+    InstallAndLoad,
+    LoadOnly,
+    CallerManaged,
+}
+
+@derive(Eq, Show)
+pub struct ExtensionSpec {
+    pub name: str
+    pub mode: ExtensionLoadMode
+}
+
+// Provider configuration mirroring DuckDBDbContextOptionsBuilder in DuckDB.EFCoreProvider.
+@derive(Eq, Show)
+pub struct ProviderOptions {
+    pub connection_string: str
+    pub profile: BackendProfile
+    pub bulk_insert_batching: bool
+    pub bulk_update_batching: bool
+    pub bulk_delete_batching: bool
+    pub max_batch_size: u64
+    pub case_insensitive_string_searches: bool
+    pub case_insensitive_string_comparisons: bool
+    pub memory_limit: Option<str>
+    pub threads: Option<u32>
+    pub checkpoint_threshold: Option<str>
+    pub file_search_path: Option<str>
+    pub storage_compatibility_version: Option<str>
+    pub migration_lock_timeout_ms: u64
+    pub enable_migration_table_rebuilds: bool
+    pub extensions: Vec<ExtensionSpec>
+    pub enable_retry_on_failure: bool
+    pub max_retry_count: u32
+    pub max_retry_delay_ms: u64
+}
+
+pub fn ProviderOptions.duckdb(move connection_string: str) -> ProviderOptions {
+    ProviderOptions {
+        connection_string
+        profile: .Native
+        bulk_insert_batching: false
+        bulk_update_batching: false
+        bulk_delete_batching: false
+        max_batch_size: 100
+        case_insensitive_string_searches: false
+        case_insensitive_string_comparisons: false
+        memory_limit: .None
+        threads: .None
+        checkpoint_threshold: .None
+        file_search_path: .None
+        storage_compatibility_version: .None
+        migration_lock_timeout_ms: 300000
+        enable_migration_table_rebuilds: false
+        extensions: []
+        enable_retry_on_failure: false
+        max_retry_count: 5
+        max_retry_delay_ms: 2000
+    }
+}
+
+pub fn ProviderOptions.in_memory() -> ProviderOptions {
+    ProviderOptions.duckdb("Data Source=:memory:")
+}
+
+pub fn ProviderOptions.with_profile(move o: ProviderOptions, profile: BackendProfile) -> ProviderOptions {
+    ProviderOptions { profile, ..o }
+}
+
+pub fn ProviderOptions.with_bulk_insert_batching(move o: ProviderOptions) -> ProviderOptions {
+    ProviderOptions { bulk_insert_batching: true, ..o }
+}
+
+pub fn ProviderOptions.with_bulk_update_batching(move o: ProviderOptions) -> ProviderOptions {
+    ProviderOptions { bulk_update_batching: true, ..o }
+}
+
+pub fn ProviderOptions.with_bulk_delete_batching(move o: ProviderOptions) -> ProviderOptions {
+    ProviderOptions { bulk_delete_batching: true, ..o }
+}
+
+pub fn ProviderOptions.with_max_batch_size(move o: ProviderOptions, size: u64) -> ProviderOptions {
+    ProviderOptions { max_batch_size: size, ..o }
+}
+
+pub fn ProviderOptions.with_case_insensitive_string_searches(move o: ProviderOptions) -> ProviderOptions {
+    ProviderOptions { case_insensitive_string_searches: true, ..o }
+}
+
+pub fn ProviderOptions.with_case_insensitive_string_comparisons(move o: ProviderOptions) -> ProviderOptions {
+    ProviderOptions { case_insensitive_string_comparisons: true, ..o }
+}
+
+pub fn ProviderOptions.with_memory_limit(move o: ProviderOptions, move limit: str) -> ProviderOptions {
+    ProviderOptions { memory_limit: .Some(move limit), ..o }
+}
+
+pub fn ProviderOptions.with_threads(move o: ProviderOptions, threads: u32) -> ProviderOptions {
+    ProviderOptions { threads: .Some(threads), ..o }
+}
+
+pub fn ProviderOptions.with_checkpoint_threshold(move o: ProviderOptions, move threshold: str) -> ProviderOptions {
+    ProviderOptions { checkpoint_threshold: .Some(move threshold), ..o }
+}
+
+pub fn ProviderOptions.with_file_search_path(move o: ProviderOptions, move path: str) -> ProviderOptions {
+    ProviderOptions { file_search_path: .Some(move path), ..o }
+}
+
+pub fn ProviderOptions.with_storage_compatibility_version(move o: ProviderOptions, move ver: str) -> ProviderOptions {
+    ProviderOptions { storage_compatibility_version: .Some(move ver), ..o }
+}
+
+pub fn ProviderOptions.with_extension(move o: ProviderOptions, move name: str, mode: ExtensionLoadMode) -> ProviderOptions {
+    o.extensions.push(ExtensionSpec { name: move name, mode })
+    o
+}
+
+pub fn ProviderOptions.with_migration_lock_timeout_ms(move o: ProviderOptions, timeout_ms: u64) -> ProviderOptions {
+    ProviderOptions { migration_lock_timeout_ms: timeout_ms, ..o }
+}
+
+pub fn ProviderOptions.with_migration_table_rebuilds(move o: ProviderOptions) -> ProviderOptions {
+    ProviderOptions { enable_migration_table_rebuilds: true, ..o }
+}
+
+pub fn ProviderOptions.with_retry_on_failure(move o: ProviderOptions, max_retry_count: u32, max_retry_delay_ms: u64) -> ProviderOptions {
+    ProviderOptions {
+        enable_retry_on_failure: true
+        max_retry_count
+        max_retry_delay_ms
+        ..o
+    }
+}

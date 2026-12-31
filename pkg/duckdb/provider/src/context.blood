@@ -1,0 +1,293 @@
+namespace duckdb.provider
+
+// Unknown-shape streaming result API (mirrors DuckDBDynamicQueryResult.cs).
+// Streams rows without result-set buffering, preserving lossless DuckDbValue objects.
+
+@derive(Eq, Show)
+pub struct DynamicColumnMeta {
+    pub name: str
+    pub duckdb_type_name: str
+    pub type_id: duckdb.driver.LogicalTypeId
+    pub logical_type: duckdb.driver.LogicalType
+}
+
+pub linear struct DynamicQueryResult {
+    priv inner: duckdb.driver.QueryResult
+    priv columns: Vec<DynamicColumnMeta>
+}
+
+pub fn DynamicQueryResult.from_result(move qr: duckdb.driver.QueryResult) -> DynamicQueryResult {
+    let raw_cols = qr.columns()
+    let cols = Vec.with_capacity<DynamicColumnMeta>(raw_cols.len())
+    for c in raw_cols {
+        cols.push(DynamicColumnMeta {
+            name: c.name.clone()
+            duckdb_type_name: c.logical_type.sql_name()
+            type_id: c.type_id
+            logical_type: c.logical_type.clone()
+        })
+    }
+    DynamicQueryResult { inner: move qr, columns: move cols }
+}
+
+pub fn DynamicQueryResult.columns(r: DynamicQueryResult) -> [DynamicColumnMeta] {
+    r.columns.view_of()
+}
+
+pub fn DynamicQueryResult.column_count(r: DynamicQueryResult) -> u64 {
+    r.columns.len()
+}
+
+// Pull the next row as an owned Vec<DuckDbValue> aligned with columns() by ordinal.
+pub fn DynamicQueryResult.next_row(mut r: DynamicQueryResult) -> Option<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !r.inner.next_row() {
+        return .None
+    }
+    let vals = r.inner.read_row_values() catch { e => fail ProviderError.from_driver(e) }
+    .Some(move vals)
+}
+
+pub fn DynamicQueryResult.read_all_rows(mut r: DynamicQueryResult) -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let rows: Vec<Vec<duckdb.driver.DuckDbValue>> = []
+    loop {
+        match r.next_row()? {
+            .Some(row) => rows.push(move row),
+            .None => break,
+        }
+    }
+    rows
+}
+
+pub fn DynamicQueryResult.collect_and_close(move r: DynamicQueryResult) -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    defer r.close()
+    r.read_all_rows()?
+}
+
+pub fn DynamicQueryResult.close(move r: DynamicQueryResult) needs { duckdb.sys.DuckDbApi } {
+    let DynamicQueryResult { inner, .. } = move r
+    inner.close()
+}
+
+// Core Analytical DbContext owning its Connection, ProviderOptions, EngineCapabilities, and ModelRegistry.
+pub linear struct DbContext {
+    priv conn: duckdb.driver.Connection
+    priv options: ProviderOptions
+    priv capabilities: EngineCapabilities
+    priv models: ModelRegistry
+}
+
+pub fn DbContext.open(move options: ProviderOptions) -> DbContext needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    DbContext.open_with_models(move options, ModelRegistry.new())?
+}
+
+pub fn DbContext.open_with_models(
+    move options: ProviderOptions,
+    move models: ModelRegistry,
+) -> DbContext needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    let ver = EngineVersion.parse(duckdb.driver.library_version())
+    let caps = EngineCapabilities.resolve(options.profile, ver)
+    models.validate_all(caps)?
+
+    let cs = duckdb.driver.ConnectionString.parse(options.connection_string) catch { e => {
+        fail ProviderError.from_driver(e)
+    } }
+    let cs = match options.storage_compatibility_version {
+        .Some(sv) => cs.with_option("storage_compatibility_version", sv.clone()),
+        .None => cs,
+    }
+
+    let conn = duckdb.driver.Connection.open_with_connection_string(cs) catch { e => {
+        fail ProviderError.from_driver(e)
+    } }
+
+    apply_connection_setup(conn, options) catch { e => {
+        conn.close()
+        fail e
+    } }
+
+    DbContext {
+        conn: move conn
+        options: move options
+        capabilities: caps
+        models: move models
+    }
+}
+
+pub fn DbContext.capabilities(ctx: DbContext) -> EngineCapabilities {
+    ctx.capabilities
+}
+
+pub fn DbContext.engine_version(ctx: DbContext) -> EngineVersion {
+    ctx.capabilities.engine_version
+}
+
+pub fn DbContext.options(ctx: DbContext) -> view ProviderOptions from { ctx } {
+    ctx.options
+}
+
+pub fn DbContext.models(ctx: DbContext) -> view ModelRegistry from { ctx } {
+    ctx.models
+}
+
+pub fn DbContext.connection(ctx: DbContext) -> view duckdb.driver.Connection from { ctx } {
+    ctx.conn
+}
+
+pub fn DbContext.inspect_store_type(_ctx: DbContext, store_type: str) -> StoreTypeMappingInfo {
+    inspect_store_type(store_type)
+}
+
+// Capture a non-executing CommandPlan using this context's options.
+pub fn DbContext.get_command_plan(ctx: DbContext, q: QueryBuilder) -> CommandPlan fails { ProviderError } {
+    CommandPlan.from_query(q, ctx.options)?
+}
+
+pub fn DbContext.get_count_command_plan(ctx: DbContext, q: QueryBuilder) -> CommandPlan fails { ProviderError } {
+    CommandPlan.count(q, ctx.options)?
+}
+
+pub fn DbContext.get_long_count_command_plan(ctx: DbContext, q: QueryBuilder) -> CommandPlan fails { ProviderError } {
+    CommandPlan.long_count(q, ctx.options)?
+}
+
+pub fn DbContext.get_any_command_plan(ctx: DbContext, q: QueryBuilder) -> CommandPlan fails { ProviderError } {
+    CommandPlan.any(q, ctx.options)?
+}
+
+pub fn DbContext.get_min_command_plan(ctx: DbContext, q: QueryBuilder, move selector: SqlExpr) -> CommandPlan fails { ProviderError } {
+    CommandPlan.min(q, move selector, ctx.options)?
+}
+
+pub fn DbContext.get_max_command_plan(ctx: DbContext, q: QueryBuilder, move selector: SqlExpr) -> CommandPlan fails { ProviderError } {
+    CommandPlan.max(q, move selector, ctx.options)?
+}
+
+pub fn DbContext.get_sum_command_plan(ctx: DbContext, q: QueryBuilder, move selector: SqlExpr) -> CommandPlan fails { ProviderError } {
+    CommandPlan.sum(q, move selector, ctx.options)?
+}
+
+pub fn DbContext.get_average_command_plan(ctx: DbContext, q: QueryBuilder, move selector: SqlExpr) -> CommandPlan fails { ProviderError } {
+    CommandPlan.average(q, move selector, ctx.options)?
+}
+
+// Execute a QueryBuilder directly and stream rows via DynamicQueryResult.
+pub fn DbContext.execute_query(ctx: DbContext, q: QueryBuilder) -> DynamicQueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let plan = CommandPlan.from_query(q, ctx.options)?
+    ctx.sql_query_dynamic_plan(plan)?
+}
+
+// Replay a captured CommandPlan with exact named parameters (never mutating caller parameters).
+pub fn DbContext.sql_query_dynamic_plan(ctx: DbContext, plan: CommandPlan) -> DynamicQueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    ctx.sql_query_dynamic_command(plan.command_text, plan.parameters.view_of())?
+}
+
+// Stream arbitrary SQL with exact named parameters (passes SQL through unchanged, preserving STRUCT/MAP braces).
+pub fn DbContext.sql_query_dynamic_command(
+    ctx: DbContext,
+    sql: str,
+    params: [CommandParameter],
+) -> DynamicQueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let stmt = ctx.conn.prepare(sql) catch { e => fail ProviderError.from_driver(e) }
+    defer stmt.close()
+    for p in params {
+        stmt.bind_named(p.name, p.value) catch { e => fail ProviderError.from_driver(e) }
+    }
+    let qr = stmt.execute_streaming() catch { e => fail ProviderError.from_driver(e) }
+    DynamicQueryResult.from_result(move qr)
+}
+
+// Stream arbitrary raw SQL with positional parameters ($1 / ?).
+pub fn DbContext.sql_query_dynamic_raw(
+    ctx: DbContext,
+    sql: str,
+    params: [duckdb.driver.DuckDbValue],
+) -> DynamicQueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let stmt = ctx.conn.prepare(sql) catch { e => fail ProviderError.from_driver(e) }
+    defer stmt.close()
+    for i in 0..params.len() {
+        stmt.bind_value(i + 1, params[i]) catch { e => fail ProviderError.from_driver(e) }
+    }
+    let qr = stmt.execute_streaming() catch { e => fail ProviderError.from_driver(e) }
+    DynamicQueryResult.from_result(move qr)
+}
+
+pub fn DbContext.execute_sql(ctx: DbContext, sql: str) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    ctx.conn.execute(sql) catch { e => fail ProviderError.from_driver(e) }
+}
+
+pub fn DbContext.close(move ctx: DbContext) needs { duckdb.sys.DuckDbApi } {
+    let DbContext { conn, .. } = move ctx
+    conn.close()
+}
+
+// --- Connection Initialization (Operational Settings + Extension Loading) ---
+
+priv fn apply_connection_setup(
+    conn: duckdb.driver.Connection,
+    opts: ProviderOptions,
+) needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    if opts.memory_limit is .Some(lim) {
+        let _ = conn.execute("SET memory_limit = ${quote_sql_str(lim)}") catch { e => fail ProviderError.from_driver(e) }
+    }
+    if opts.threads is .Some(t) {
+        let _ = conn.execute("SET threads = ${t}") catch { e => fail ProviderError.from_driver(e) }
+    }
+    if opts.checkpoint_threshold is .Some(ct) {
+        let _ = conn.execute("SET checkpoint_threshold = ${quote_sql_str(ct)}") catch { e => fail ProviderError.from_driver(e) }
+    }
+    if opts.file_search_path is .Some(fsp) {
+        let _ = conn.execute("SET file_search_path = ${quote_sql_str(fsp)}") catch { e => fail ProviderError.from_driver(e) }
+    }
+    for ext in opts.extensions {
+        load_extension(conn, ext)?
+    }
+}
+
+priv fn load_extension(
+    conn: duckdb.driver.Connection,
+    ext: ExtensionSpec,
+) needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    if ext.mode is .CallerManaged {
+        return
+    }
+    let start_ns = std.perf.now_ns()
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .ExtensionLoadStarting
+        operation: "LoadExtension"
+        target: ext.name.clone()
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+    let ident = quote_ident(ext.name)
+    let load_res = try {
+        if ext.mode is .InstallAndLoad {
+            let _ = conn.execute("INSTALL ${ident}")?
+        }
+        let _ = conn.execute("LOAD ${ident}")?
+    }
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+    match load_res {
+        .Ok(_) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .ExtensionLoadCompleted
+                operation: "LoadExtension"
+                target: ext.name.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .None
+            })
+        },
+        .Err(e) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .ExtensionLoadFailed
+                operation: "LoadExtension"
+                target: ext.name.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .Some(e.message.clone())
+            })
+            fail ProviderError.from_driver(e)
+        },
+    }
+}

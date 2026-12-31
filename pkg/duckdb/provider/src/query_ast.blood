@@ -1,0 +1,655 @@
+namespace duckdb.provider
+
+// Strongly-typed fluent Query AST replacing C# LINQ expression trees.
+// Supports relational queries, ASOF JOIN, QUALIFY ranking filters,
+// GROUP BY ROLLUP / CUBE / GROUPING SETS, STRUCT fields, MAP/LIST/JSON,
+// case-insensitive search/comparison rules, and file-backed sources.
+
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    Or,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Concat,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Not,
+    Neg,
+    IsNull,
+    IsNotNull,
+}
+
+@derive(Show)
+pub enum SqlLiteral {
+    Null,
+    Bool(bool),
+    Int64(i64),
+    Float64(f64),
+    Str(str),
+    RawSql(str),
+}
+
+@derive(Show)
+pub struct CaseBranch {
+    pub when_expr: SqlExpr
+    pub then_expr: SqlExpr
+}
+
+@derive(Copy, Eq, Show)
+pub enum RankingWindowFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+}
+
+@derive(Show)
+pub struct OrderTerm {
+    pub expr: SqlExpr
+    pub descending: bool
+    pub nulls_first: Option<bool>
+}
+
+@derive(Show)
+pub enum SqlExpr {
+    Column {
+        table_alias: Option<str>
+        name: str
+        collation: Option<str>
+        is_foreign_key: bool
+        is_string: bool
+    },
+    StructField {
+        base: Box<SqlExpr>
+        field: str
+    },
+    Param {
+        name: Option<str>
+        value: duckdb.driver.DuckDbValue
+    },
+    Literal(SqlLiteral),
+    Binary {
+        left: Box<SqlExpr>
+        op: BinaryOp
+        right: Box<SqlExpr>
+    },
+    Unary {
+        op: UnaryOp
+        expr: Box<SqlExpr>
+    },
+    InList {
+        expr: Box<SqlExpr>
+        values: Vec<SqlExpr>
+        negated: bool
+    },
+    StringSearch {
+        haystack: Box<SqlExpr>
+        needle: str
+        kind: StringSearchKind
+    },
+    Collate {
+        expr: Box<SqlExpr>
+        collation: str
+    },
+    Cast {
+        expr: Box<SqlExpr>
+        target_type: str
+    },
+    Function {
+        name: str
+        args: Vec<SqlExpr>
+        distinct: bool
+    },
+    Index {
+        target: Box<SqlExpr>
+        index: Box<SqlExpr>
+    },
+    RowValue(Vec<SqlExpr>),
+    CaseWhen {
+        branches: Vec<CaseBranch>
+        else_expr: Option<Box<SqlExpr>>
+    },
+    RankingWindow {
+        func: RankingWindowFunc
+        partition_by: Vec<SqlExpr>
+        order_by: Vec<OrderTerm>
+    },
+}
+
+@derive(Copy, Eq, Show)
+pub enum StringSearchKind {
+    StartsWith,
+    Contains,
+    EndsWith,
+}
+
+// --- Fluent Expression Constructors & Combinators ---
+
+pub fn col(move name: str) -> SqlExpr {
+    SqlExpr.Column {
+        table_alias: .None
+        name
+        collation: .None
+        is_foreign_key: false
+        is_string: false
+    }
+}
+
+pub fn str_col(move name: str) -> SqlExpr {
+    SqlExpr.Column {
+        table_alias: .None
+        name
+        collation: .None
+        is_foreign_key: false
+        is_string: true
+    }
+}
+
+pub fn qcol(move table_alias: str, move name: str) -> SqlExpr {
+    SqlExpr.Column {
+        table_alias: .Some(move table_alias)
+        name
+        collation: .None
+        is_foreign_key: false
+        is_string: false
+    }
+}
+
+pub fn qstr_col(move table_alias: str, move name: str) -> SqlExpr {
+    SqlExpr.Column {
+        table_alias: .Some(move table_alias)
+        name
+        collation: .None
+        is_foreign_key: false
+        is_string: true
+    }
+}
+
+pub fn param(move value: duckdb.driver.DuckDbValue) -> SqlExpr {
+    SqlExpr.Param { name: .None, value }
+}
+
+pub fn named_param(move name: str, move value: duckdb.driver.DuckDbValue) -> SqlExpr {
+    SqlExpr.Param { name: .Some(move name), value }
+}
+
+pub fn lit_i64(v: i64) -> SqlExpr {
+    SqlExpr.Literal(.Int64(v))
+}
+
+pub fn lit_f64(v: f64) -> SqlExpr {
+    SqlExpr.Literal(.Float64(v))
+}
+
+pub fn lit_bool(v: bool) -> SqlExpr {
+    SqlExpr.Literal(.Bool(v))
+}
+
+pub fn lit_str(move s: str) -> SqlExpr {
+    SqlExpr.Literal(.Str(move s))
+}
+
+pub fn lit_null() -> SqlExpr {
+    SqlExpr.Literal(.Null)
+}
+
+pub fn raw_sql(move sql: str) -> SqlExpr {
+    SqlExpr.Literal(.RawSql(move sql))
+}
+
+pub fn SqlExpr.as_fk(move e: SqlExpr) -> SqlExpr {
+    match move e {
+        .Column { table_alias, name, collation, is_string, .. } => .Column {
+            table_alias
+            name
+            collation
+            is_foreign_key: true
+            is_string
+        },
+        other => other,
+    }
+}
+
+pub fn SqlExpr.with_collation(move e: SqlExpr, move coll: str) -> SqlExpr {
+    SqlExpr.Collate { expr: Box.new(move e), collation: move coll }
+}
+
+pub fn SqlExpr.field(move e: SqlExpr, move field_name: str) -> SqlExpr {
+    SqlExpr.StructField { base: Box.new(move e), field: move field_name }
+}
+
+pub fn SqlExpr.eq(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .Eq, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.ne(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .NotEq, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.lt(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .Lt, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.le(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .LtEq, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.gt(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .Gt, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.ge(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .GtEq, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.and(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .And, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.or(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .Or, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.add(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .Add, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.sub(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .Sub, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.mul(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .Mul, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.div(move a: SqlExpr, move b: SqlExpr) -> SqlExpr {
+    SqlExpr.Binary { left: Box.new(move a), op: .Div, right: Box.new(move b) }
+}
+
+pub fn SqlExpr.is_null(move a: SqlExpr) -> SqlExpr {
+    SqlExpr.Unary { op: .IsNull, expr: Box.new(move a) }
+}
+
+pub fn SqlExpr.is_not_null(move a: SqlExpr) -> SqlExpr {
+    SqlExpr.Unary { op: .IsNotNull, expr: Box.new(move a) }
+}
+
+pub fn SqlExpr.not(move a: SqlExpr) -> SqlExpr {
+    SqlExpr.Unary { op: .Not, expr: Box.new(move a) }
+}
+
+pub fn SqlExpr.in_list(move a: SqlExpr, move values: Vec<SqlExpr>) -> SqlExpr {
+    SqlExpr.InList { expr: Box.new(move a), values, negated: false }
+}
+
+pub fn SqlExpr.starts_with(move a: SqlExpr, move prefix: str) -> SqlExpr {
+    SqlExpr.StringSearch { haystack: Box.new(move a), needle: move prefix, kind: .StartsWith }
+}
+
+pub fn SqlExpr.contains_str(move a: SqlExpr, move needle: str) -> SqlExpr {
+    SqlExpr.StringSearch { haystack: Box.new(move a), needle: move needle, kind: .Contains }
+}
+
+pub fn SqlExpr.ends_with(move a: SqlExpr, move suffix: str) -> SqlExpr {
+    SqlExpr.StringSearch { haystack: Box.new(move a), needle: move suffix, kind: .EndsWith }
+}
+
+pub fn SqlExpr.cast(move a: SqlExpr, move target_type: str) -> SqlExpr {
+    SqlExpr.Cast { expr: Box.new(move a), target_type }
+}
+
+// DuckDB list indexing (1-based in DuckDB SQL; caller passes 0-based index like C#/Blood!)
+pub fn SqlExpr.list_at(move a: SqlExpr, zero_based_idx: i64) -> SqlExpr {
+    SqlExpr.Index { target: Box.new(move a), index: Box.new(lit_i64(zero_based_idx + 1)) }
+}
+
+pub fn SqlExpr.list_contains(move list_expr: SqlExpr, move item: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "array_contains", args: [move list_expr, move item], distinct: false }
+}
+
+pub fn SqlExpr.map_get(move map_expr: SqlExpr, move key: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "map_extract_value", args: [move map_expr, move key], distinct: false }
+}
+
+pub fn SqlExpr.map_contains_key(move map_expr: SqlExpr, move key: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "map_contains", args: [move map_expr, move key], distinct: false }
+}
+
+pub fn SqlExpr.map_count(move map_expr: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "cardinality", args: [move map_expr], distinct: false }
+}
+
+pub fn SqlExpr.json_extract_str(move json_expr: SqlExpr, move path: str) -> SqlExpr {
+    SqlExpr.Function { name: "json_extract_string", args: [move json_expr, lit_str(move path)], distinct: false }
+}
+
+pub fn fn_call(move name: str, move args: Vec<SqlExpr>) -> SqlExpr {
+    SqlExpr.Function { name, args, distinct: false }
+}
+
+pub fn fn_count_all() -> SqlExpr {
+    SqlExpr.Function { name: "COUNT", args: [raw_sql("*")], distinct: false }
+}
+
+pub fn fn_sum(move e: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "SUM", args: [move e], distinct: false }
+}
+
+pub fn fn_avg(move e: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "AVG", args: [move e], distinct: false }
+}
+
+pub fn fn_min(move e: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "MIN", args: [move e], distinct: false }
+}
+
+pub fn fn_max(move e: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "MAX", args: [move e], distinct: false }
+}
+
+pub fn fn_stddev_samp(move e: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "stddev_samp", args: [move e], distinct: false }
+}
+
+pub fn fn_arg_max(move arg: SqlExpr, move val: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "arg_max", args: [move arg, move val], distinct: false }
+}
+
+pub fn fn_arg_min(move arg: SqlExpr, move val: SqlExpr) -> SqlExpr {
+    SqlExpr.Function { name: "arg_min", args: [move arg, move val], distinct: false }
+}
+
+pub fn fn_split_part(move s: SqlExpr, move delim: str, part_1based: i64) -> SqlExpr {
+    SqlExpr.Function { name: "split_part", args: [move s, lit_str(move delim), lit_i64(part_1based)], distinct: false }
+}
+
+pub fn fn_grouping(move exprs: Vec<SqlExpr>) -> SqlExpr {
+    SqlExpr.Function { name: "GROUPING", args: move exprs, distinct: false }
+}
+
+pub fn fn_regexp_matches(move s: SqlExpr, move pattern: str) -> SqlExpr {
+    SqlExpr.Function { name: "regexp_matches", args: [move s, lit_str(move pattern)], distinct: false }
+}
+
+// --- QueryBuilder (Composable Relational + Analytical Query AST) ---
+
+@derive(Show)
+pub struct SelectItem {
+    pub expr: SqlExpr
+    pub alias: Option<str>
+}
+
+pub fn select_expr(move expr: SqlExpr) -> SelectItem {
+    SelectItem { expr, alias: .None }
+}
+
+pub fn select_as(move expr: SqlExpr, move alias: str) -> SelectItem {
+    SelectItem { expr, alias: .Some(move alias) }
+}
+
+@derive(Show)
+pub enum QuerySource {
+    Table { schema: Option<str>, name: str },
+    Parquet(str),
+    Csv(str),
+    JsonFile(str),
+    RawSubquery(str),
+}
+
+@derive(Copy, Eq, Show)
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+    AsOf,
+    LeftAsOf,
+}
+
+@derive(Show)
+pub struct JoinClause {
+    pub kind: JoinKind
+    pub source: QuerySource
+    pub alias: Option<str>
+    pub on_expr: Option<SqlExpr>
+}
+
+@derive(Show)
+pub enum GroupBySpec {
+    None,
+    Columns(Vec<SqlExpr>),
+    Rollup(Vec<SqlExpr>),
+    Cube(Vec<SqlExpr>),
+    GroupingSets(Vec<Vec<SqlExpr>>),
+}
+
+@derive(Copy, Eq, Show)
+pub enum SetOpKind {
+    Union,
+    UnionAll,
+    Intersect,
+    Except,
+}
+
+@derive(Show)
+pub struct SetOperation {
+    pub kind: SetOpKind
+    pub right: Box<QueryBuilder>
+}
+
+@derive(Show)
+pub struct QueryBuilder {
+    pub source: QuerySource
+    pub alias: Option<str>
+    pub as_of_snapshot: Option<i64>
+    pub as_of_timestamp: Option<str>
+    pub distinct: bool
+    pub projections: Vec<SelectItem>
+    pub joins: Vec<JoinClause>
+    pub where_clauses: Vec<SqlExpr>
+    pub group_by: GroupBySpec
+    pub having: Option<SqlExpr>
+    pub qualify: Option<SqlExpr>
+    pub order_by: Vec<OrderTerm>
+    pub limit: Option<u64>
+    pub offset: Option<u64>
+    pub set_ops: Vec<SetOperation>
+    pub is_split_query: bool
+}
+
+pub fn QueryBuilder.from_table(move table: str) -> QueryBuilder {
+    QueryBuilder.from_source(.Table { schema: .None, name: move table })
+}
+
+pub fn QueryBuilder.from_schema_table(move schema: str, move table: str) -> QueryBuilder {
+    QueryBuilder.from_source(.Table { schema: .Some(move schema), name: move table })
+}
+
+pub fn QueryBuilder.from_entity(entity: EntityMeta) -> QueryBuilder {
+    let src = match entity.source {
+        .Physical { schema, table } => QuerySource.Table { schema: schema.clone(), name: table.clone() },
+        .Parquet(p) => QuerySource.Parquet(p.clone()),
+        .Csv(p) => QuerySource.Csv(p.clone()),
+        .JsonFile(p) => QuerySource.JsonFile(p.clone()),
+        .View { schema, name } => QuerySource.Table { schema: schema.clone(), name: name.clone() },
+    }
+    QueryBuilder.from_source(move src)
+}
+
+pub fn QueryBuilder.from_parquet(move path: str) -> QueryBuilder {
+    QueryBuilder.from_source(.Parquet(move path))
+}
+
+pub fn QueryBuilder.from_csv(move path: str) -> QueryBuilder {
+    QueryBuilder.from_source(.Csv(move path))
+}
+
+pub fn QueryBuilder.from_json_file(move path: str) -> QueryBuilder {
+    QueryBuilder.from_source(.JsonFile(move path))
+}
+
+pub fn QueryBuilder.from_sql(move raw: str) -> QueryBuilder {
+    QueryBuilder.from_source(.RawSubquery(move raw))
+}
+
+pub fn QueryBuilder.from_source(move source: QuerySource) -> QueryBuilder {
+    QueryBuilder {
+        source
+        alias: .None
+        as_of_snapshot: .None
+        as_of_timestamp: .None
+        distinct: false
+        projections: []
+        joins: []
+        where_clauses: []
+        group_by: .None
+        having: .None
+        qualify: .None
+        order_by: []
+        limit: .None
+        offset: .None
+        set_ops: []
+        is_split_query: false
+    }
+}
+
+pub fn QueryBuilder.with_alias(move q: QueryBuilder, move alias: str) -> QueryBuilder {
+    QueryBuilder { alias: .Some(move alias), ..q }
+}
+
+pub fn QueryBuilder.as_of_snapshot(move q: QueryBuilder, version: i64) -> QueryBuilder {
+    QueryBuilder { as_of_snapshot: .Some(version), ..q }
+}
+
+pub fn QueryBuilder.as_of_timestamp(move q: QueryBuilder, move ts_iso: str) -> QueryBuilder {
+    QueryBuilder { as_of_timestamp: .Some(move ts_iso), ..q }
+}
+
+pub fn QueryBuilder.as_distinct(move q: QueryBuilder) -> QueryBuilder {
+    QueryBuilder { distinct: true, ..q }
+}
+
+pub fn QueryBuilder.select(move q: QueryBuilder, move items: Vec<SelectItem>) -> QueryBuilder {
+    QueryBuilder { projections: move items, ..q }
+}
+
+pub fn QueryBuilder.filter(move q: QueryBuilder, move pred: SqlExpr) -> QueryBuilder {
+    q.where_clauses.push(move pred)
+    q
+}
+
+pub fn QueryBuilder.join(
+    move q: QueryBuilder,
+    kind: JoinKind,
+    move source: QuerySource,
+    move alias: Option<str>,
+    move on_expr: Option<SqlExpr>,
+) -> QueryBuilder {
+    q.joins.push(JoinClause { kind, source, alias, on_expr })
+    q
+}
+
+pub fn QueryBuilder.as_of_join(
+    move q: QueryBuilder,
+    move source: QuerySource,
+    move alias: str,
+    move on_expr: SqlExpr,
+) -> QueryBuilder {
+    q.join(.AsOf, move source, .Some(move alias), .Some(move on_expr))
+}
+
+pub fn QueryBuilder.left_as_of_join(
+    move q: QueryBuilder,
+    move source: QuerySource,
+    move alias: str,
+    move on_expr: SqlExpr,
+) -> QueryBuilder {
+    q.join(.LeftAsOf, move source, .Some(move alias), .Some(move on_expr))
+}
+
+pub fn QueryBuilder.group_by(move q: QueryBuilder, move exprs: Vec<SqlExpr>) -> QueryBuilder {
+    QueryBuilder { group_by: .Columns(move exprs), ..q }
+}
+
+pub fn QueryBuilder.group_by_rollup(move q: QueryBuilder, move exprs: Vec<SqlExpr>) -> QueryBuilder {
+    QueryBuilder { group_by: .Rollup(move exprs), ..q }
+}
+
+pub fn QueryBuilder.group_by_cube(move q: QueryBuilder, move exprs: Vec<SqlExpr>) -> QueryBuilder {
+    QueryBuilder { group_by: .Cube(move exprs), ..q }
+}
+
+pub fn QueryBuilder.group_by_grouping_sets(move q: QueryBuilder, move sets: Vec<Vec<SqlExpr>>) -> QueryBuilder {
+    QueryBuilder { group_by: .GroupingSets(move sets), ..q }
+}
+
+pub fn QueryBuilder.having(move q: QueryBuilder, move pred: SqlExpr) -> QueryBuilder {
+    QueryBuilder { having: .Some(move pred), ..q }
+}
+
+pub fn QueryBuilder.order_by(move q: QueryBuilder, move expr: SqlExpr, descending: bool) -> QueryBuilder {
+    q.order_by.push(OrderTerm { expr, descending, nulls_first: .None })
+    q
+}
+
+pub fn QueryBuilder.qualify(move q: QueryBuilder, move pred: SqlExpr) -> QueryBuilder {
+    QueryBuilder { qualify: .Some(move pred), ..q }
+}
+
+// Helper mirroring QualifyRowNumber / QualifyRank / QualifyDenseRank:
+// Uses the query's current ORDER BY as the ranking window order and filters with QUALIFY.
+pub fn QueryBuilder.qualify_ranking(
+    move q: QueryBuilder,
+    func: RankingWindowFunc,
+    move partition_by: Vec<SqlExpr>,
+    op: BinaryOp,
+    rank_value: i64,
+) -> QueryBuilder fails { ProviderError } {
+    if q.order_by.is_empty() {
+        fail ProviderError.new(.QueryTranslation, "QUALIFY ranking requires an explicit order_by(...) clause for deterministic ranking")
+    }
+    let win_orders: Vec<OrderTerm> = []
+    for o in q.order_by {
+        win_orders.push(o.clone())
+    }
+    let win = SqlExpr.RankingWindow {
+        func
+        partition_by
+        order_by: move win_orders
+    }
+    let pred = SqlExpr.Binary {
+        left: Box.new(move win)
+        op
+        right: Box.new(lit_i64(rank_value))
+    }
+    QueryBuilder { qualify: .Some(move pred), ..q }
+}
+
+pub fn QueryBuilder.limit(move q: QueryBuilder, n: u64) -> QueryBuilder {
+    QueryBuilder { limit: .Some(n), ..q }
+}
+
+pub fn QueryBuilder.offset(move q: QueryBuilder, n: u64) -> QueryBuilder {
+    QueryBuilder { offset: .Some(n), ..q }
+}
+
+pub fn QueryBuilder.union_all(move q: QueryBuilder, move other: QueryBuilder) -> QueryBuilder {
+    q.set_ops.push(SetOperation { kind: .UnionAll, right: Box.new(move other) })
+    q
+}
+
+pub fn QueryBuilder.as_split_query(move q: QueryBuilder) -> QueryBuilder {
+    QueryBuilder { is_split_query: true, ..q }
+}

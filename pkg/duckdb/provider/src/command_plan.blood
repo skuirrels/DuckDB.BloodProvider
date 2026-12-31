@@ -1,0 +1,75 @@
+namespace duckdb.provider
+
+// Non-executing Query Command Plans (mirrors DuckDBCommandPlan.cs & docs/QUERY-COMMAND-PLANS.md).
+// Captures exact DuckDB SQL text and immutable snapshotted named parameters without opening a connection.
+
+@derive(Show)
+pub struct CommandPlan {
+    pub command_text: str
+    pub parameters: Vec<CommandParameter>
+}
+
+pub fn CommandPlan.from_query(q: QueryBuilder, opts: ProviderOptions) -> CommandPlan fails { ProviderError } {
+    let compiled = compile_query(q, opts)?
+    CommandPlan {
+        command_text: move compiled.sql
+        parameters: move compiled.parameters
+    }
+}
+
+pub fn CommandPlan.count(q: QueryBuilder, opts: ProviderOptions) -> CommandPlan fails { ProviderError } {
+    let compiled = compile_query(q, opts)?
+    CommandPlan {
+        command_text: "SELECT COUNT(*)::INTEGER FROM (${compiled.sql}) AS \"__q\""
+        parameters: move compiled.parameters
+    }
+}
+
+pub fn CommandPlan.long_count(q: QueryBuilder, opts: ProviderOptions) -> CommandPlan fails { ProviderError } {
+    let compiled = compile_query(q, opts)?
+    CommandPlan {
+        command_text: "SELECT COUNT(*)::BIGINT FROM (${compiled.sql}) AS \"__q\""
+        parameters: move compiled.parameters
+    }
+}
+
+pub fn CommandPlan.any(q: QueryBuilder, opts: ProviderOptions) -> CommandPlan fails { ProviderError } {
+    let compiled = compile_query(q, opts)?
+    CommandPlan {
+        command_text: "SELECT EXISTS (${compiled.sql})"
+        parameters: move compiled.parameters
+    }
+}
+
+pub fn CommandPlan.min(q: QueryBuilder, move selector: SqlExpr, opts: ProviderOptions) -> CommandPlan fails { ProviderError } {
+    terminal_aggregate_plan(q, "MIN", move selector, opts)?
+}
+
+pub fn CommandPlan.max(q: QueryBuilder, move selector: SqlExpr, opts: ProviderOptions) -> CommandPlan fails { ProviderError } {
+    terminal_aggregate_plan(q, "MAX", move selector, opts)?
+}
+
+pub fn CommandPlan.sum(q: QueryBuilder, move selector: SqlExpr, opts: ProviderOptions) -> CommandPlan fails { ProviderError } {
+    terminal_aggregate_plan(q, "SUM", move selector, opts)?
+}
+
+pub fn CommandPlan.average(q: QueryBuilder, move selector: SqlExpr, opts: ProviderOptions) -> CommandPlan fails { ProviderError } {
+    terminal_aggregate_plan(q, "AVG", move selector, opts)?
+}
+
+priv fn terminal_aggregate_plan(
+    q: QueryBuilder,
+    agg_fn: str,
+    move selector: SqlExpr,
+    opts: ProviderOptions,
+) -> CommandPlan fails { ProviderError } {
+    let projected = QueryBuilder {
+        projections: [select_as(move selector, "__val")]
+        ..q.clone()
+    }
+    let compiled = compile_query(projected, opts)?
+    CommandPlan {
+        command_text: "SELECT ${agg_fn}(\"__val\") FROM (${compiled.sql}) AS \"__q\""
+        parameters: move compiled.parameters
+    }
+}

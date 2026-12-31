@@ -1,0 +1,577 @@
+namespace duckdb.provider
+
+@derive(Show)
+pub struct CommandParameter {
+    pub name: str
+    pub value: duckdb.driver.DuckDbValue
+}
+
+@derive(Show)
+pub struct CompiledSql {
+    pub sql: str
+    pub parameters: Vec<CommandParameter>
+}
+
+pub fn quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"${escaped}\""
+}
+
+pub fn quote_sql_str(s: str) -> str {
+    let escaped = s.replace("'", "''")
+    "'${escaped}'"
+}
+
+pub fn escape_like_literal(s: str) -> str {
+    let step1 = s.replace("\\", "\\\\")
+    let step2 = step1.replace("%", "\\%")
+    step2.replace("_", "\\_")
+}
+
+struct SqlBuildState {
+    buf: std.bytes.Bytes
+    params: Vec<CommandParameter>
+    next_param: u64
+    ci_searches: bool
+    ci_comparisons: bool
+}
+
+priv fn SqlBuildState.new(opts: ProviderOptions) -> SqlBuildState {
+    SqlBuildState {
+        buf: std.bytes.Bytes.with_capacity(256)
+        params: []
+        next_param: 0
+        ci_searches: opts.case_insensitive_string_searches
+        ci_comparisons: opts.case_insensitive_string_comparisons
+    }
+}
+
+priv fn SqlBuildState.add_param(mut st: SqlBuildState, name_opt: Option<str>, move value: duckdb.driver.DuckDbValue) -> str {
+    let pname = match name_opt {
+        .Some(n) => {
+            if n.starts_with("$") { n.clone() } else { "$$${n}" }
+        },
+        .None => {
+            let idx = st.next_param
+            st.next_param = idx + 1
+            "$$p${idx}"
+        },
+    }
+    st.params.push(CommandParameter { name: pname.clone(), value })
+    pname
+}
+
+pub fn compile_query(q: QueryBuilder, opts: ProviderOptions) -> CompiledSql fails { ProviderError } {
+    if q.is_split_query {
+        fail ProviderError.new(.SplitQueryNotSupported, "Split queries cannot be compiled into a single SQL command")
+    }
+    let st = SqlBuildState.new(opts)
+    emit_query(mut st, q)?
+    let sql = st.buf.to_str() catch { std.Malformed { .. } => {
+        fail ProviderError.new(.QueryTranslation, "Generated SQL contained invalid UTF-8")
+    } }
+    CompiledSql { sql: move sql, parameters: move st.params }
+}
+
+priv fn emit_query(mut st: SqlBuildState, q: QueryBuilder) fails { ProviderError } {
+    st.buf.push_str("SELECT ")
+    if q.distinct {
+        st.buf.push_str("DISTINCT ")
+    }
+
+    if q.projections.is_empty() {
+        st.buf.push_str("*")
+    } else {
+        for i in 0..q.projections.len() {
+            if i > 0 {
+                st.buf.push_str(", ")
+            }
+            emit_expr(mut st, q.projections[i].expr)?
+            if q.projections[i].alias is .Some(a) {
+                st.buf.push_str(" AS ")
+                st.buf.push_str(quote_ident(a))
+            }
+        }
+    }
+
+    st.buf.push_str(" FROM ")
+    emit_source(mut st, q.source)
+    if q.as_of_snapshot is .Some(ver) {
+        st.buf.push_str(" AT (VERSION => ")
+        st.buf.push_i64(ver)
+        st.buf.push_str(")")
+    } else if q.as_of_timestamp is .Some(ts) {
+        st.buf.push_str(" AT (TIMESTAMP => TIMESTAMPTZ ")
+        st.buf.push_str(quote_sql_str(ts))
+        st.buf.push_str(")")
+    }
+    if q.alias is .Some(a) {
+        st.buf.push_str(" AS ")
+        st.buf.push_str(quote_ident(a))
+    }
+
+    for jc in q.joins {
+        emit_join(mut st, jc)?
+    }
+
+    if !q.where_clauses.is_empty() {
+        st.buf.push_str(" WHERE ")
+        for i in 0..q.where_clauses.len() {
+            if i > 0 {
+                st.buf.push_str(" AND ")
+            }
+            if q.where_clauses.len() > 1 {
+                st.buf.push_str("(")
+                emit_expr(mut st, q.where_clauses[i])?
+                st.buf.push_str(")")
+            } else {
+                emit_expr(mut st, q.where_clauses[i])?
+            }
+        }
+    }
+
+    match q.group_by {
+        .None => (),
+        .Columns(exprs) => {
+            if !exprs.is_empty() {
+                st.buf.push_str(" GROUP BY ")
+                emit_expr_list(mut st, exprs.view_of())?
+            }
+        },
+        .Rollup(exprs) => {
+            if exprs.is_empty() {
+                fail ProviderError.new(.QueryTranslation, "GROUP BY ROLLUP requires at least one key expression")
+            }
+            st.buf.push_str(" GROUP BY ROLLUP (")
+            emit_expr_list(mut st, exprs.view_of())?
+            st.buf.push_str(")")
+        },
+        .Cube(exprs) => {
+            if exprs.is_empty() {
+                fail ProviderError.new(.QueryTranslation, "GROUP BY CUBE requires at least one key expression")
+            }
+            st.buf.push_str(" GROUP BY CUBE (")
+            emit_expr_list(mut st, exprs.view_of())?
+            st.buf.push_str(")")
+        },
+        .GroupingSets(sets) => {
+            if sets.is_empty() {
+                fail ProviderError.new(.QueryTranslation, "GROUP BY GROUPING SETS requires at least one grouping set")
+            }
+            st.buf.push_str(" GROUP BY GROUPING SETS (")
+            for i in 0..sets.len() {
+                if i > 0 {
+                    st.buf.push_str(", ")
+                }
+                st.buf.push_str("(")
+                emit_expr_list(mut st, sets[i].view_of())?
+                st.buf.push_str(")")
+            }
+            st.buf.push_str(")")
+        },
+    }
+
+    if q.having is .Some(h) {
+        st.buf.push_str(" HAVING ")
+        emit_expr(mut st, h)?
+    }
+
+    if q.qualify is .Some(qual) {
+        st.buf.push_str(" QUALIFY ")
+        emit_expr(mut st, qual)?
+    }
+
+    if !q.order_by.is_empty() {
+        st.buf.push_str(" ORDER BY ")
+        emit_order_terms(mut st, q.order_by.view_of())?
+    }
+
+    if q.limit is .Some(lim) {
+        st.buf.push_str(" LIMIT ")
+        st.buf.push_u64(lim)
+    }
+
+    if q.offset is .Some(off) {
+        st.buf.push_str(" OFFSET ")
+        st.buf.push_u64(off)
+    }
+
+    for sop in q.set_ops {
+        let kw = match sop.kind {
+            .Union => " UNION ",
+            .UnionAll => " UNION ALL ",
+            .Intersect => " INTERSECT ",
+            .Except => " EXCEPT ",
+        }
+        st.buf.push_str(kw)
+        emit_query(mut st, sop.right.view())?
+    }
+}
+
+priv fn emit_source(mut st: SqlBuildState, src: QuerySource) {
+    match src {
+        .Table { schema, name } => {
+            if schema is .Some(s) {
+                st.buf.push_str(quote_ident(s))
+                st.buf.push_str(".")
+            }
+            st.buf.push_str(quote_ident(name))
+        },
+        .Parquet(path) => {
+            st.buf.push_str("read_parquet(")
+            st.buf.push_str(quote_sql_str(path))
+            st.buf.push_str(")")
+        },
+        .Csv(path) => {
+            st.buf.push_str("read_csv(")
+            st.buf.push_str(quote_sql_str(path))
+            st.buf.push_str(")")
+        },
+        .JsonFile(path) => {
+            st.buf.push_str("read_json(")
+            st.buf.push_str(quote_sql_str(path))
+            st.buf.push_str(")")
+        },
+        .RawSubquery(raw) => {
+            st.buf.push_str("(")
+            st.buf.push_str(raw)
+            st.buf.push_str(")")
+        },
+    }
+}
+
+priv fn emit_join(mut st: SqlBuildState, jc: JoinClause) fails { ProviderError } {
+    if jc.kind is .AsOf | .LeftAsOf {
+        match jc.on_expr {
+            .Some(on) => validate_as_of_condition(on)?,
+            .None => fail ProviderError.new(.QueryTranslation, "ASOF JOIN requires an ON condition with exactly one inequality"),
+        }
+    }
+    let kw = match jc.kind {
+        .Inner => " INNER JOIN ",
+        .Left => " LEFT JOIN ",
+        .Right => " RIGHT JOIN ",
+        .Full => " FULL OUTER JOIN ",
+        .Cross => " CROSS JOIN ",
+        .AsOf => " ASOF JOIN ",
+        .LeftAsOf => " ASOF LEFT JOIN ",
+    }
+    st.buf.push_str(kw)
+    emit_source(mut st, jc.source)
+    if jc.alias is .Some(a) {
+        st.buf.push_str(" AS ")
+        st.buf.push_str(quote_ident(a))
+    }
+    if jc.on_expr is .Some(on) {
+        st.buf.push_str(" ON ")
+        emit_expr(mut st, on)?
+    }
+}
+
+// Mirrors DuckDBAsOfJoinPlanner validation:
+// Up to 6 equalities combined via AND with exactly 1 inequality (no OR allowed).
+priv fn validate_as_of_condition(expr: SqlExpr) fails { ProviderError } {
+    let eq_count: u64 = 0
+    let ineq_count: u64 = 0
+    count_as_of_terms(expr, mut eq_count, mut ineq_count)?
+    if ineq_count != 1 {
+        fail ProviderError.new(.QueryTranslation, "ASOF JOIN requires exactly one inequality comparison (found $ineq_count)")
+    }
+    if eq_count > 6 {
+        fail ProviderError.new(.QueryTranslation, "ASOF JOIN supports at most 6 equality predicates (found $eq_count)")
+    }
+}
+
+priv fn count_as_of_terms(expr: SqlExpr, mut eq_count: u64, mut ineq_count: u64) fails { ProviderError } {
+    match expr {
+        .Binary { left, op, right } => {
+            match op {
+                .And => {
+                    count_as_of_terms(left.view(), mut eq_count, mut ineq_count)?
+                    count_as_of_terms(right.view(), mut eq_count, mut ineq_count)?
+                },
+                .Eq => {
+                    eq_count = eq_count + 1
+                },
+                .Lt | .LtEq | .Gt | .GtEq => {
+                    ineq_count = ineq_count + 1
+                },
+                .Or => {
+                    fail ProviderError.new(.QueryTranslation, "ASOF JOIN does not support OR in the join predicate")
+                },
+                _ => {
+                    fail ProviderError.new(.QueryTranslation, "Unsupported operator in ASOF JOIN predicate")
+                },
+            }
+        },
+        _ => fail ProviderError.new(.QueryTranslation, "ASOF JOIN predicate must consist of equality and inequality comparisons"),
+    }
+}
+
+priv fn emit_expr_list(mut st: SqlBuildState, exprs: [SqlExpr]) fails { ProviderError } {
+    for i in 0..exprs.len() {
+        if i > 0 {
+            st.buf.push_str(", ")
+        }
+        emit_expr(mut st, exprs[i])?
+    }
+}
+
+priv fn emit_order_terms(mut st: SqlBuildState, terms: [OrderTerm]) fails { ProviderError } {
+    for i in 0..terms.len() {
+        if i > 0 {
+            st.buf.push_str(", ")
+        }
+        emit_expr(mut st, terms[i].expr)?
+        if terms[i].descending {
+            st.buf.push_str(" DESC")
+        } else {
+            st.buf.push_str(" ASC")
+        }
+        if terms[i].nulls_first is .Some(nf) {
+            if nf {
+                st.buf.push_str(" NULLS FIRST")
+            } else {
+                st.buf.push_str(" NULLS LAST")
+            }
+        }
+    }
+}
+
+priv fn expr_has_explicit_collation(e: SqlExpr) -> bool {
+    match e {
+        .Collate { .. } => true,
+        .Column { collation, .. } => collation.is_some(),
+        _ => false,
+    }
+}
+
+priv fn expr_is_string_typed(e: SqlExpr) -> bool {
+    match e {
+        .Column { is_string, .. } => is_string,
+        .Literal(.Str(_)) => true,
+        .Param { value: .Varchar(_), .. } => true,
+        _ => false,
+    }
+}
+
+priv fn expr_is_fk_col(e: SqlExpr) -> bool {
+    match e {
+        .Column { is_foreign_key, .. } => is_foreign_key,
+        _ => false,
+    }
+}
+
+priv fn same_column_ref(a: SqlExpr, b: SqlExpr) -> bool {
+    match (a, b) {
+        (.Column { table_alias: ta, name: na, .. }, .Column { table_alias: tb, name: nb, .. }) => {
+            ta == tb && na == nb
+        },
+        _ => false,
+    }
+}
+
+priv fn emit_expr(mut st: SqlBuildState, expr: SqlExpr) fails { ProviderError } {
+    match expr {
+        .Column { table_alias, name, collation, .. } => {
+            if table_alias is .Some(a) {
+                st.buf.push_str(quote_ident(a))
+                st.buf.push_str(".")
+            }
+            st.buf.push_str(quote_ident(name))
+            if collation is .Some(c) {
+                st.buf.push_str(" COLLATE ")
+                st.buf.push_str(c)
+            }
+        },
+        .StructField { base, field } => {
+            st.buf.push_str("(")
+            emit_expr(mut st, base.view())?
+            st.buf.push_str(").")
+            st.buf.push_str(quote_ident(field))
+        },
+        .Param { name, value } => {
+            let pname = st.add_param(name, move value.clone())
+            st.buf.push_str(pname)
+        },
+        .Literal(lit) => emit_literal(mut st, lit),
+        .Binary { left, op, right } => {
+            let lv = left.view()
+            let rv = right.view()
+            let apply_nocase = st.ci_comparisons
+                && (op is .Eq | .NotEq)
+                && (expr_is_string_typed(lv) || expr_is_string_typed(rv))
+                && !expr_has_explicit_collation(lv)
+                && !expr_has_explicit_collation(rv)
+                && !expr_is_fk_col(lv)
+                && !expr_is_fk_col(rv)
+                && !same_column_ref(lv, rv)
+
+            let op_sql = match op {
+                .Eq => " = ",
+                .NotEq => " <> ",
+                .Lt => " < ",
+                .LtEq => " <= ",
+                .Gt => " > ",
+                .GtEq => " >= ",
+                .And => " AND ",
+                .Or => " OR ",
+                .Add => " + ",
+                .Sub => " - ",
+                .Mul => " * ",
+                .Div => " / ",
+                .Mod => " % ",
+                .Concat => " || ",
+            }
+            st.buf.push_str("(")
+            emit_expr(mut st, lv)?
+            if apply_nocase {
+                st.buf.push_str(" COLLATE nocase")
+            }
+            st.buf.push_str(op_sql)
+            emit_expr(mut st, rv)?
+            st.buf.push_str(")")
+        },
+        .Unary { op, expr: inner } => {
+            match op {
+                .Not => {
+                    st.buf.push_str("(NOT ")
+                    emit_expr(mut st, inner.view())?
+                    st.buf.push_str(")")
+                },
+                .Neg => {
+                    st.buf.push_str("(-")
+                    emit_expr(mut st, inner.view())?
+                    st.buf.push_str(")")
+                },
+                .IsNull => {
+                    st.buf.push_str("(")
+                    emit_expr(mut st, inner.view())?
+                    st.buf.push_str(" IS NULL)")
+                },
+                .IsNotNull => {
+                    st.buf.push_str("(")
+                    emit_expr(mut st, inner.view())?
+                    st.buf.push_str(" IS NOT NULL)")
+                },
+            }
+        },
+        .InList { expr: target, values, negated } => {
+            let tv = target.view()
+            let apply_nocase = st.ci_comparisons
+                && expr_is_string_typed(tv)
+                && !expr_has_explicit_collation(tv)
+                && !expr_is_fk_col(tv)
+            emit_expr(mut st, tv)?
+            if apply_nocase {
+                st.buf.push_str(" COLLATE nocase")
+            }
+            if negated {
+                st.buf.push_str(" NOT IN (")
+            } else {
+                st.buf.push_str(" IN (")
+            }
+            emit_expr_list(mut st, values.view_of())?
+            st.buf.push_str(")")
+        },
+        .StringSearch { haystack, needle, kind } => {
+            let escaped = escape_like_literal(needle)
+            let pattern = match kind {
+                .StartsWith => "${escaped}%",
+                .Contains => "%${escaped}%",
+                .EndsWith => "%${escaped}",
+            }
+            st.buf.push_str("(")
+            emit_expr(mut st, haystack.view())?
+            if st.ci_searches {
+                st.buf.push_str(" ILIKE ")
+            } else {
+                st.buf.push_str(" LIKE ")
+            }
+            let pname = st.add_param(.None, move duckdb.driver.DuckDbValue.Varchar(move pattern))
+            st.buf.push_str(pname)
+            st.buf.push_str(" ESCAPE '\\')")
+        },
+        .Collate { expr: inner, collation } => {
+            st.buf.push_str("(")
+            emit_expr(mut st, inner.view())?
+            st.buf.push_str(" COLLATE ")
+            st.buf.push_str(collation)
+            st.buf.push_str(")")
+        },
+        .Cast { expr: inner, target_type } => {
+            st.buf.push_str("CAST(")
+            emit_expr(mut st, inner.view())?
+            st.buf.push_str(" AS ")
+            st.buf.push_str(target_type)
+            st.buf.push_str(")")
+        },
+        .Function { name, args, distinct } => {
+            st.buf.push_str(name)
+            st.buf.push_str("(")
+            if distinct {
+                st.buf.push_str("DISTINCT ")
+            }
+            emit_expr_list(mut st, args.view_of())?
+            st.buf.push_str(")")
+        },
+        .Index { target, index } => {
+            st.buf.push_str("(")
+            emit_expr(mut st, target.view())?
+            st.buf.push_str(")[")
+            emit_expr(mut st, index.view())?
+            st.buf.push_str("]")
+        },
+        .RowValue(items) => {
+            st.buf.push_str("(")
+            emit_expr_list(mut st, items.view_of())?
+            st.buf.push_str(")")
+        },
+        .CaseWhen { branches, else_expr } => {
+            st.buf.push_str("CASE")
+            for br in branches {
+                st.buf.push_str(" WHEN ")
+                emit_expr(mut st, br.when_expr)?
+                st.buf.push_str(" THEN ")
+                emit_expr(mut st, br.then_expr)?
+            }
+            if else_expr is .Some(el) {
+                st.buf.push_str(" ELSE ")
+                emit_expr(mut st, el.view())?
+            }
+            st.buf.push_str(" END")
+        },
+        .RankingWindow { func, partition_by, order_by } => {
+            let fn_name = match func {
+                .RowNumber => "ROW_NUMBER()",
+                .Rank => "RANK()",
+                .DenseRank => "DENSE_RANK()",
+            }
+            st.buf.push_str(fn_name)
+            st.buf.push_str(" OVER (")
+            if !partition_by.is_empty() {
+                st.buf.push_str("PARTITION BY ")
+                emit_expr_list(mut st, partition_by.view_of())?
+                if !order_by.is_empty() {
+                    st.buf.push_str(" ")
+                }
+            }
+            if !order_by.is_empty() {
+                st.buf.push_str("ORDER BY ")
+                emit_order_terms(mut st, order_by.view_of())?
+            }
+            st.buf.push_str(")")
+        },
+    }
+}
+
+priv fn emit_literal(mut st: SqlBuildState, lit: SqlLiteral) {
+    match lit {
+        .Null => st.buf.push_str("NULL"),
+        .Bool(b) => st.buf.push_str(if b { "TRUE" } else { "FALSE" }),
+        .Int64(v) => st.buf.push_i64(v),
+        .Float64(v) => st.buf.push_str("${v}"),
+        .Str(s) => st.buf.push_str(quote_sql_str(s)),
+        .RawSql(raw) => st.buf.push_str(raw),
+    }
+}

@@ -1,0 +1,256 @@
+namespace duckdb.provider
+
+@derive(Copy, Eq, Show)
+pub enum ValueGenStrategy {
+    None,
+    AutoIncrement,
+    HiLo,
+    Computed,
+    DefaultSql,
+}
+
+@derive(Eq, Show)
+pub enum TableSource {
+    Physical { schema: Option<str>, table: str },
+    Parquet(str),
+    Csv(str),
+    JsonFile(str),
+    View { schema: Option<str>, name: str },
+}
+
+@derive(Eq, Show)
+pub struct ColumnDef {
+    pub name: str
+    pub store_type: str
+    pub nullable: bool
+    pub is_primary_key: bool
+    pub is_concurrency_token: bool
+    pub value_gen: ValueGenStrategy
+    pub default_sql: Option<str>
+    pub collation: Option<str>
+    pub is_foreign_key: bool
+    pub struct_path: Vec<str>
+}
+
+pub fn ColumnDef.new(move name: str, move store_type: str) -> ColumnDef {
+    ColumnDef {
+        name
+        store_type
+        nullable: false
+        is_primary_key: false
+        is_concurrency_token: false
+        value_gen: .None
+        default_sql: .None
+        collation: .None
+        is_foreign_key: false
+        struct_path: []
+    }
+}
+
+pub fn ColumnDef.as_nullable(move c: ColumnDef) -> ColumnDef {
+    ColumnDef { nullable: true, ..c }
+}
+
+pub fn ColumnDef.as_primary_key(move c: ColumnDef) -> ColumnDef {
+    ColumnDef { is_primary_key: true, ..c }
+}
+
+pub fn ColumnDef.with_auto_increment(move c: ColumnDef) -> ColumnDef {
+    ColumnDef { value_gen: .AutoIncrement, ..c }
+}
+
+pub fn ColumnDef.with_hilo(move c: ColumnDef) -> ColumnDef {
+    ColumnDef { value_gen: .HiLo, ..c }
+}
+
+pub fn ColumnDef.with_default_sql(move c: ColumnDef, move expr_sql: str) -> ColumnDef {
+    ColumnDef { value_gen: .DefaultSql, default_sql: .Some(move expr_sql), ..c }
+}
+
+pub fn ColumnDef.as_concurrency_token(move c: ColumnDef) -> ColumnDef {
+    ColumnDef { is_concurrency_token: true, ..c }
+}
+
+pub fn ColumnDef.with_collation(move c: ColumnDef, move collation: str) -> ColumnDef {
+    ColumnDef { collation: .Some(move collation), ..c }
+}
+
+pub fn ColumnDef.as_foreign_key(move c: ColumnDef) -> ColumnDef {
+    ColumnDef { is_foreign_key: true, ..c }
+}
+
+pub fn ColumnDef.with_struct_path(move c: ColumnDef, move path: Vec<str>) -> ColumnDef {
+    ColumnDef { struct_path: move path, ..c }
+}
+
+@derive(Eq, Show)
+pub struct ForeignKeyDef {
+    pub name: str
+    pub columns: Vec<str>
+    pub principal_table: str
+    pub principal_columns: Vec<str>
+    pub is_struct_fk: bool
+}
+
+@derive(Eq, Show)
+pub struct IndexDef {
+    pub name: str
+    pub columns: Vec<str>
+    pub is_unique: bool
+}
+
+@derive(Eq, Show)
+pub struct EntityMeta {
+    pub name: str
+    pub source: TableSource
+    pub columns: Vec<ColumnDef>
+    pub foreign_keys: Vec<ForeignKeyDef>
+    pub indexes: Vec<IndexDef>
+    pub is_keyless: bool
+}
+
+pub fn EntityMeta.table(move name: str) -> EntityMeta {
+    let tbl = name.clone()
+    EntityMeta {
+        name
+        source: .Physical { schema: .None, table: move tbl }
+        columns: []
+        foreign_keys: []
+        indexes: []
+        is_keyless: false
+    }
+}
+
+pub fn EntityMeta.table_in_schema(move schema: str, move table: str) -> EntityMeta {
+    let n = table.clone()
+    EntityMeta {
+        name: move n
+        source: .Physical { schema: .Some(move schema), table: move table }
+        columns: []
+        foreign_keys: []
+        indexes: []
+        is_keyless: false
+    }
+}
+
+pub fn EntityMeta.from_parquet(move name: str, move path: str) -> EntityMeta {
+    EntityMeta {
+        name
+        source: .Parquet(move path)
+        columns: []
+        foreign_keys: []
+        indexes: []
+        is_keyless: true
+    }
+}
+
+pub fn EntityMeta.from_csv(move name: str, move path: str) -> EntityMeta {
+    EntityMeta {
+        name
+        source: .Csv(move path)
+        columns: []
+        foreign_keys: []
+        indexes: []
+        is_keyless: true
+    }
+}
+
+pub fn EntityMeta.from_json_file(move name: str, move path: str) -> EntityMeta {
+    EntityMeta {
+        name
+        source: .JsonFile(move path)
+        columns: []
+        foreign_keys: []
+        indexes: []
+        is_keyless: true
+    }
+}
+
+pub fn EntityMeta.with_column(move e: EntityMeta, move col: ColumnDef) -> EntityMeta {
+    e.columns.push(move col)
+    e
+}
+
+pub fn EntityMeta.with_foreign_key(move e: EntityMeta, move fk: ForeignKeyDef) -> EntityMeta {
+    e.foreign_keys.push(move fk)
+    e
+}
+
+pub fn EntityMeta.with_index(move e: EntityMeta, move idx: IndexDef) -> EntityMeta {
+    e.indexes.push(move idx)
+    e
+}
+
+pub fn EntityMeta.as_keyless(move e: EntityMeta) -> EntityMeta {
+    EntityMeta { is_keyless: true, ..e }
+}
+
+pub fn EntityMeta.primary_key_columns(e: EntityMeta) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in e.columns {
+        if c.is_primary_key {
+            out.push(c.name.clone())
+        }
+    }
+    out
+}
+
+pub fn EntityMeta.is_file_backed(e: EntityMeta) -> bool {
+    e.source is .Parquet(_) | .Csv(_) | .JsonFile(_)
+}
+
+// Validate an EntityMeta against the active EngineCapabilities (enforcing DuckLake/Quack/STRUCT rules).
+pub fn EntityMeta.validate(e: EntityMeta, caps: EngineCapabilities) fails { ProviderError } {
+    for col in e.columns {
+        if col.value_gen is .AutoIncrement && !caps.supports_sequences {
+            fail ProviderError.new(.ModelValidation, "Entity '${e.name}' column '${col.name}' uses AutoIncrement/sequences, which is not supported by ${caps.profile}; use HiLo instead")
+        }
+        if col.value_gen is .HiLo && !caps.supports_hilo_key_generation {
+            fail ProviderError.new(.ModelValidation, "Entity '${e.name}' column '${col.name}' uses HiLo, which is not supported by ${caps.profile}")
+        }
+        if col.value_gen is .Computed && !caps.supports_generated_columns {
+            fail ProviderError.new(.ModelValidation, "Entity '${e.name}' column '${col.name}' uses computed columns, which are not supported by ${caps.profile}")
+        }
+        if col.value_gen is .DefaultSql && !caps.supports_sql_default_expressions {
+            fail ProviderError.new(.ModelValidation, "Entity '${e.name}' column '${col.name}' uses SQL default expressions, which are not supported by ${caps.profile}")
+        }
+    }
+    for fk in e.foreign_keys {
+        if fk.is_struct_fk {
+            if !e.is_file_backed() {
+                fail ProviderError.new(.ModelValidation, "STRUCT foreign key '${fk.name}' on '${e.name}' is only supported on file-backed entities")
+            }
+            if fk.columns.len() != 1 {
+                fail ProviderError.new(.ModelValidation, "Composite STRUCT foreign key '${fk.name}' on '${e.name}' is not supported")
+            }
+        }
+    }
+}
+
+@derive(Show)
+pub struct ModelRegistry {
+    pub entities: Vec<EntityMeta>
+}
+
+pub fn ModelRegistry.new() -> ModelRegistry {
+    ModelRegistry { entities: [] }
+}
+
+pub fn ModelRegistry.register(mut reg: ModelRegistry, move entity: EntityMeta) {
+    reg.entities.push(move entity)
+}
+
+pub fn ModelRegistry.find(reg: ModelRegistry, name: str) -> Option<EntityMeta> {
+    for e in reg.entities {
+        if e.name == name {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+pub fn ModelRegistry.validate_all(reg: ModelRegistry, caps: EngineCapabilities) fails { ProviderError } {
+    for e in reg.entities {
+        e.validate(caps)?
+    }
+}
