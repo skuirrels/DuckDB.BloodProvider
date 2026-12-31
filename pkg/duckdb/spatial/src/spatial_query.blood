@@ -170,6 +170,15 @@ pub fn st_transform(
     duckdb.provider.fn_call("ST_Transform", [move g, move src_crs, move dst_crs])
 }
 
+pub fn st_transform_xy(
+    move g: duckdb.provider.SqlExpr,
+    move src_crs: duckdb.provider.SqlExpr,
+    move dst_crs: duckdb.provider.SqlExpr,
+    move always_xy: duckdb.provider.SqlExpr,
+) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Transform", [move g, move src_crs, move dst_crs, move always_xy])
+}
+
 // --- Accessors ---
 
 pub fn st_x(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
@@ -196,6 +205,7 @@ pub fn st_num_points(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr
     duckdb.provider.fn_call("ST_NPoints", [move g])
 }
 
+// Note: DuckDB's ST_PointN uses 1-based vertex indexing.
 pub fn st_point_n(move g: duckdb.provider.SqlExpr, move n: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
     duckdb.provider.fn_call("ST_PointN", [move g, move n])
 }
@@ -204,16 +214,21 @@ pub fn st_exterior_ring(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlE
     duckdb.provider.fn_call("ST_ExteriorRing", [move g])
 }
 
-pub fn st_interior_ring_n(move g: duckdb.provider.SqlExpr, move n: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
-    duckdb.provider.fn_call("ST_InteriorRingN", [move g, move n])
+pub fn st_n_interior_rings(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_NInteriorRings", [move g])
 }
 
 pub fn st_num_geometries(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
-    duckdb.provider.fn_call("ST_NumGeometries", [move g])
+    duckdb.provider.fn_call("ST_NGeometries", [move g])
 }
 
-pub fn st_geometry_n(move g: duckdb.provider.SqlExpr, move n: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
-    duckdb.provider.fn_call("ST_GeometryN", [move g, move n])
+pub fn st_dump(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Dump", [move g])
+}
+
+// Scalar per-row bounding box (BOX_2D).
+pub fn st_extent(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Extent", [move g])
 }
 
 // --- Spatial Aggregates ---
@@ -222,6 +237,6 @@ pub fn st_union_agg(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr 
     duckdb.provider.fn_call("ST_Union_Agg", [move g])
 }
 
-pub fn st_extent(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
-    duckdb.provider.fn_call("ST_Extent", [move g])
+pub fn st_extent_agg(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Extent_Agg", [move g])
 }

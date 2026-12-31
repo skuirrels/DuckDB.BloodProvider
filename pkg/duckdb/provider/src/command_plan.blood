@@ -63,6 +63,22 @@ priv fn terminal_aggregate_plan(
     move selector: SqlExpr,
     opts: ProviderOptions,
 ) -> CommandPlan fails { ProviderError } {
+    let must_wrap = q.distinct || !q.set_ops.is_empty() || q.qualify.is_some() || !q.order_by.is_empty()
+    if must_wrap {
+        let inner = compile_query(q, opts)?
+        let outer = QueryBuilder.from_sql(inner.sql)
+            .with_alias("__sub")
+            .select([select_as(move selector, "__val")])
+        let outer_compiled = compile_query(outer, opts)?
+        let all_params = inner.parameters
+        for p in move outer_compiled.parameters {
+            all_params.push(move p)
+        }
+        return CommandPlan {
+            command_text: "SELECT ${agg_fn}(\"__val\") FROM (${outer_compiled.sql}) AS \"__q\""
+            parameters: move all_params
+        }
+    }
     let projected = QueryBuilder {
         projections: [select_as(move selector, "__val")]
         ..q.clone()

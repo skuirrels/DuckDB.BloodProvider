@@ -5,22 +5,51 @@ pub fn library_version() -> str needs { DuckDbApi } fails { std.Malformed } {
 }
 
 // Read a NUL-terminated C string from a raw pointer into an owned Blood str.
+// Performs genuine lossy UTF-8 decoding (replacing invalid byte sequences with U+FFFD).
 // Returns "" if ptr == 0. Does NOT free the C pointer.
 pub fn read_cstr_lossy(raw_ptr: u64) -> str needs { std.Unsafe } {
     if raw_ptr == 0 {
         return ""
     }
     let ptr = std.ffi.Ptr.from_raw<u8>(raw_ptr)
-    let buf = std.bytes.Bytes.new()
+    let raw: Vec<u8> = []
     loop (i: u64 = 0) {
         let b = ptr.read_at(i)
         if b == 0u8 {
             break
         }
-        buf.push_byte(b)
+        raw.push(b)
         continue(i + 1)
     }
-    buf.to_str() ?? ""
+    // Fast path: valid UTF-8
+    let fast = std.text.from_utf8_slice(raw.view_of()) catch { std.Malformed { .. } => {
+        return decode_utf8_lossy(raw.view_of())
+    } }
+    fast
+}
+
+priv fn decode_utf8_lossy(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        match try std.text.from_utf8_slice(bytes[pos..bytes.len()]) {
+            .Ok(valid_tail) => {
+                out.push_str(valid_tail)
+                break
+            },
+            .Err(std.Malformed { at }) => {
+                if at > 0 {
+                    out.push_bytes(bytes[pos..(pos + at)])
+                }
+                // Emit UTF-8 replacement character U+FFFD (EF BF BD)
+                out.push_byte(0xEFu8)
+                out.push_byte(0xBFu8)
+                out.push_byte(0xBDu8)
+                pos = pos + at + 1
+            },
+        }
+    }
+    out.to_str() ?? ""
 }
 
 // Read a NUL-terminated C string allocated by DuckDB and immediately free it via duckdb_free.

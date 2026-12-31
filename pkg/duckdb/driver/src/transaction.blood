@@ -84,6 +84,30 @@ pub fn Transaction.mark_aborted(mut tx: Transaction) {
     tx.aborted = true
 }
 
+// Scoped transaction-aware appender: aborts & marks tx.aborted on any callback or flush error.
+pub fn Transaction.with_appender<R>(
+    mut tx: Transaction,
+    table: str,
+    f: (mut Appender) -> R fails E,
+) -> R needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError, E } {
+    let app = tx.create_appender(table)?
+    let ok = false
+    defer {
+        if ok {
+            app.close() catch { e => {
+                tx.aborted = true
+                fail move e
+            } }
+        } else {
+            app.abort()
+            tx.aborted = true
+        }
+    }
+    let val = f(mut app)?
+    ok = true
+    val
+}
+
 // Commit the transaction, returning the underlying Connection on success.
 // If an earlier statement failed and aborted the transaction, rolls back cleanly
 // and fails with DuckDbErrorKind.TransactionAborted (never silently committing a rollback).

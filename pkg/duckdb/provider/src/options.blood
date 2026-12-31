@@ -65,6 +65,17 @@ pub fn ProviderOptions.in_memory() -> ProviderOptions {
     ProviderOptions.duckdb("Data Source=:memory:")
 }
 
+// Build ProviderOptions targeting an exact file path safely without string-splitting ambiguity (handles `;`, quotes, spaces).
+pub fn ProviderOptions.file(move path: str, read_only: bool) -> ProviderOptions {
+    let escaped = path.replace("\"", "\"\"")
+    let cs = if read_only {
+        "Data Source=\"${escaped}\";Access Mode=READ_ONLY"
+    } else {
+        "Data Source=\"${escaped}\""
+    }
+    ProviderOptions.duckdb(move cs)
+}
+
 pub fn ProviderOptions.with_profile(move o: ProviderOptions, profile: BackendProfile) -> ProviderOptions {
     ProviderOptions { profile, ..o }
 }

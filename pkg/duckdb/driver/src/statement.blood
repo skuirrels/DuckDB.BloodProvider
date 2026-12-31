@@ -160,11 +160,21 @@ pub fn PreparedStatement.bind_interval(mut stmt: PreparedStatement, idx: u64, va
 
 pub fn PreparedStatement.bind_str(mut stmt: PreparedStatement, idx: u64, val: str) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
     let bytes: [u8] = val
-    check_bind(duckdb.sys.DuckDbApi.bind_varchar_length(stmt.raw, idx, bytes, bytes.len()), idx)?
+    if bytes.is_empty() {
+        let dummy: [u8; 1] = [0u8]
+        check_bind(duckdb.sys.DuckDbApi.bind_varchar_length(stmt.raw, idx, dummy, 0), idx)?
+    } else {
+        check_bind(duckdb.sys.DuckDbApi.bind_varchar_length(stmt.raw, idx, bytes, bytes.len()), idx)?
+    }
 }
 
 pub fn PreparedStatement.bind_blob(mut stmt: PreparedStatement, idx: u64, val: [u8]) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
-    check_bind(duckdb.sys.DuckDbApi.bind_blob(stmt.raw, idx, val, val.len()), idx)?
+    if val.is_empty() {
+        let dummy: [u8; 1] = [0u8]
+        check_bind(duckdb.sys.DuckDbApi.bind_blob(stmt.raw, idx, dummy, 0), idx)?
+    } else {
+        check_bind(duckdb.sys.DuckDbApi.bind_blob(stmt.raw, idx, val, val.len()), idx)?
+    }
 }
 
 // Generic binding supporting every scalar AND composite DuckDbValue (LIST, ARRAY, STRUCT, MAP, UUID, etc.)
@@ -304,21 +314,37 @@ priv fn create_native_value(val: DuckDbValue) -> u64 needs { duckdb.sys.DuckDbAp
             let child_type = infer_element_logical_type(items)?
             defer duckdb.sys.DuckDbApi.destroy_logical_type(mut child_type)
             let native_items = Vec.with_capacity<u64>(items.len())
+            defer destroy_native_values(mut native_items)
             for item in items {
                 native_items.push(create_native_value(item)?)
             }
-            defer destroy_native_values(mut native_items)
-            duckdb.sys.DuckDbApi.create_list_value(child_type, native_items.view_of(), native_items.len())
+            let v = if native_items.is_empty() {
+                let dummy: [u64; 1] = [0u64]
+                duckdb.sys.DuckDbApi.create_list_value(child_type, dummy, 0)
+            } else {
+                duckdb.sys.DuckDbApi.create_list_value(child_type, native_items.view_of(), native_items.len())
+            }
+            if v == 0 {
+                fail DuckDbError.new(.Conversion, "Failed to create native DuckDB LIST value")
+            }
+            v
         },
         .Array(items) => {
+            if items.is_empty() {
+                fail DuckDbError.new(.InvalidInput, "Fixed-size DuckDB ARRAY cannot be empty")
+            }
             let child_type = infer_element_logical_type(items)?
             defer duckdb.sys.DuckDbApi.destroy_logical_type(mut child_type)
             let native_items = Vec.with_capacity<u64>(items.len())
+            defer destroy_native_values(mut native_items)
             for item in items {
                 native_items.push(create_native_value(item)?)
             }
-            defer destroy_native_values(mut native_items)
-            duckdb.sys.DuckDbApi.create_array_value(child_type, native_items.view_of(), native_items.len())
+            let v = duckdb.sys.DuckDbApi.create_array_value(child_type, native_items.view_of(), native_items.len())
+            if v == 0 {
+                fail DuckDbError.new(.Conversion, "Failed to create native DuckDB ARRAY value")
+            }
+            v
         },
         .Map(entries) => {
             let key_vals: Vec<DuckDbValue> = []
@@ -336,23 +362,35 @@ priv fn create_native_value(val: DuckDbValue) -> u64 needs { duckdb.sys.DuckDbAp
 
             let nkeys = Vec.with_capacity<u64>(entries.len())
             let nvals = Vec.with_capacity<u64>(entries.len())
+            defer destroy_native_values(mut nkeys)
+            defer destroy_native_values(mut nvals)
             for e in entries {
                 nkeys.push(create_native_value(e.key)?)
                 nvals.push(create_native_value(e.value)?)
             }
-            defer destroy_native_values(mut nkeys)
-            defer destroy_native_values(mut nvals)
-            duckdb.sys.DuckDbApi.create_map_value(mt, nkeys.view_of(), nvals.view_of(), entries.len())
+            let v = if entries.is_empty() {
+                let dummy: [u64; 1] = [0u64]
+                duckdb.sys.DuckDbApi.create_map_value(mt, dummy, dummy, 0)
+            } else {
+                duckdb.sys.DuckDbApi.create_map_value(mt, nkeys.view_of(), nvals.view_of(), entries.len())
+            }
+            if v == 0 {
+                fail DuckDbError.new(.Conversion, "Failed to create native DuckDB MAP value")
+            }
+            v
         },
         .Struct(fields) => {
+            if fields.is_empty() {
+                fail DuckDbError.new(.InvalidInput, "DuckDB STRUCT value must have at least one field")
+            }
             let ftypes = Vec.with_capacity<u64>(fields.len())
             let fvals = Vec.with_capacity<u64>(fields.len())
+            defer destroy_native_types(mut ftypes)
+            defer destroy_native_values(mut fvals)
             for f in fields {
                 ftypes.push(infer_value_logical_type(f.value)?)
                 fvals.push(create_native_value(f.value)?)
             }
-            defer destroy_native_types(mut ftypes)
-            defer destroy_native_values(mut fvals)
 
             let struct_val: u64 = 0
             provide { std.mem.Arena } {
@@ -362,16 +400,34 @@ priv fn create_native_value(val: DuckDbValue) -> u64 needs { duckdb.sys.DuckDbAp
                     name_ptrs.push(cn.as_ptr())
                 }
                 let stype = duckdb.sys.DuckDbApi.create_struct_type(ftypes.view_of(), name_ptrs.view_of(), fields.len())
+                if stype == 0 {
+                    fail DuckDbError.new(.Conversion, "Failed to create native DuckDB STRUCT logical type")
+                }
                 defer duckdb.sys.DuckDbApi.destroy_logical_type(mut stype)
                 struct_val = duckdb.sys.DuckDbApi.create_struct_value(stype, fvals.view_of())
+            }
+            if struct_val == 0 {
+                fail DuckDbError.new(.Conversion, "Failed to create native DuckDB STRUCT value")
             }
             struct_val
         },
         .Enum(s) => {
             let bytes: [u8] = s
-            duckdb.sys.DuckDbApi.create_varchar_length(bytes, bytes.len())
+            if bytes.is_empty() {
+                let dummy: [u8; 1] = [0u8]
+                duckdb.sys.DuckDbApi.create_varchar_length(dummy, 0)
+            } else {
+                duckdb.sys.DuckDbApi.create_varchar_length(bytes, bytes.len())
+            }
         },
-        .Geometry(b) => duckdb.sys.DuckDbApi.create_blob(b.view_of(), b.len()),
+        .Geometry(b) => {
+            if b.is_empty() {
+                let dummy: [u8; 1] = [0u8]
+                duckdb.sys.DuckDbApi.create_blob(dummy, 0)
+            } else {
+                duckdb.sys.DuckDbApi.create_blob(b.view_of(), b.len())
+            }
+        },
         _ => {
             fail DuckDbError.new(.NotImplemented, "Direct duckdb_value creation for this variant is not yet supported")
         },
@@ -442,11 +498,14 @@ priv fn infer_value_logical_type(val: DuckDbValue) -> u64 needs { duckdb.sys.Duc
             duckdb.sys.DuckDbApi.create_map_type(kt, vt)
         },
         .Struct(fields) => {
+            if fields.is_empty() {
+                fail DuckDbError.new(.InvalidInput, "DuckDB STRUCT type must have at least one field")
+            }
             let ftypes = Vec.with_capacity<u64>(fields.len())
+            defer destroy_native_types(mut ftypes)
             for f in fields {
                 ftypes.push(infer_value_logical_type(f.value)?)
             }
-            defer destroy_native_types(mut ftypes)
             let stype: u64 = 0
             provide { std.mem.Arena } {
                 let name_ptrs = Vec.with_capacity<u64>(fields.len())
@@ -458,6 +517,7 @@ priv fn infer_value_logical_type(val: DuckDbValue) -> u64 needs { duckdb.sys.Duc
             }
             stype
         },
+        .Geometry(_) => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_BLOB),
         _ => duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_VARCHAR),
     }
 }

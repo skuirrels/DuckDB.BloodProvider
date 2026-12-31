@@ -67,6 +67,10 @@ pub fn ColumnDef.with_default_sql(move c: ColumnDef, move expr_sql: str) -> Colu
     ColumnDef { value_gen: .DefaultSql, default_sql: .Some(move expr_sql), ..c }
 }
 
+pub fn ColumnDef.as_computed(move c: ColumnDef) -> ColumnDef {
+    ColumnDef { value_gen: .Computed, ..c }
+}
+
 pub fn ColumnDef.as_concurrency_token(move c: ColumnDef) -> ColumnDef {
     ColumnDef { is_concurrency_token: true, ..c }
 }

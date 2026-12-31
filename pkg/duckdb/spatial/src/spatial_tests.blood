@@ -197,3 +197,48 @@ test "DuckDB spatial extension end-to-end: GEOMETRY storage, WKB/WKT round-trip,
         assert evs[1].event_id is .ExtensionLoadCompleted
     }
 }
+
+test "Spatial review regressions: WKB OOM/trailing guards, UTF-8 WKT safety, empty multi round-trip, and ST_Extent_Agg/ST_NGeometries" {
+    // 1. Untrusted WKB count 0xFFFFFFFF must fail cleanly (no OOM allocation)
+    let oom_wkb: [u8; 9] = [1u8, 2u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert (try parse_wkb(oom_wkb)).is_err()
+
+    // 2. Trailing WKB bytes rejected
+    let pt_wkb = Geometry.Point(Coord.xy(1.0, 2.0)).to_wkb()
+    pt_wkb.push(0xAAu8)
+    assert (try parse_wkb(pt_wkb.view_of())).is_err()
+
+    // 3. Non-ASCII WKT returns SpatialError instead of UTF-8 boundary trap
+    assert (try parse_wkt("ééééé")).is_err()
+    assert (try parse_wkt("POINT ZEMPTY")).is_err()
+    assert (try parse_wkt("POINTZ Z (1 2 3)")).is_err()
+    assert (try parse_wkt("SRID=4294967296;POINT (0 0)")).is_err()
+
+    // 4. MultiLineString with EMPTY sub-element round-trips cleanly in WKT & WKB
+    let mls_empty = Geometry.MultiLineString([[], [Coord.xy(0.0, 0.0), Coord.xy(1.0, 1.0)]])
+    let wkt_mls = mls_empty.to_wkt()
+    assert wkt_mls.contains("EMPTY")
+    assert parse_wkt(wkt_mls)?.equals(mls_empty)
+    assert parse_wkb(mls_empty.to_wkb().view_of())?.equals(mls_empty)
+
+    // 5. Live DuckDB ST_NGeometries and ST_Extent_Agg work cleanly
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {
+        let ctx = duckdb.provider.DbContext.open(use_spatial(duckdb.provider.ProviderOptions.in_memory()))?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE g (id INT, geom GEOMETRY)")?
+        let _ = ctx.execute_sql("INSERT INTO g VALUES (1, ST_GeomFromText('MULTIPOINT ((0 0), (4 4))')), (2, ST_GeomFromText('POINT (10 2)'))")?
+
+        let q = duckdb.provider.QueryBuilder.from_table("g")
+            .select([duckdb.provider.select_as(st_num_geometries(duckdb.provider.col("geom")), "ng")])
+            .order_by(duckdb.provider.col("id"), false)
+        let rows = ctx.execute_query(q)?.collect_and_close()?
+        assert rows.len() == 2
+        assert rows[0][0] is .Int32(2)
+        assert rows[1][0] is .Int32(1)
+
+        let ext_q = duckdb.provider.QueryBuilder.from_table("g")
+            .select([duckdb.provider.select_as(st_extent_agg(duckdb.provider.col("geom")), "bbox")])
+        let ext_rows = ctx.execute_query(ext_q)?.collect_and_close()?
+        assert ext_rows.len() == 1
+    }
+}

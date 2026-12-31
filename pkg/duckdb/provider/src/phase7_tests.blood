@@ -121,7 +121,7 @@ test "DuckLake profile: live local catalog, Hi-Lo writes, time travel, commit me
             .with_ducklake_version("1.0")
         assert (try build_ducklake_attach_sql(ver_opts, caps15)).is_err()
         let ver_sql = build_ducklake_attach_sql(ver_opts, caps20)?
-        assert ver_sql.contains("METADATA_VERSION '1.0'")
+        assert ver_sql.contains("DUCKLAKE_VERSION '1.0'")
         assert ver_sql.contains("AUTOMATIC_MIGRATION true")
 
         // Open real local DuckLake catalog with live `ducklake` extension
@@ -316,17 +316,23 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
         assert hot_after_restore[0][0] is .Int64(2) // orders #2 and #3 now hot
 
         // 6. Retention planning & publish + remote purge rejection
+        // Order #4 (2026-02-20) is the last cold row -> dropping it cleanly transitions cold view to gen 0 (hot-only)
         let ret_plan = plan_archive_retention(ctx, cfg, "2026-02-25")?
-        assert ret_plan.rows_to_drop == 1 // order #4 (2026-02-20)
+        assert ret_plan.rows_to_drop == 1
         let gen_after_ret = publish_archive_retention(ctx, cfg, ret_plan)?
-        assert gen_after_ret == 5
+        assert gen_after_ret == 0
+        // Querying orders_tiered still works cleanly (no empty-glob read_parquet crash!) and sees hot rows #2 & #3
+        let post_ret_cnt = ctx.execute_query(
+            QueryBuilder.from_table("orders_tiered").select([select_as(fn_count_all(), "cnt")]),
+        )?.collect_and_close()?
+        assert post_ret_cnt[0][0] is .Int64(2)
 
         let s3_cfg = TierRootConfig.new(orders.clone(), "id", "order_date", "s3://bucket/prefix")
         assert (try purge_archive_older_than(ctx, s3_cfg, "2026-01-01")).is_err()
 
-        // 7. Generation inventory & cleanup plan revalidation
+        // 7. Generation inventory & cleanup plan revalidation (all 4 old generations are obsolete when active == 0)
         let cleanup_plan = plan_archive_generation_cleanup(ctx, cfg)?
-        assert cleanup_plan.active_generation == 5
+        assert cleanup_plan.active_generation == 0
         assert cleanup_plan.obsolete_generations.len() == 4
         assert revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup_plan)?
 

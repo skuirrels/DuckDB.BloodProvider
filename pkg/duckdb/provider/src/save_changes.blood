@@ -49,14 +49,18 @@ priv fn save_changes_attempt(
     let models = ctx.models()
     let referenced = build_referenced_table_set(models)
 
+    // Stage all generated-value mutations on a working copy so rollbacks/retries never corrupt caller's tracker.
+    let working = tracker.clone()
+
     let _ = ctx.execute_sql("BEGIN TRANSACTION")?
-    let res = try save_changes_body(ctx, mut tracker, hilo, caps, opts, models, referenced)
+    let res = try save_changes_body(ctx, mut working, hilo, caps, opts, models, referenced)
     match res {
         .Ok(summary) => {
             let _ = ctx.execute_sql("COMMIT") catch { e => {
                 rollback_best_effort(ctx)
                 fail e
             } }
+            tracker.entries = move working.entries
             tracker.accept_all_changes()
             summary
         },
@@ -90,7 +94,7 @@ priv fn save_changes_body(
             .Added => added_indices.push(i),
             .Modified => modified_indices.push(i),
             .Deleted => deleted_indices.push(i),
-            .Unchanged => (),
+            .Unchanged | .Detached => (),
         }
     }
 
@@ -105,14 +109,20 @@ priv fn save_changes_body(
         assign_hilo_if_needed(ctx, mut tracker, first_idx, ent, hilo)?
 
         if opts.bulk_insert_batching && caps.supports_save_changes_batching {
+            let first_mask = compute_insert_col_mask(ent, tracker.entries[first_idx])
             let batch: Vec<u64> = [first_idx]
             let j = ai + 1
             while j < added_indices.len() && batch.len() < max_batch {
                 let next_idx = added_indices[j]
                 if tracker.entries[next_idx].entity_name == ent_name {
                     assign_hilo_if_needed(ctx, mut tracker, next_idx, ent, hilo)?
-                    batch.push(next_idx)
-                    j = j + 1
+                    let next_mask = compute_insert_col_mask(ent, tracker.entries[next_idx])
+                    if next_mask == first_mask {
+                        batch.push(next_idx)
+                        j = j + 1
+                    } else {
+                        break
+                    }
                 } else {
                     break
                 }
@@ -203,30 +213,42 @@ priv fn assign_hilo_if_needed(
     ent: EntityMeta,
     hilo: HiLoAllocator,
 ) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    let table_name = physical_table_name(ent)?
+    let (schema, table_name) = match ent.source {
+        .Physical { schema, table } => (schema.clone(), table.clone()),
+        _ => fail ProviderError.new(.UnsupportedOperation, "Entity '${ent.name}' is not backed by a physical table"),
+    }
     for col in ent.columns {
         if col.value_gen is .HiLo {
             let existing = tracker.entries[entry_idx].current.get_cloned(col.name)
-            let needs_key = match existing {
-                .None => true,
-                .Some(.Null) => true,
-                .Some(.Int32(0)) => true,
-                .Some(.Int64(0)) => true,
-                _ => false,
-            }
-            if needs_key {
-                let id = hilo.next_key(ctx, DEFAULT_HILO_TABLE, table_name, col.name, DEFAULT_HILO_BLOCK_SIZE)?
-                let val = if col.store_type == "INTEGER" {
-                    duckdb.driver.DuckDbValue.Int32(id.to_i32())
-                } else {
-                    duckdb.driver.DuckDbValue.Int64(id)
-                }
+            if is_missing_or_zero_key(existing, .HiLo) {
+                let id = hilo.next_key_in_schema(ctx, DEFAULT_HILO_TABLE, schema, table_name, col.name, DEFAULT_HILO_BLOCK_SIZE)?
+                let val = integer_key_value(col.store_type, id)?
                 let e = tracker.entries[entry_idx].clone()
                 e.current.insert(col.name.clone(), move val)
                 vec_set(mut tracker.entries, entry_idx, move e)?
             }
         }
     }
+}
+
+priv fn should_omit_on_insert(col: ColumnDef, supplied: Option<duckdb.driver.DuckDbValue>) -> bool {
+    match col.value_gen {
+        .Computed => true,
+        .AutoIncrement => is_missing_or_zero_key(supplied, .AutoIncrement),
+        .DefaultSql => supplied.is_none(),
+        _ => false,
+    }
+}
+
+priv fn compute_insert_col_mask(ent: EntityMeta, entry: TrackedEntry) -> Vec<str> {
+    let cols: Vec<str> = []
+    for col in ent.columns {
+        let supplied = entry.current.get_cloned(col.name)
+        if !should_omit_on_insert(col, supplied) {
+            cols.push(col.name.clone())
+        }
+    }
+    cols
 }
 
 priv fn execute_single_insert(
@@ -243,8 +265,7 @@ priv fn execute_single_insert(
 
     for col in ent.columns {
         let supplied = tracker.entries[entry_idx].current.get_cloned(col.name)
-        let is_store_gen = col.value_gen is .AutoIncrement | .DefaultSql | .Computed
-        if is_store_gen && is_missing_or_zero_key(supplied, col.value_gen) {
+        if should_omit_on_insert(col, supplied) {
             if caps.supports_returning {
                 returning_cols.push(col.name.clone())
             }
@@ -304,8 +325,7 @@ priv fn execute_batched_insert(
     let returning_cols: Vec<str> = []
     for col in ent.columns {
         let first_val = tracker.entries[indices[0]].current.get_cloned(col.name)
-        let is_store_gen = col.value_gen is .AutoIncrement | .DefaultSql | .Computed
-        if is_store_gen && is_missing_or_zero_key(first_val, col.value_gen) {
+        if should_omit_on_insert(col, first_val) {
             if caps.supports_returning {
                 returning_cols.push(col.name.clone())
             }
@@ -404,16 +424,8 @@ priv fn execute_single_update(
         }
     }
 
-    // Dual-Role FK sole-write path: guard unchanged outbound FK with IS DISTINCT FROM + keyed concurrency probe
+    // Dual-Role FK sole-write path: probe once, then guard EVERY unchanged outbound FK with IS DISTINCT FROM
     if set_cols.is_empty() && !unchanged_fk_cols.is_empty() {
-        let fk_col = unchanged_fk_cols[0].clone()
-        let cur_fk = entry.current.get_cloned(fk_col) ?? .Null
-        let params: Vec<duckdb.driver.DuckDbValue> = [cur_fk.clone(), cur_fk]
-        let where_parts = build_where_pk_and_tokens(ent, entry, mut params)
-        let where_sql = std.text.join(where_parts, " AND ")
-        let qfk = quote_ident(fk_col)
-
-        // Probe row existence/concurrency token first
         let probe_params: Vec<duckdb.driver.DuckDbValue> = []
         let probe_where = std.text.join(build_where_pk_and_tokens(ent, entry, mut probe_params), " AND ")
         let probe_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qtbl} WHERE ${probe_where}", probe_params.view_of())?
@@ -426,8 +438,15 @@ priv fn execute_single_update(
         }
 
         // Guarded update only writes if database value actually differs from current (preserves disconnected updates)
-        let sql = "UPDATE ${qtbl} SET ${qfk} = ? WHERE ${qfk} IS DISTINCT FROM ? AND ${where_sql}"
-        let _ = execute_prepared_non_query(ctx.connection(), sql, params.view_of())?
+        for fk_col in unchanged_fk_cols {
+            let cur_fk = entry.current.get_cloned(fk_col) ?? .Null
+            let params: Vec<duckdb.driver.DuckDbValue> = [cur_fk.clone(), cur_fk]
+            let where_parts = build_where_pk_and_tokens(ent, entry, mut params)
+            let where_sql = std.text.join(where_parts, " AND ")
+            let qfk = quote_ident(fk_col)
+            let sql = "UPDATE ${qtbl} SET ${qfk} = ? WHERE ${qfk} IS DISTINCT FROM ? AND ${where_sql}"
+            let _ = execute_prepared_non_query(ctx.connection(), sql, params.view_of())?
+        }
         return 1
     }
 
@@ -517,10 +536,18 @@ priv fn execute_batched_update(
     // Pre-mutation per-key count check (matches DuckDB.EFCoreProvider batched concurrency contract)
     verify_batch_key_matches(ctx, tracker, indices, qtbl, pk_col)?
 
-    // UPDATE "t" SET "c1" = "__v"."c1", ... FROM (VALUES (?, ?), ...) AS "__v"("pk", "c1", ...) WHERE "t"."pk" = "__v"."pk"
-    let all_cols: Vec<str> = [pk_col.clone()]
-    for c in update_cols {
-        all_cols.push(c.clone())
+    // UPDATE "t" AS "__t" SET "c1" = "__v"."c1", ... FROM (VALUES (CAST(? AS T), ...), ...) AS "__v"("pk", "c1", ...) WHERE "__t"."pk" = "__v"."pk"
+    let all_cols: Vec<ColumnDef> = []
+    for col in ent.columns {
+        if col.name == pk_col {
+            all_cols.push(col.clone())
+            break
+        }
+    }
+    for col in ent.columns {
+        if !col.is_primary_key && !(col.value_gen is .Computed) {
+            all_cols.push(col.clone())
+        }
     }
     let set_clauses: Vec<str> = ["${quote_ident(c)} = \"__v\".${quote_ident(c)}" for c in update_cols]
     let val_rows: Vec<str> = []
@@ -529,17 +556,25 @@ priv fn execute_batched_update(
     for idx in indices {
         let entry = tracker.entries[idx]
         let placeholders: Vec<str> = []
-        for c in all_cols {
-            placeholders.push("?")
-            params.push(entry.current.get_cloned(c) ?? .Null)
+        for ci in 0..all_cols.len() {
+            let c = all_cols[ci]
+            placeholders.push("CAST(? AS ${c.store_type})")
+            if ci == 0 {
+                params.push(entry.original.get_cloned(c.name) ?? (entry.current.get_cloned(c.name) ?? .Null))
+            } else {
+                params.push(entry.current.get_cloned(c.name) ?? .Null)
+            }
         }
         val_rows.push("(${std.text.join(placeholders, ", ")})")
     }
 
-    let vcols = std.text.join([quote_ident(c) for c in all_cols], ", ")
+    let vcols = std.text.join([quote_ident(c.name) for c in all_cols], ", ")
     let qpk = quote_ident(pk_col)
-    let sql = "UPDATE ${qtbl} SET ${std.text.join(set_clauses, ", ")} FROM (VALUES ${std.text.join(val_rows, ", ")}) AS \"__v\"(${vcols}) WHERE ${qtbl}.${qpk} = \"__v\".${qpk}"
-    let _ = execute_prepared_non_query(ctx.connection(), sql, params.view_of())?
+    let sql = "UPDATE ${qtbl} AS \"__t\" SET ${std.text.join(set_clauses, ", ")} FROM (VALUES ${std.text.join(val_rows, ", ")}) AS \"__v\"(${vcols}) WHERE \"__t\".${qpk} = \"__v\".${qpk}"
+    let changed = execute_prepared_non_query(ctx.connection(), sql, params.view_of())?
+    if changed != indices.len() {
+        fail ProviderError.new(.ConcurrencyConflict, "Batched update on '${ent.name}' expected ${indices.len()} affected rows, got $changed")
+    }
     indices.len()
 }
 
@@ -552,12 +587,12 @@ priv fn execute_single_delete(
     ent: EntityMeta,
 ) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let qtbl = entity_qualified_name(ent)?
+    if ent.primary_key_columns().is_empty() {
+        fail ProviderError.new(.ModelValidation, "Cannot delete keyless entity '${ent.name}'")
+    }
     let entry = tracker.entries[entry_idx]
     let params: Vec<duckdb.driver.DuckDbValue> = []
     let where_parts = build_where_pk_and_tokens(ent, entry, mut params)
-    if where_parts.is_empty() {
-        fail ProviderError.new(.ModelValidation, "Cannot delete keyless entity '${ent.name}'")
-    }
     let sql = "DELETE FROM ${qtbl} WHERE ${std.text.join(where_parts, " AND ")}"
     let changed = execute_prepared_non_query(ctx.connection(), sql, params.view_of())?
     if changed != 1 {
@@ -699,8 +734,17 @@ priv fn build_where_pk_and_tokens(
 ) -> Vec<str> {
     let parts: Vec<str> = []
     for col in ent.columns {
-        if col.is_primary_key || col.is_concurrency_token {
+        if col.is_primary_key {
             let val = entry.original.get_cloned(col.name) ?? (entry.current.get_cloned(col.name) ?? .Null)
+            if val is .Null {
+                parts.push("${quote_ident(col.name)} IS NULL")
+            } else {
+                parts.push("${quote_ident(col.name)} = ?")
+                params.push(move val)
+            }
+        } else if col.is_concurrency_token {
+            // Always compare against original snapshot (absent = NULL, never falling back to new current value)
+            let val = entry.original.get_cloned(col.name) ?? .Null
             if val is .Null {
                 parts.push("${quote_ident(col.name)} IS NULL")
             } else {
@@ -753,12 +797,54 @@ priv fn entity_qualified_name(ent: EntityMeta) -> str fails { ProviderError } {
 }
 
 priv fn is_missing_or_zero_key(v: Option<duckdb.driver.DuckDbValue>, gen: ValueGenStrategy) -> bool {
+    let zero_means_missing = gen is .AutoIncrement | .HiLo
     match v {
         .None => true,
         .Some(.Null) => true,
-        .Some(.Int32(0)) => gen is .AutoIncrement | .HiLo,
-        .Some(.Int64(0)) => gen is .AutoIncrement | .HiLo,
+        .Some(.Int8(0)) => zero_means_missing,
+        .Some(.Int16(0)) => zero_means_missing,
+        .Some(.Int32(0)) => zero_means_missing,
+        .Some(.Int64(0)) => zero_means_missing,
+        .Some(.UInt8(0)) => zero_means_missing,
+        .Some(.UInt16(0)) => zero_means_missing,
+        .Some(.UInt32(0)) => zero_means_missing,
+        .Some(.UInt64(0)) => zero_means_missing,
         _ => false,
+    }
+}
+
+priv fn integer_key_value(store_type: str, id: i64) -> duckdb.driver.DuckDbValue fails { ProviderError } {
+    let info = inspect_store_type(store_type)
+    match info.store_type {
+        "TINYINT" => {
+            if id < -128 || id > 127 { fail ProviderError.new(.ModelValidation, "Generated key $id out of TINYINT range") }
+            .Int8(id.to_i8())
+        },
+        "SMALLINT" => {
+            if id < -32768 || id > 32767 { fail ProviderError.new(.ModelValidation, "Generated key $id out of SMALLINT range") }
+            .Int16(id.to_i16())
+        },
+        "INTEGER" => {
+            if id < -2147483648 || id > 2147483647 { fail ProviderError.new(.ModelValidation, "Generated key $id out of INTEGER range") }
+            .Int32(id.to_i32())
+        },
+        "UTINYINT" => {
+            if id < 0 || id > 255 { fail ProviderError.new(.ModelValidation, "Generated key $id out of UTINYINT range") }
+            .UInt8(id.to_u8())
+        },
+        "USMALLINT" => {
+            if id < 0 || id > 65535 { fail ProviderError.new(.ModelValidation, "Generated key $id out of USMALLINT range") }
+            .UInt16(id.to_u16())
+        },
+        "UINTEGER" => {
+            if id < 0 || id > 4294967295 { fail ProviderError.new(.ModelValidation, "Generated key $id out of UINTEGER range") }
+            .UInt32(id.to_u32())
+        },
+        "UBIGINT" => {
+            if id < 0 { fail ProviderError.new(.ModelValidation, "Generated key $id out of UBIGINT range") }
+            .UInt64(id.to_u64())
+        },
+        _ => .Int64(id),
     }
 }
 

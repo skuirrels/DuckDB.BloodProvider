@@ -66,12 +66,15 @@ pub fn table_dataset_bind_cb(info: u64) {
         if named != 0 {
             if !duckdb.sys.DuckDbApi.is_null_value(named) {
                 let lim = duckdb.sys.DuckDbApi.get_int64(named)
-                if lim >= 0 {
-                    let lu = lim.to_u64()
-                    limit_opt = .Some(lu)
-                    if lu < row_count {
-                        row_count = lu
-                    }
+                if lim < 0 {
+                    duckdb.sys.DuckDbApi.destroy_value(mut named)
+                    duckdb.sys.DuckDbApi.bind_set_error(info, c"max_rows must be non-negative")
+                    return
+                }
+                let lu = lim.to_u64()
+                limit_opt = .Some(lu)
+                if lu < row_count {
+                    row_count = lu
                 }
             }
             duckdb.sys.DuckDbApi.destroy_value(mut named)
@@ -152,7 +155,7 @@ pub fn table_dataset_scan_cb(info: u64, output: u64) {
             return
         }
 
-        let _ = std.hot.try_with_box<TableDataset, ()>(ds_handle) { ds =>
+        let ok_scan = std.hot.try_with_box<TableDataset, ()>(ds_handle) { ds =>
             let out_col_count = projected.len()
             for out_idx in 0..out_col_count {
                 let src_col = projected[out_idx]
@@ -163,10 +166,19 @@ pub fn table_dataset_scan_cb(info: u64, output: u64) {
                 let vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(output, out_idx)
                 let col_type = ds.columns[src_col].col_type
                 for r in 0..emit_count {
-                    let val = ds.rows[start_row + r][src_col]
-                    write_vector_cell(vec, col_type, r, val)
+                    let row = ds.rows[start_row + r]
+                    if src_col < row.len() {
+                        write_vector_cell(vec, col_type, r, row[src_col])
+                    } else {
+                        write_vector_cell(vec, col_type, r, .Null)
+                    }
                 }
             }
+        }
+        if ok_scan.is_none() {
+            duckdb.sys.DuckDbApi.function_set_error(info, c"Table dataset handle is no longer valid")
+            duckdb.sys.DuckDbApi.data_chunk_set_size(output, 0)
+            return
         }
         duckdb.sys.DuckDbApi.data_chunk_set_size(output, emit_count)
     }
@@ -191,17 +203,50 @@ priv fn write_vector_cell(vec: u64, col_type: LogicalTypeId, row_idx: u64, val: 
         (.USmallInt, .UInt16(v)) => std.ffi.MutPtr.from_raw<u16>(data).write_at(row_idx, v),
         (.UInteger, .UInt32(v)) => std.ffi.MutPtr.from_raw<u32>(data).write_at(row_idx, v),
         (.UBigInt, .UInt64(v)) => std.ffi.MutPtr.from_raw<u64>(data).write_at(row_idx, v),
+        (.HugeInt, .HugeInt(h)) => std.ffi.MutPtr.from_raw<duckdb.sys.DuckDbHugeInt>(data).write_at(row_idx, h.to_c()),
+        (.UHugeInt, .UHugeInt(h)) => std.ffi.MutPtr.from_raw<duckdb.sys.DuckDbUHugeInt>(data).write_at(row_idx, h.to_c()),
+        (.Uuid, .Uuid(u)) => {
+            let uh = u.to_duckdb_uhugeint()
+            let flipped_hi = (uh.upper ^ 0x8000000000000000u64).to_i64()
+            std.ffi.MutPtr.from_raw<duckdb.sys.DuckDbHugeInt>(data).write_at(
+                row_idx,
+                duckdb.sys.DuckDbHugeInt { lower: uh.lower, upper: flipped_hi },
+            )
+        },
         (.Float, .Float(v)) => std.ffi.MutPtr.from_raw<f32>(data).write_at(row_idx, v),
         (.Double, .Double(v)) => std.ffi.MutPtr.from_raw<f64>(data).write_at(row_idx, v),
         (.Varchar, .Varchar(s)) => {
             let bytes: [u8] = s
-            duckdb.sys.DuckDbApi.vector_assign_string_element_len(vec, row_idx, bytes, bytes.len())
+            if bytes.is_empty() {
+                let dummy: [u8; 1] = [0u8]
+                duckdb.sys.DuckDbApi.vector_assign_string_element_len(vec, row_idx, dummy, 0)
+            } else {
+                duckdb.sys.DuckDbApi.vector_assign_string_element_len(vec, row_idx, bytes, bytes.len())
+            }
         },
         (.Blob, .Blob(b)) => {
-            duckdb.sys.DuckDbApi.vector_assign_string_element_len(vec, row_idx, b.view_of(), b.len())
+            if b.is_empty() {
+                let dummy: [u8; 1] = [0u8]
+                duckdb.sys.DuckDbApi.vector_assign_string_element_len(vec, row_idx, dummy, 0)
+            } else {
+                duckdb.sys.DuckDbApi.vector_assign_string_element_len(vec, row_idx, b.view_of(), b.len())
+            }
         },
         (.Date, .Date(d)) => std.ffi.MutPtr.from_raw<i32>(data).write_at(row_idx, d.days),
+        (.Time, .Time(t)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, t.micros),
+        (.TimeNs, .TimeNs(t)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, t.nanos),
         (.Timestamp, .Timestamp(ts)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, ts.micros),
+        (.TimestampS, .TimestampS(ts)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, ts.seconds),
+        (.TimestampMs, .TimestampMs(ts)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, ts.millis),
+        (.TimestampNs, .TimestampNs(ts)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, ts.nanos),
+        (.TimestampTz, .TimestampTz(ts)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, ts.micros),
+        (.TimestampTzNs, .TimestampTzNs(ts)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, ts.nanos),
+        (.Interval, .Interval(iv)) => {
+            std.ffi.MutPtr.from_raw<duckdb.sys.DuckDbInterval>(data).write_at(
+                row_idx,
+                duckdb.sys.DuckDbInterval { months: iv.months, days: iv.days, micros: iv.micros },
+            )
+        },
         _ => {
             duckdb.sys.DuckDbApi.vector_ensure_validity_writable(vec)
             let validity = duckdb.sys.DuckDbApi.vector_get_validity(vec)
@@ -217,9 +262,15 @@ pub fn Connection.register_table_dataset(
     name: str,
     move dataset: TableDataset,
 ) needs { duckdb.sys.DuckDbApi, UdfSymbols, std.Unsafe } fails { DuckDbError } {
-    let ds_handle = std.hot.try_box_new_shared(move dataset) catch { _ => {
-        fail DuckDbError.new(.Internal, "Failed to allocate table function dataset box")
-    } }
+    if dataset.columns.is_empty() {
+        fail DuckDbError.new(.InvalidInput, "Table dataset '$name' must define at least one column")
+    }
+    let expected_cols = dataset.columns.len()
+    for ri in 0..dataset.rows.len() {
+        if dataset.rows[ri].len() != expected_cols {
+            fail DuckDbError.new(.InvalidInput, "Table dataset '$name' row $ri has ${dataset.rows[ri].len()} values, expected $expected_cols")
+        }
+    }
 
     let tf = duckdb.sys.DuckDbApi.create_table_function()
     defer duckdb.sys.DuckDbApi.destroy_table_function(mut tf)
@@ -227,7 +278,14 @@ pub fn Connection.register_table_dataset(
     provide { std.mem.Arena } {
         let cname = to_cstr(name)?
         duckdb.sys.DuckDbApi.table_function_set_name(tf, cname)
+        for col in dataset.columns {
+            let _ = to_cstr(col.name)?
+        }
     }
+
+    let ds_handle = std.hot.try_box_new_shared(move dataset) catch { _ => {
+        fail DuckDbError.new(.Internal, "Failed to allocate table function dataset box")
+    } }
 
     let lim_lt = duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_BIGINT)
     defer duckdb.sys.DuckDbApi.destroy_logical_type(mut lim_lt)

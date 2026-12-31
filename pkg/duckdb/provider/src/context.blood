@@ -40,7 +40,8 @@ pub fn DynamicQueryResult.column_count(r: DynamicQueryResult) -> u64 {
 
 // Pull the next row as an owned Vec<DuckDbValue> aligned with columns() by ordinal.
 pub fn DynamicQueryResult.next_row(mut r: DynamicQueryResult) -> Option<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    if !r.inner.next_row() {
+    let has_row = r.inner.try_next_row() catch { e => fail ProviderError.from_driver(e) }
+    if !has_row {
         return .None
     }
     let vals = r.inner.read_row_values() catch { e => fail ProviderError.from_driver(e) }

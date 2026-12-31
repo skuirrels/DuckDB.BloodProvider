@@ -11,7 +11,7 @@ namespace duckdb.provider
 // - Remote BulkInsert strategy selector (temp-table vs multi-row VALUES when Quack + DuckDB 2.0 in-tx)
 // - `QuackDiagnosticsSnapshot` (`whoami`, servers, sessions, latency, protocol logs)
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct QuackServerOptions {
     pub server_name: str
     pub hostname: str
@@ -44,7 +44,29 @@ pub fn QuackServerOptions.with_auth_token(move o: QuackServerOptions, move token
 
 pub fn is_loopback_host(host: str) -> bool {
     let h = std.text.ascii_lower_str(host.trim())
-    h == "127.0.0.1" || h == "localhost" || h == "::1"
+    if h == "localhost" || h == "::1" || h == "[::1]" || h == "0:0:0:0:0:0:0:1" || h == "[0:0:0:0:0:0:0:1]" {
+        return true
+    }
+    if h.starts_with("127.") {
+        let parts = h.split(".")
+        if parts.len() == 4 {
+            for p in parts {
+                let n = std.num.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+                if n > 255u64 { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_host_port(host: str, port: u16) -> str {
+    let h = host.trim()
+    if h.contains(":") && !h.starts_with("[") {
+        "[${h}]:${port}"
+    } else {
+        "${h}:${port}"
+    }
 }
 
 pub fn QuackServerOptions.validate(o: QuackServerOptions) fails { ProviderError } {
@@ -65,7 +87,7 @@ pub fn QuackServerOptions.validate(o: QuackServerOptions) fails { ProviderError 
 // Redacted endpoint key (never includes auth_token)
 pub fn QuackServerOptions.safe_cache_key(o: QuackServerOptions) -> str {
     let has_auth = if o.auth_token.is_some() { "auth=yes" } else { "auth=no" }
-    "quack://${o.hostname}:${o.port}/${o.server_name}?${has_auth}"
+    "quack://${format_host_port(o.hostname, o.port)}/${o.server_name}?${has_auth}"
 }
 
 pub linear struct QuackServerHandle {
@@ -86,7 +108,7 @@ pub fn start_quack_server(
     opts: QuackServerOptions,
 ) -> QuackServerHandle needs { DbDiagnostics } fails { ProviderError } {
     opts.validate()?
-    let ep = "${opts.hostname}:${opts.port}"
+    let ep = format_host_port(opts.hostname, opts.port)
     DbDiagnostics.emit(OperationEventData {
         event_id: .QuackServerStarting
         operation: "QuackServerStart"
@@ -116,7 +138,7 @@ pub fn QuackServerHandle.stop(move h: QuackServerHandle) needs { DbDiagnostics }
 
 // --- Client Options & Transport Envelope ---
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct QuackClientOptions {
     pub connection_name: str
     pub endpoint: str
@@ -198,6 +220,30 @@ pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError 
     while i < src.len() {
         let b = src.byte(i)
 
+        // E'...' escape string literal -> handle backslash escapes verbatim
+        if (b == 69u8 || b == 101u8) && i + 1 < src.len() && src.byte(i + 1) == 39u8 {
+            out.push_byte(b)
+            out.push_byte(39u8)
+            i = i + 2
+            while i < src.len() {
+                let c = src.byte(i)
+                out.push_byte(c)
+                i = i + 1
+                if c == 92u8 && i < src.len() {
+                    out.push_byte(src.byte(i))
+                    i = i + 1
+                } else if c == 39u8 {
+                    if i < src.len() && src.byte(i) == 39u8 {
+                        out.push_byte(39u8)
+                        i = i + 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+
         // Single-quoted SQL string literal ('...''...') -> pass through verbatim
         if b == 39u8 {
             out.push_byte(b)
@@ -249,22 +295,57 @@ pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError 
             continue
         }
 
-        // Block comment (/* ... */) -> pass through verbatim
+        // Nested block comment (/* ... /* ... */ ... */) -> pass through verbatim
         if b == 47u8 && i + 1 < src.len() && src.byte(i + 1) == 42u8 {
             out.push_byte(47u8)
             out.push_byte(42u8)
             i = i + 2
-            while i < src.len() {
+            let depth: u64 = 1
+            while i < src.len() && depth > 0 {
                 let c = src.byte(i)
-                out.push_byte(c)
-                i = i + 1
-                if c == 42u8 && i < src.len() && src.byte(i) == 47u8 {
+                if c == 47u8 && i + 1 < src.len() && src.byte(i + 1) == 42u8 {
                     out.push_byte(47u8)
+                    out.push_byte(42u8)
+                    i = i + 2
+                    depth = depth + 1
+                } else if c == 42u8 && i + 1 < src.len() && src.byte(i + 1) == 47u8 {
+                    out.push_byte(42u8)
+                    out.push_byte(47u8)
+                    i = i + 2
+                    depth = depth - 1
+                } else {
+                    out.push_byte(c)
                     i = i + 1
-                    break
                 }
             }
             continue
+        }
+
+        // Dollar-quoted string literal ($$...$$ or $tag$...$tag$) -> pass through verbatim
+        if b == 36u8 {
+            if match_dollar_quote_tag(src, i) is .Some(tag) {
+                let tag_len = tag.len()
+                out.push_str(tag)
+                i = i + tag_len
+                while i < src.len() {
+                    if i + tag_len <= src.len() && src[i..(i + tag_len)] == tag {
+                        out.push_str(tag)
+                        i = i + tag_len
+                        break
+                    }
+                    out.push_byte(src.byte(i))
+                    i = i + 1
+                }
+                continue
+            }
+        }
+
+        // Fail closed on positional parameters ($1 or ?)
+        if b == 36u8 && i + 1 < src.len() && src.byte(i + 1) >= 48u8 && src.byte(i + 1) <= 57u8 {
+            fail ProviderError.new(.QueryTranslation, "Quack literal replay does not accept positional '$$N' parameters")
+        }
+        if b == 63u8 {
+            fail ProviderError.new(.QueryTranslation, "Quack literal replay does not accept positional '?' parameters")
         }
 
         // Named parameter ($name) outside literals/comments -> substitute fail-closed literal
@@ -291,6 +372,26 @@ pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError 
     bytes_to_sql(out)?
 }
 
+priv fn match_dollar_quote_tag(src: str, pos: u64) -> Option<str> {
+    if pos >= src.len() || src.byte(pos) != 36u8 {
+        return .None
+    }
+    if pos + 1 < src.len() && src.byte(pos + 1) == 36u8 {
+        return .Some("$$$$")
+    }
+    if pos + 1 >= src.len() || !is_param_start_byte(src.byte(pos + 1)) {
+        return .None
+    }
+    let j = pos + 2
+    while j < src.len() && is_param_cont_byte(src.byte(j)) {
+        j = j + 1
+    }
+    if j < src.len() && src.byte(j) == 36u8 {
+        return .Some(src[pos..(j + 1)].clone())
+    }
+    .None
+}
+
 priv fn is_param_start_byte(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
 }
@@ -304,33 +405,51 @@ pub fn format_quack_sql_literal(val: duckdb.driver.DuckDbValue) -> str fails { P
     match val {
         .Null => "NULL",
         .Bool(b) => if b { "TRUE" } else { "FALSE" },
-        .Int8(v) => "${v}::TINYINT",
-        .Int16(v) => "${v}::SMALLINT",
-        .Int32(v) => "${v}::INTEGER",
-        .Int64(v) => "${v}::BIGINT",
-        .UInt8(v) => "${v}::UTINYINT",
-        .UInt16(v) => "${v}::USMALLINT",
-        .UInt32(v) => "${v}::UINTEGER",
-        .UInt64(v) => "${v}::UBIGINT",
+        .Int8(v) => "CAST('${v}' AS TINYINT)",
+        .Int16(v) => "CAST('${v}' AS SMALLINT)",
+        .Int32(v) => "CAST('${v}' AS INTEGER)",
+        .Int64(v) => "CAST('${v}' AS BIGINT)",
+        .UInt8(v) => "CAST('${v}' AS UTINYINT)",
+        .UInt16(v) => "CAST('${v}' AS USMALLINT)",
+        .UInt32(v) => "CAST('${v}' AS UINTEGER)",
+        .UInt64(v) => "CAST('${v}' AS UBIGINT)",
+        .HugeInt(h) => "((CAST('${h.upper}' AS HUGEINT) << 64) + CAST('${h.lower}' AS HUGEINT))",
+        .UHugeInt(h) => "((CAST('${h.upper}' AS UHUGEINT) << 64) + CAST('${h.lower}' AS UHUGEINT))",
         .Float(v) => {
             if v != v {
                 fail ProviderError.new(.QueryTranslation, "Quack literal replay rejects NaN float parameters")
             }
-            "${v}::FLOAT"
+            if v == 1.0f32 / 0.0f32 { return "'inf'::FLOAT" }
+            if v == -1.0f32 / 0.0f32 { return "'-inf'::FLOAT" }
+            "CAST('${v}' AS FLOAT)"
         },
         .Double(v) => {
             if v != v {
                 fail ProviderError.new(.QueryTranslation, "Quack literal replay rejects NaN double parameters")
             }
-            "${v}::DOUBLE"
+            if v == 1.0 / 0.0 { return "'inf'::DOUBLE" }
+            if v == -1.0 / 0.0 { return "'-inf'::DOUBLE" }
+            "CAST('${v}' AS DOUBLE)"
+        },
+        .Decimal(d) => {
+            "CAST('${d.to_decimal_str()}' AS DECIMAL(${d.width},${d.scale}))"
         },
         .Varchar(s) => quote_sql_str(s),
+        .Enum(s) => quote_sql_str(s),
         .Blob(bs) => {
             let hex = std.enc.hex_str(bs.view_of())
             "from_hex('${hex}')"
         },
         .Uuid(u) => "UUID '${u.to_canonical_str()}'",
-        .Date(days) => "(DATE '1970-01-01' + INTERVAL (${days}) DAY)::DATE",
+        .Date(d) => "(DATE '1970-01-01' + INTERVAL (${d.days}) DAY)::DATE",
+        .Time(t) => "(TIME '00:00:00' + INTERVAL (${t.micros}) MICROSECOND)::TIME",
+        .TimeNs(t) => "make_time(0, 0, 0)::TIME_NS + INTERVAL (${t.nanos}) NANOSECOND",
+        .Timestamp(ts) => "make_timestamp(${ts.micros})",
+        .TimestampS(ts) => "to_timestamp(${ts.seconds})::TIMESTAMP_S",
+        .TimestampMs(ts) => "(TIMESTAMP '1970-01-01 00:00:00' + INTERVAL (${ts.millis}) MILLISECOND)::TIMESTAMP_MS",
+        .TimestampNs(ts) => "(TIMESTAMP '1970-01-01 00:00:00' + INTERVAL (${ts.nanos}) NANOSECOND)::TIMESTAMP_NS",
+        .TimestampTz(ts) => "make_timestamptz(${ts.micros})",
+        .Interval(iv) => "(INTERVAL (${iv.months}) MONTH + INTERVAL (${iv.days}) DAY + INTERVAL (${iv.micros}) MICROSECOND)",
         .List(items) => {
             let parts: Vec<str> = []
             for it in items {

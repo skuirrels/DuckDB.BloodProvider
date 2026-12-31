@@ -1,0 +1,181 @@
+namespace duckdb.provider
+
+test "Review regressions: driver Appender.abort, refcounted duplicate close order, and ConnectionString parsing" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        // 1. Quote-aware ConnectionString parsing (semicolon in quotes, case-insensitive :MEMORY:, Cache=shared ordering)
+        let cs_q = duckdb.driver.ConnectionString.parse("Data Source=\"/tmp/a;b.duckdb\";Access Mode=READ_ONLY")?
+        assert cs_q.data_source == .File("/tmp/a;b.duckdb")
+        let cs_mem = duckdb.driver.ConnectionString.parse("Cache=shared;Data Source=:MEMORY:")?
+        assert cs_mem.data_source is .InMemoryShared
+
+        // 2. Refcounted duplicate survives closing original Connection first (ASan-verified, zero UAF)
+        let dup = {
+            let orig = duckdb.driver.Connection.open_in_memory()?
+            defer orig.close()
+            let _ = orig.execute("CREATE TABLE keep (id INT)")?
+            let _ = orig.execute("INSERT INTO keep VALUES (77)")?
+            orig.duplicate()?
+        }
+        defer dup.close()
+        let v = dup.query_scalar("SELECT id FROM keep")?
+        assert v is .Int32(77)
+
+        // 3. Appender.abort clears buffered rows instead of committing them
+        {
+            let app = dup.create_appender("keep")?
+            defer app.abort()
+            app.begin_row()?
+            app.append_i32(888)?
+            app.end_row()?
+        }
+        let cnt = dup.query_scalar("SELECT COUNT(*)::BIGINT FROM keep")?
+        assert cnt is .Int64(1)
+    }
+}
+
+test "Review regressions: SQL injection guards, param collision avoidance, empty InList, and HiLo multi-table isolation" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let opts = ProviderOptions.in_memory().with_case_insensitive_string_comparisons()
+
+        // 1. Named param "p0" does not collide with anonymous param (anonymous advances to $p1)
+        let q = QueryBuilder.from_table("t")
+            .select([select_expr(col("id"))])
+            .filter(col("a").eq(named_param("p0", .Int64(10))).and(col("b").eq(param(.Int64(20)))))
+        let plan = CommandPlan.from_query(q, opts)?
+        assert plan.parameters.len() == 2
+        assert plan.parameters[0].name == r#"$p0"#
+        assert plan.parameters[1].name == r#"$p1"#
+
+        // 2. SQL injection via invalid param name, collation, function name, or CAST type is rejected
+        let bad_p = QueryBuilder.from_table("t").filter(col("a").eq(named_param("1 OR 1=1", .Int64(1))))
+        assert (try CommandPlan.from_query(bad_p, opts)).is_err()
+        let bad_fn = QueryBuilder.from_table("t").select([select_expr(fn_call("foo; DROP TABLE x", []))])
+        assert (try CommandPlan.from_query(bad_fn, opts)).is_err()
+        let bad_cast = QueryBuilder.from_table("t").select([select_expr(SqlExpr.Cast { expr: Box.new(col("a")), target_type: "INT); DROP TABLE x; --" })])
+        assert (try CommandPlan.from_query(bad_cast, opts)).is_err()
+
+        // 3. Empty InList emits valid SQL (FALSE)/(TRUE) and UNION ALL emits ORDER BY after set ops
+        let q_empty_in = QueryBuilder.from_table("t").filter(SqlExpr.InList { expr: Box.new(col("a")), values: [], negated: false })
+        let p_in = CommandPlan.from_query(q_empty_in, opts)?
+        assert p_in.command_text.contains("(FALSE)")
+
+        let q_union = QueryBuilder.from_sql("SELECT 2 AS v")
+            .union_all(QueryBuilder.from_sql("SELECT 1 AS v"))
+            .order_by(col("v"), false)
+        let ctx = DbContext.open(opts)?
+        defer ctx.close()
+        let u_rows = ctx.execute_query(q_union)?.collect_and_close()?
+        assert u_rows.len() == 2
+        assert u_rows[0][0] is .Int32(1)
+        assert u_rows[1][0] is .Int32(2)
+
+        // 4. Hi-Lo multi-table key isolation (Table B pre-seeded at 50 does NOT collide with Table A at 1)
+        let _ = ctx.execute_sql("CREATE TABLE tbl_a (id BIGINT PRIMARY KEY)")?
+        let _ = ctx.execute_sql("CREATE TABLE tbl_b (id BIGINT PRIMARY KEY)")?
+        let _ = ctx.execute_sql("INSERT INTO tbl_b VALUES (50)")?
+        let hilo = HiLoAllocator.new()
+        defer hilo.close()
+        let ka = hilo.next_key(ctx, DEFAULT_HILO_TABLE, "tbl_a", "id", 10)?
+        let kb = hilo.next_key(ctx, DEFAULT_HILO_TABLE, "tbl_b", "id", 10)?
+        assert ka == 1
+        assert kb == 51
+        assert (try hilo.next_key(ctx, DEFAULT_HILO_TABLE, "tbl_a", "id", 0)).is_err()
+    }
+}
+
+test "Review regressions: ChangeTracker detach/rollback safety, Tiered child restore & retention tamper guard, Quack literals" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        // 1. ChangeTracker marking Added entry deleted detaches cleanly (no bogus DELETE)
+        let ent = EntityMeta.table("items")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("name", "VARCHAR"))
+        let models = ModelRegistry.new()
+        models.register(ent.clone())
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(), move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+
+        let ct = ChangeTracker.new()
+        let row = Map.new<str, duckdb.driver.DuckDbValue>()
+        row.insert("name", .Varchar("ephemeral"))
+        let idx = ct.add("items", move row)
+        ct.mark_deleted(idx)?
+        let res = ctx.save_changes(mut ct)?
+        assert res.total() == 0
+
+        // 2. Quack literal replay handles Date, Decimal, negative min int, dollar-quoting, and nested comments
+        let qplan = CommandPlan {
+            command_text: r#"SELECT $d AS d, $dec AS dec, $tiny AS tiny, $$keep $d raw$$ AS dq /* outer /* $d */ still comment */"#
+            parameters: [
+                CommandParameter { name: r#"$d"#, value: .Date(duckdb.driver.Date { days: 19000 }) },
+                CommandParameter { name: r#"$dec"#, value: .Decimal(duckdb.driver.DecimalValue.from_i64(12345, 10, 2)) },
+                CommandParameter { name: r#"$tiny"#, value: .Int8(-128) },
+            ]
+        }
+        let lit_sql = render_quack_literal_sql(qplan)?
+        assert lit_sql.contains(r#"$$keep $d raw$$"#)
+        let qrows = ctx.sql_query_dynamic_raw(lit_sql, [])?.collect_and_close()?
+        assert qrows.len() == 1
+        assert qrows[0][0] is .Date(duckdb.driver.Date { days: 19000 })
+        assert qrows[0][2] is .Int8(-128)
+        assert qrows[0][3] is .Varchar(r#"keep $d raw"#)
+
+        // Positional params fail closed in Quack literal replay
+        let bad_pos = CommandPlan { command_text: "SELECT ?", parameters: [] }
+        assert (try render_quack_literal_sql(bad_pos)).is_err()
+
+        // Loopback recognizes [::1] and 127.0.0.2
+        assert is_loopback_host("[::1]")
+        assert is_loopback_host("127.0.0.2")
+
+        // 3. Tiered storage: restore_archive_tier restores child rows & publish_archive_retention rejects tampered plan
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_rev_tier_")?
+        defer dir.close()?
+        let orders = EntityMeta.table("r_orders")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("dt", "DATE"))
+        let lines = EntityMeta.table("r_lines")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("order_id", "INTEGER"))
+        let tcfg = TierRootConfig.new(orders, "id", "dt", dir.join("arch")?)
+            .including(TierChildConfig {
+                entity: lines
+                parent_fk_column: "order_id"
+                parent_key_column: "id"
+                shared_root_scope_column: .None
+                view_name: .None
+            })
+        ensure_tiered_stores_created(ctx, tcfg)?
+        let _ = ctx.execute_sql("INSERT INTO \"r_orders\" VALUES (1, DATE '2026-01-10'), (2, DATE '2026-02-10')")?
+        let _ = ctx.execute_sql("INSERT INTO \"r_lines\" VALUES (101, 1), (202, 2)")?
+        let _ = provide { TierFailureHook.Noop } { archive_tier(ctx, tcfg, "2026-03-01")? }
+        // Re-running ensure_tiered_stores_created MUST preserve gen 1 view (not reset to 0!)
+        ensure_tiered_stores_created(ctx, tcfg)?
+        let vis = ctx.execute_query(QueryBuilder.from_table("r_orders_tiered").select([select_as(fn_count_all(), "c")]))?.collect_and_close()?
+        assert vis[0][0] is .Int64(2)
+
+        // Restore order #1 -> BOTH r_orders #1 AND r_lines #101 return to hot storage!
+        let _ = provide { TierFailureHook.Noop } { restore_archive_tier(ctx, tcfg, [.Int32(1)])? }
+        let hot_lines = ctx.execute_query(QueryBuilder.from_table("r_lines").select([select_expr(col("id"))]))?.collect_and_close()?
+        assert hot_lines.len() == 1
+        assert hot_lines[0][0] is .Int32(101)
+
+        // Tampered retention plan fingerprint is rejected
+        let ret = plan_archive_retention(ctx, tcfg, "2026-02-20")?
+        let tampered = ArchiveRetentionPlan { plan_fingerprint: "deadbeef", ..ret }
+        assert (try publish_archive_retention(ctx, tcfg, tampered)).is_err()
+
+        // 4. Encrypted DuckDB: redact_secret handles single quotes; strict version rejects "v1.4"
+        assert redact_secret("ERR 'a''b'", "a'b") == "ERR '[REDACTED]'"
+        let reg = KeyFingerprintRegistry.new()
+        defer reg.close()
+        let enc_bad = EncryptedDatabaseOptions.new(dir.join("e.duckdb")?, "e_alias").with_storage_compatibility_version("v1.4")
+        let r_bad = try { provide { StaticKeyVault("my-key") } {
+            open_encrypted_duckdb(ProviderOptions.in_memory(), enc_bad, ModelRegistry.new(), reg)?
+        } }
+        match move r_bad {
+            .Ok(c) => { c.close(); assert false },
+            .Err(e) => assert e.kind is .EncryptionKeyError,
+        }
+    }
+}

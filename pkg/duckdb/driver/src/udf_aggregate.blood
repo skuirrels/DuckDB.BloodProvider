@@ -48,6 +48,9 @@ pub fn agg_i64_update_cb(info: u64, input: u64, states_ptr: u64) {
         let _ = std.hot.try_with_box<AggI64Config, ()>(cfg_h) { cfg =>
             update_fp = cfg.update_fp
         }
+        if update_fp == 0 {
+            return
+        }
         let size = duckdb.sys.DuckDbApi.data_chunk_get_size(input)
         let in_vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(input, 0)
         let in_ptr = std.ffi.Ptr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(in_vec))
@@ -74,6 +77,9 @@ pub fn agg_i64_combine_cb(info: u64, source_ptr: u64, target_ptr: u64, count: u6
         let combine_fp: u64 = 0
         let _ = std.hot.try_with_box<AggI64Config, ()>(cfg_h) { cfg =>
             combine_fp = cfg.combine_fp
+        }
+        if combine_fp == 0 {
+            return
         }
         let sources = std.ffi.Ptr.from_raw<u64>(source_ptr)
         let targets = std.ffi.Ptr.from_raw<u64>(target_ptr)
@@ -122,6 +128,14 @@ pub fn Connection.register_aggregate_i64(
     update: std.ffi.CFn<fn(i64, i64) -> i64>,
     combine: std.ffi.CFn<fn(i64, i64) -> i64>,
 ) needs { duckdb.sys.DuckDbApi, UdfSymbols, std.Unsafe } fails { DuckDbError } {
+    let af = duckdb.sys.DuckDbApi.create_aggregate_function()
+    defer duckdb.sys.DuckDbApi.destroy_aggregate_function(mut af)
+
+    provide { std.mem.Arena } {
+        let cname = to_cstr(name)?
+        duckdb.sys.DuckDbApi.aggregate_function_set_name(af, cname)
+    }
+
     let cfg = AggI64Config {
         initial
         update_fp: std.ffi.CFn.raw(update)
@@ -130,14 +144,6 @@ pub fn Connection.register_aggregate_i64(
     let cfg_h = std.hot.try_box_new_shared(cfg) catch { _ => {
         fail DuckDbError.new(.Internal, "Failed to allocate aggregate UDF config")
     } }
-
-    let af = duckdb.sys.DuckDbApi.create_aggregate_function()
-    defer duckdb.sys.DuckDbApi.destroy_aggregate_function(mut af)
-
-    provide { std.mem.Arena } {
-        let cname = to_cstr(name)?
-        duckdb.sys.DuckDbApi.aggregate_function_set_name(af, cname)
-    }
 
     let param_lt = duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_BIGINT)
     defer duckdb.sys.DuckDbApi.destroy_logical_type(mut param_lt)

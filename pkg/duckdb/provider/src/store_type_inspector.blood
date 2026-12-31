@@ -40,6 +40,14 @@ pub fn inspect_store_type(raw_store_type: str) -> StoreTypeMappingInfo {
             if size_spec.is_empty() {
                 // Variable-length LIST (including nested T[][])
                 let inner_info = inspect_store_type(inner_raw)
+                if inner_info.support is .Unsupported {
+                    return StoreTypeMappingInfo {
+                        store_type: upper
+                        support: .Unsupported
+                        blood_type: .None
+                        element_type: .None
+                    }
+                }
                 if inner_info.support is .ScalarProperty {
                     if inner_info.blood_type is .Some(bt) {
                         // MAP inside LIST is not an ORM property (per TYPE-MAPPINGS.md)
@@ -61,9 +69,22 @@ pub fn inspect_store_type(raw_store_type: str) -> StoreTypeMappingInfo {
                     element_type: .None
                 }
             } else {
-                // Fixed-size T[N] array is RawReaderOnly
+                // Fixed-size T[N] array is RawReaderOnly only if N is a valid positive integer and T is valid
+                let inner_info = inspect_store_type(inner_raw)
+                let size_ok = match parse_u64_opt(size_spec) {
+                    .Some(n) => n > 0,
+                    .None => false,
+                }
+                if !size_ok || inner_info.support is .Unsupported {
+                    return StoreTypeMappingInfo {
+                        store_type: upper
+                        support: .Unsupported
+                        blood_type: .None
+                        element_type: .None
+                    }
+                }
                 return StoreTypeMappingInfo {
-                    store_type: upper
+                    store_type: "${inner_info.store_type}[${size_spec}]"
                     support: .RawReaderOnly
                     blood_type: .None
                     element_type: .None
@@ -72,10 +93,10 @@ pub fn inspect_store_type(raw_store_type: str) -> StoreTypeMappingInfo {
         }
     }
 
-    // 2. STRUCT(...) -> ComplexProperty
-    if upper == "STRUCT" || upper.starts_with("STRUCT(") {
+    // 2. STRUCT(...) -> ComplexProperty (preserve original field-name casing)
+    if upper == "STRUCT" || (upper.starts_with("STRUCT(") && upper.ends_with(")")) {
         return StoreTypeMappingInfo {
-            store_type: upper
+            store_type: trimmed.clone()
             support: .ComplexProperty
             blood_type: .None
             element_type: .None
@@ -88,6 +109,14 @@ pub fn inspect_store_type(raw_store_type: str) -> StoreTypeMappingInfo {
         if split_top_level_comma(inner) is .Some((k_raw, v_raw)) {
             let k_info = inspect_store_type(k_raw)
             let v_info = inspect_store_type(v_raw)
+            if k_info.support is .Unsupported || v_info.support is .Unsupported {
+                return StoreTypeMappingInfo {
+                    store_type: upper
+                    support: .Unsupported
+                    blood_type: .None
+                    element_type: .None
+                }
+            }
             if is_supported_map_scalar(k_info) && is_supported_map_scalar(v_info) {
                 match (k_info.blood_type, v_info.blood_type) {
                     (.Some(kbt), .Some(vbt)) => {
@@ -102,19 +131,33 @@ pub fn inspect_store_type(raw_store_type: str) -> StoreTypeMappingInfo {
                     _ => (),
                 }
             }
+            return StoreTypeMappingInfo {
+                store_type: upper
+                support: .RawReaderOnly
+                blood_type: .None
+                element_type: .None
+            }
         }
         return StoreTypeMappingInfo {
             store_type: upper
-            support: .RawReaderOnly
+            support: .Unsupported
             blood_type: .None
             element_type: .None
         }
     }
 
-    // 4. UNION(...), ENUM(...), HUGEINT, UHUGEINT, BIGNUM/VARINT, BIT, INTERVAL, VARIANT, GEOMETRY
-    if upper == "UNION" || upper.starts_with("UNION(")
-        || upper == "ENUM" || upper.starts_with("ENUM(")
-        || upper == "HUGEINT" || upper == "INT128"
+    // 4. UNION(...), ENUM(...) (preserve original casing), HUGEINT, UHUGEINT, BIGNUM/VARINT, BIT, INTERVAL, VARIANT, GEOMETRY
+    if upper == "UNION" || (upper.starts_with("UNION(") && upper.ends_with(")"))
+        || upper == "ENUM" || (upper.starts_with("ENUM(") && upper.ends_with(")"))
+    {
+        return StoreTypeMappingInfo {
+            store_type: trimmed.clone()
+            support: .RawReaderOnly
+            blood_type: .None
+            element_type: .None
+        }
+    }
+    if upper == "HUGEINT" || upper == "INT128"
         || upper == "UHUGEINT" || upper == "UINT128"
         || upper == "BIGNUM" || upper == "VARINT"
         || upper == "BIT" || upper == "BITSTRING"
@@ -130,51 +173,84 @@ pub fn inspect_store_type(raw_store_type: str) -> StoreTypeMappingInfo {
         }
     }
 
-    // 5. DECIMAL(p, s) / NUMERIC(p, s) / DEC(p, s)
+    // 5. DECIMAL(p, s) / NUMERIC(p, s) / DEC(p, s) with strict precision/scale validation (1 <= p <= 38, 0 <= s <= p)
     if upper == "DECIMAL" || upper == "NUMERIC" || upper == "DEC" {
         return scalar_info("DECIMAL(18,3)", "duckdb.driver.DecimalValue")
     }
     if (upper.starts_with("DECIMAL(") || upper.starts_with("NUMERIC(") || upper.starts_with("DEC(")) && upper.ends_with(")") {
         let lp_res = try upper.find("(")
         if lp_res is .Ok(lp) {
-            let sub = upper[lp..upper.len()].clone()
-            let facet = sub.replace(" ", "")
-            return scalar_info("DECIMAL${facet}", "duckdb.driver.DecimalValue")
+            let inside = upper[(lp + 1)..(upper.len() - 1)].trim()
+            if split_top_level_comma(inside) is .Some((p_raw, s_raw)) {
+                let p_ok = parse_u64_opt(p_raw.trim())
+                let s_ok = parse_u64_opt(s_raw.trim())
+                if p_ok is .Some(p) && s_ok is .Some(s) && p >= 1 && p <= 38 && s <= p {
+                    return scalar_info("DECIMAL(${p},${s})", "duckdb.driver.DecimalValue")
+                }
+            } else {
+                let p_ok = parse_u64_opt(inside)
+                if p_ok is .Some(p) && p >= 1 && p <= 38 {
+                    return scalar_info("DECIMAL(${p},0)", "duckdb.driver.DecimalValue")
+                }
+            }
+        }
+        return StoreTypeMappingInfo {
+            store_type: upper
+            support: .Unsupported
+            blood_type: .None
+            element_type: .None
         }
     }
 
-    // 6. VARCHAR(n) / CHAR(n) / CHARACTER VARYING
+    // 6. VARCHAR(n) / CHAR(n) / CHARACTER VARYING(n) / NVARCHAR(n)
     if upper == "VARCHAR" || upper == "TEXT" || upper == "STRING" || upper == "BPCHAR"
-        || upper == "CHAR" || upper == "CHARACTER" || upper == "CHARACTER VARYING"
-        || upper.starts_with("VARCHAR(") || upper.starts_with("CHAR(") || upper.starts_with("CHARACTER VARYING(")
+        || upper == "CHAR" || upper == "CHARACTER" || upper == "CHARACTER VARYING" || upper == "NVARCHAR"
     {
         return scalar_info("VARCHAR", "str")
+    }
+    if (upper.starts_with("VARCHAR(") || upper.starts_with("CHAR(") || upper.starts_with("CHARACTER(")
+        || upper.starts_with("CHARACTER VARYING(") || upper.starts_with("NVARCHAR(")) && upper.ends_with(")")
+    {
+        let lp_res = try upper.find("(")
+        if lp_res is .Ok(lp) {
+            let len_str = upper[(lp + 1)..(upper.len() - 1)].trim()
+            if parse_u64_opt(len_str).is_some() {
+                return scalar_info("VARCHAR", "str")
+            }
+        }
+        return StoreTypeMappingInfo {
+            store_type: upper
+            support: .Unsupported
+            blood_type: .None
+            element_type: .None
+        }
     }
 
     // 7. Canonical scalar aliases (preserving signedness)
     match upper {
         "BOOL" | "BOOLEAN" | "LOGICAL" => scalar_info("BOOLEAN", "bool"),
         "TINYINT" | "INT1" => scalar_info("TINYINT", "i8"),
-        "SMALLINT" | "INT2" | "SHORT" => scalar_info("SMALLINT", "i16"),
-        "INTEGER" | "INT4" | "INT" | "SIGNED" => scalar_info("INTEGER", "i32"),
-        "BIGINT" | "INT8" | "LONG" => scalar_info("BIGINT", "i64"),
+        "SMALLINT" | "INT2" | "INT16" | "SHORT" => scalar_info("SMALLINT", "i16"),
+        "INTEGER" | "INT4" | "INT32" | "INT" | "SIGNED" => scalar_info("INTEGER", "i32"),
+        "BIGINT" | "INT8" | "INT64" | "LONG" => scalar_info("BIGINT", "i64"),
         "UTINYINT" | "UINT8" => scalar_info("UTINYINT", "u8"),
         "USMALLINT" | "UINT16" => scalar_info("USMALLINT", "u16"),
         "UINTEGER" | "UINT32" => scalar_info("UINTEGER", "u32"),
         "UBIGINT" | "UINT64" => scalar_info("UBIGINT", "u64"),
-        "FLOAT" | "FLOAT4" | "REAL" => scalar_info("FLOAT", "f32"),
-        "DOUBLE" | "FLOAT8" => scalar_info("DOUBLE", "f64"),
+        "FLOAT" | "FLOAT4" | "FLOAT32" | "REAL" => scalar_info("FLOAT", "f32"),
+        "DOUBLE" | "DOUBLE PRECISION" | "FLOAT8" | "FLOAT64" => scalar_info("DOUBLE", "f64"),
         "BLOB" | "BYTEA" | "BINARY" | "VARBINARY" => scalar_info("BLOB", "Vec<u8>"),
         "UUID" | "GUID" => scalar_info("UUID", "duckdb.driver.Uuid"),
         "DATE" => scalar_info("DATE", "duckdb.driver.Date"),
-        "TIME" => scalar_info("TIME", "duckdb.driver.Time"),
+        "TIME" | "TIME WITHOUT TIME ZONE" => scalar_info("TIME", "duckdb.driver.Time"),
         "TIME_NS" => scalar_info("TIME_NS", "duckdb.driver.TimeNs"),
-        "TIMETZ" | "TIME WITH TIME ZONE" => scalar_info("TIMETZ", "duckdb.driver.TimeTz"),
-        "TIMESTAMP" | "DATETIME" => scalar_info("TIMESTAMP", "duckdb.driver.Timestamp"),
+        "TIMETZ" | "TIME_TZ" | "TIME WITH TIME ZONE" => scalar_info("TIMETZ", "duckdb.driver.TimeTz"),
+        "TIMESTAMP" | "TIMESTAMP WITHOUT TIME ZONE" | "DATETIME" => scalar_info("TIMESTAMP", "duckdb.driver.Timestamp"),
         "TIMESTAMP_S" => scalar_info("TIMESTAMP_S", "duckdb.driver.TimestampS"),
         "TIMESTAMP_MS" => scalar_info("TIMESTAMP_MS", "duckdb.driver.TimestampMs"),
         "TIMESTAMP_NS" => scalar_info("TIMESTAMP_NS", "duckdb.driver.TimestampNs"),
-        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => scalar_info("TIMESTAMPTZ", "duckdb.driver.TimestampTz"),
+        "TIMESTAMPTZ" | "TIMESTAMP_TZ" | "TIMESTAMP WITH TIME ZONE" => scalar_info("TIMESTAMPTZ", "duckdb.driver.TimestampTz"),
+        "TIMESTAMPTZ_NS" | "TIMESTAMP_TZ_NS" => scalar_info("TIMESTAMPTZ_NS", "duckdb.driver.TimestampTzNs"),
         "JSON" => scalar_info("JSON", "str"),
         _ => StoreTypeMappingInfo {
             store_type: upper
@@ -183,6 +259,11 @@ pub fn inspect_store_type(raw_store_type: str) -> StoreTypeMappingInfo {
             element_type: .None
         },
     }
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let v = std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
 }
 
 priv fn scalar_info(move store_type: str, move blood_type: str) -> StoreTypeMappingInfo {

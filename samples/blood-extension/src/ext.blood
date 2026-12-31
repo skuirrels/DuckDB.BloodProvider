@@ -15,9 +15,11 @@ priv shareable extern service ExtSym {
 }
 
 @export("blood_ext_init_c_api")
-pub fn blood_ext_init_c_api(info: u64, access: duckdb.sys.DuckDbExtensionAccess) -> bool {
+pub fn blood_ext_init_c_api(info: u64, access_ptr: u64) -> bool {
     provide { std.Unsafe, duckdb.driver.DuckDbRuntime, ExtSym } {
-        let ctx = duckdb.driver.ExtensionContext.new(info, access)
+        let .Some(ctx) = duckdb.driver.ExtensionContext.from_raw(info, access_ptr) else {
+            return false
+        }
         let conn = ctx.open_host_connection() catch { e => {
             ctx.set_error("blood_ext: ${e.message}")
             return false

@@ -133,7 +133,12 @@ pub fn Geometry.is_empty(g: Geometry) -> bool {
     }
 }
 
+pub const MAX_NESTING_DEPTH: u32 = 64
+
 pub fn Geometry.equals(a: Geometry, b: Geometry) -> bool {
+    if a.is_empty() && b.is_empty() {
+        return a.kind() == b.kind()
+    }
     match (a, b) {
         (.Empty(ka), .Empty(kb)) => ka == kb,
         (.Point(ca), .Point(cb)) => ca.equals(cb),
@@ -269,6 +274,24 @@ priv fn kind_wkt_name(k: GeometryKind) -> str {
     }
 }
 
+priv fn scan_lines_dims(lines: [Vec<Coord>]) -> (bool, bool) {
+    for l in lines {
+        if !l.is_empty() {
+            return coord_dims(l[0])
+        }
+    }
+    (false, false)
+}
+
+priv fn scan_polys_dims(polys: [PolygonRings]) -> (bool, bool) {
+    for p in polys {
+        if !p.exterior.is_empty() {
+            return coord_dims(p.exterior[0])
+        }
+    }
+    (false, false)
+}
+
 priv fn write_wkt_geom(mut buf: std.bytes.Bytes, g: Geometry) {
     match g {
         .Empty(k) => {
@@ -327,13 +350,17 @@ priv fn write_wkt_geom(mut buf: std.bytes.Bytes, g: Geometry) {
                 buf.push_str("MULTILINESTRING EMPTY")
                 return
             }
-            let (hz, hm) = if !lines[0].is_empty() { coord_dims(lines[0][0]) } else { (false, false) }
+            let (hz, hm) = scan_lines_dims(lines.view_of())
             buf.push_str("MULTILINESTRING")
             buf.push_str(dims_suffix(hz, hm))
             buf.push_str(" (")
             for i in 0..lines.len() {
                 if i > 0 { buf.push_str(", ") }
-                write_coord_seq(mut buf, lines[i].view_of())
+                if lines[i].is_empty() {
+                    buf.push_str("EMPTY")
+                } else {
+                    write_coord_seq(mut buf, lines[i].view_of())
+                }
             }
             buf.push_str(")")
         },
@@ -342,13 +369,17 @@ priv fn write_wkt_geom(mut buf: std.bytes.Bytes, g: Geometry) {
                 buf.push_str("MULTIPOLYGON EMPTY")
                 return
             }
-            let (hz, hm) = if !polys[0].exterior.is_empty() { coord_dims(polys[0].exterior[0]) } else { (false, false) }
+            let (hz, hm) = scan_polys_dims(polys.view_of())
             buf.push_str("MULTIPOLYGON")
             buf.push_str(dims_suffix(hz, hm))
             buf.push_str(" (")
             for i in 0..polys.len() {
                 if i > 0 { buf.push_str(", ") }
-                write_poly_body(mut buf, polys[i])
+                if polys[i].exterior.is_empty() {
+                    buf.push_str("EMPTY")
+                } else {
+                    write_poly_body(mut buf, polys[i])
+                }
             }
             buf.push_str(")")
         },
@@ -391,10 +422,13 @@ pub fn parse_ewkt(input: str) -> SridGeometry fails { SpatialError } {
         let v = std.num.parse_i64(srid_str) catch { std.Malformed { .. } | std.Overflow { .. } => {
             fail SpatialError.new("Invalid SRID '${srid_str}' in EWKT")
         } }
+        if v < -2147483648 || v > 2147483647 {
+            fail SpatialError.new("SRID '${srid_str}' out of 32-bit signed integer range")
+        }
         srid = .Some(v.to_i32())
         p.pos = p.pos + 1 // skip ';'
     }
-    let geom = p.parse_geom()?
+    let geom = p.parse_geom(0)?
     p.skip_ws()
     if p.pos != p.src.len() {
         fail SpatialError.new("Unexpected trailing characters in WKT at offset ${p.pos}")
@@ -417,11 +451,36 @@ priv fn WktParser.skip_ws(mut p: WktParser) {
     }
 }
 
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+// Byte-level ASCII case-insensitive prefix match (never slices mid-UTF-8 codepoint).
 priv fn WktParser.starts_with_ci(p: WktParser, kw: str) -> bool {
     if p.pos + kw.len() > p.src.len() {
         return false
     }
-    std.text.eq_ignore_ascii_case(p.src[p.pos..(p.pos + kw.len())], kw)
+    for i in 0..kw.len() {
+        let a = p.src.byte(p.pos + i)
+        let b = kw.byte(i)
+        let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn WktParser.starts_with_keyword_ci(p: WktParser, kw: str) -> bool {
+    if !p.starts_with_ci(kw) {
+        return false
+    }
+    let next_idx = p.pos + kw.len()
+    if next_idx < p.src.len() && is_ascii_alnum_byte(p.src.byte(next_idx)) {
+        return false
+    }
+    true
 }
 
 priv fn WktParser.peek_byte(p: WktParser) -> Option<u8> {
@@ -473,9 +532,13 @@ priv fn WktParser.read_f64(mut p: WktParser) -> f64 fails { SpatialError } {
         fail SpatialError.new("Expected number in WKT at offset ${start}")
     }
     let slice = p.src[start..p.pos]
-    std.num.parse_f64(slice) catch { std.Malformed { .. } => {
+    let val = std.num.parse_f64(slice) catch { std.Malformed { .. } => {
         fail SpatialError.new("Invalid floating-point coordinate '${slice}' in WKT")
     } }
+    if val != val || val == 1.0 / 0.0 || val == -1.0 / 0.0 {
+        fail SpatialError.new("Non-finite coordinate '${slice}' in WKT")
+    }
+    val
 }
 
 priv fn WktParser.parse_coord(mut p: WktParser, has_z: bool, has_m: bool) -> Coord fails { SpatialError } {
@@ -541,22 +604,29 @@ priv fn WktParser.parse_poly_body(mut p: WktParser, has_z: bool, has_m: bool) ->
     PolygonRings { exterior: move ext, interiors: move holes }
 }
 
-priv fn WktParser.parse_geom(mut p: WktParser) -> Geometry fails { SpatialError } {
+priv fn WktParser.parse_geom(mut p: WktParser, depth: u32) -> Geometry fails { SpatialError } {
+    if depth > MAX_NESTING_DEPTH {
+        fail SpatialError.new("WKT geometry nesting exceeds maximum depth (${MAX_NESTING_DEPTH})")
+    }
     let tag = p.read_word()
     let has_z = false
     let has_m = false
+    let has_glued_mod = false
     let base_tag = tag.clone()
 
     // Support glued suffixes (POINTZ, POINTM, POINTZM) as well as spaced (POINT Z, POINT ZM)
     if base_tag.ends_with("zm") && base_tag.len() > 2 {
         has_z = true
         has_m = true
+        has_glued_mod = true
         base_tag = base_tag[0..(base_tag.len() - 2)].clone()
     } else if base_tag.ends_with("z") && base_tag.len() > 1 {
         has_z = true
+        has_glued_mod = true
         base_tag = base_tag[0..(base_tag.len() - 1)].clone()
     } else if base_tag.ends_with("m") && base_tag.len() > 1 {
         has_m = true
+        has_glued_mod = true
         base_tag = base_tag[0..(base_tag.len() - 1)].clone()
     }
 
@@ -571,22 +641,24 @@ priv fn WktParser.parse_geom(mut p: WktParser) -> Geometry fails { SpatialError 
         _ => fail SpatialError.new("Unknown WKT geometry type '${tag}'"),
     }
 
-    // Optional spaced dimension modifier Z / M / ZM
+    // Optional spaced dimension modifier Z / M / ZM (only if no glued suffix, with word boundary)
     p.skip_ws()
-    if p.starts_with_ci("ZM") {
-        has_z = true
-        has_m = true
-        p.pos = p.pos + 2
-    } else if p.starts_with_ci("Z") {
-        has_z = true
-        p.pos = p.pos + 1
-    } else if p.starts_with_ci("M") && !p.starts_with_ci("EMPTY") {
-        has_m = true
-        p.pos = p.pos + 1
+    if !has_glued_mod {
+        if p.starts_with_keyword_ci("ZM") {
+            has_z = true
+            has_m = true
+            p.pos = p.pos + 2
+        } else if p.starts_with_keyword_ci("Z") {
+            has_z = true
+            p.pos = p.pos + 1
+        } else if p.starts_with_keyword_ci("M") {
+            has_m = true
+            p.pos = p.pos + 1
+        }
     }
 
     p.skip_ws()
-    if p.starts_with_ci("EMPTY") {
+    if p.starts_with_keyword_ci("EMPTY") {
         p.pos = p.pos + 5
         return Geometry.Empty(kind)
     }
@@ -605,7 +677,9 @@ priv fn WktParser.parse_geom(mut p: WktParser) -> Geometry fails { SpatialError 
             let pts: Vec<Coord> = []
             loop {
                 p.skip_ws()
-                if p.peek_byte() == .Some(40u8) {
+                if p.starts_with_keyword_ci("EMPTY") {
+                    p.pos = p.pos + 5
+                } else if p.peek_byte() == .Some(40u8) {
                     p.pos = p.pos + 1
                     pts.push(p.parse_coord(has_z, has_m)?)
                     p.expect_byte(41u8)?
@@ -626,7 +700,13 @@ priv fn WktParser.parse_geom(mut p: WktParser) -> Geometry fails { SpatialError 
             p.expect_byte(40u8)?
             let lines: Vec<Vec<Coord>> = []
             loop {
-                lines.push(p.parse_coord_seq(has_z, has_m)?)
+                p.skip_ws()
+                if p.starts_with_keyword_ci("EMPTY") {
+                    p.pos = p.pos + 5
+                    lines.push([])
+                } else {
+                    lines.push(p.parse_coord_seq(has_z, has_m)?)
+                }
                 p.skip_ws()
                 if p.peek_byte() == .Some(44u8) {
                     p.pos = p.pos + 1
@@ -641,7 +721,13 @@ priv fn WktParser.parse_geom(mut p: WktParser) -> Geometry fails { SpatialError 
             p.expect_byte(40u8)?
             let polys: Vec<PolygonRings> = []
             loop {
-                polys.push(p.parse_poly_body(has_z, has_m)?)
+                p.skip_ws()
+                if p.starts_with_keyword_ci("EMPTY") {
+                    p.pos = p.pos + 5
+                    polys.push(PolygonRings.new([]))
+                } else {
+                    polys.push(p.parse_poly_body(has_z, has_m)?)
+                }
                 p.skip_ws()
                 if p.peek_byte() == .Some(44u8) {
                     p.pos = p.pos + 1
@@ -656,7 +742,7 @@ priv fn WktParser.parse_geom(mut p: WktParser) -> Geometry fails { SpatialError 
             p.expect_byte(40u8)?
             let geoms: Vec<Geometry> = []
             loop {
-                geoms.push(p.parse_geom()?)
+                geoms.push(p.parse_geom(depth + 1)?)
                 p.skip_ws()
                 if p.peek_byte() == .Some(44u8) {
                     p.pos = p.pos + 1
@@ -767,7 +853,7 @@ priv fn write_wkb_geom(mut buf: std.bytes.Bytes, g: Geometry) {
             }
         },
         .MultiLineString(lines) => {
-            let (hz, hm) = if !lines.is_empty() && !lines[0].is_empty() { coord_dims(lines[0][0]) } else { (false, false) }
+            let (hz, hm) = scan_lines_dims(lines.view_of())
             buf.push_u32_le(wkb_type_code(5u32, hz, hm))
             buf.push_u32_le(lines.len().to_u32())
             for l in lines {
@@ -775,7 +861,7 @@ priv fn write_wkb_geom(mut buf: std.bytes.Bytes, g: Geometry) {
             }
         },
         .MultiPolygon(polys) => {
-            let (hz, hm) = if !polys.is_empty() && !polys[0].exterior.is_empty() { coord_dims(polys[0].exterior[0]) } else { (false, false) }
+            let (hz, hm) = scan_polys_dims(polys.view_of())
             buf.push_u32_le(wkb_type_code(6u32, hz, hm))
             buf.push_u32_le(polys.len().to_u32())
             for p in polys {
@@ -803,7 +889,20 @@ pub fn parse_wkb(bytes: [u8]) -> Geometry fails { SpatialError } {
 
 pub fn parse_ewkb(bytes: [u8]) -> SridGeometry fails { SpatialError } {
     let r = WkbReader { data: bytes.to_vec(), pos: 0 }
-    r.read_geom()?
+    let sg = r.read_geom(0)?
+    if r.pos != r.data.len() {
+        fail SpatialError.new("Unexpected trailing bytes in WKB payload at offset ${r.pos}")
+    }
+    sg
+}
+
+priv fn checked_wkb_cap(r: WkbReader, count: u64, min_item_bytes: u64) -> u64 fails { SpatialError } {
+    let rem = r.data.len() - r.pos
+    let max_possible = rem / min_item_bytes
+    if count > max_possible {
+        fail SpatialError.new("WKB element count ${count} exceeds remaining payload bytes (${rem})")
+    }
+    if count > 4096u64 { 4096u64 } else { count }
 }
 
 priv fn WkbReader.read_u8(mut r: WkbReader) -> u8 fails { SpatialError } {
@@ -857,7 +956,10 @@ priv fn WkbReader.read_coord(mut r: WkbReader, little: bool, has_z: bool, has_m:
     Coord { x, y, z, m }
 }
 
-priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialError } {
+priv fn WkbReader.read_geom(mut r: WkbReader, depth: u32) -> SridGeometry fails { SpatialError } {
+    if depth > MAX_NESTING_DEPTH {
+        fail SpatialError.new("WKB geometry nesting exceeds maximum depth (${MAX_NESTING_DEPTH})")
+    }
     let order = r.read_u8()?
     let little = match order {
         1u8 => true,
@@ -865,6 +967,11 @@ priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialErr
         _ => fail SpatialError.new("Invalid WKB byte order flag ${order}"),
     }
     let raw_type = r.read_u32(little)?
+
+    // Reject unknown/unsupported high flag bit 0x10000000
+    if (raw_type & 0x10000000u32) != 0 {
+        fail SpatialError.new("Unsupported WKB flag bits in type code ${raw_type}")
+    }
 
     // Support both EWKB high-bit flags (0x80000000=Z, 0x40000000=M, 0x20000000=SRID) and ISO +1000/+2000/+3000
     let has_z = (raw_type & 0x80000000u32) != 0
@@ -880,9 +987,14 @@ priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialErr
 
     let iso_band = masked / 1000u32
     let base_type = masked % 1000u32
+    if iso_band > 3u32 {
+        fail SpatialError.new("Invalid ISO WKB dimension band in type code ${raw_type}")
+    }
     if iso_band == 1u32 { has_z = true }
     if iso_band == 2u32 { has_m = true }
     if iso_band == 3u32 { has_z = true; has_m = true }
+
+    let coord_bytes: u64 = (2u64 + (if has_z { 1u64 } else { 0u64 }) + (if has_m { 1u64 } else { 0u64 })) * 8u64
 
     let geom = match base_type {
         1u32 => {
@@ -890,6 +1002,8 @@ priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialErr
             // NaN coordinates represent POINT EMPTY in ISO WKB
             if c.x != c.x && c.y != c.y {
                 Geometry.Empty(.Point)
+            } else if c.x != c.x || c.y != c.y || c.x == 1.0 / 0.0 || c.x == -1.0 / 0.0 || c.y == 1.0 / 0.0 || c.y == -1.0 / 0.0 {
+                fail SpatialError.new("Invalid non-finite coordinate in WKB Point")
             } else {
                 Geometry.Point(c)
             }
@@ -899,7 +1013,8 @@ priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialErr
             if n == 0 {
                 Geometry.Empty(.LineString)
             } else {
-                let pts = Vec.with_capacity<Coord>(n)
+                let cap = checked_wkb_cap(r, n, coord_bytes)?
+                let pts = Vec.with_capacity<Coord>(cap)
                 for _ in 0..n {
                     pts.push(r.read_coord(little, has_z, has_m)?)
                 }
@@ -911,13 +1026,17 @@ priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialErr
             if nrings == 0 {
                 Geometry.Empty(.Polygon)
             } else {
+                let _ = checked_wkb_cap(r, nrings, 4u64)?
                 let ext_n = r.read_u32(little)?.to_u64()
-                let ext = Vec.with_capacity<Coord>(ext_n)
+                let ext_cap = checked_wkb_cap(r, ext_n, coord_bytes)?
+                let ext = Vec.with_capacity<Coord>(ext_cap)
                 for _ in 0..ext_n { ext.push(r.read_coord(little, has_z, has_m)?) }
-                let holes = Vec.with_capacity<Vec<Coord>>(nrings - 1)
+                let hole_cap = checked_wkb_cap(r, nrings - 1, 4u64)?
+                let holes = Vec.with_capacity<Vec<Coord>>(hole_cap)
                 for _ in 1..nrings {
                     let hn = r.read_u32(little)?.to_u64()
-                    let ring = Vec.with_capacity<Coord>(hn)
+                    let hcap = checked_wkb_cap(r, hn, coord_bytes)?
+                    let ring = Vec.with_capacity<Coord>(hcap)
                     for _ in 0..hn { ring.push(r.read_coord(little, has_z, has_m)?) }
                     holes.push(move ring)
                 }
@@ -929,13 +1048,14 @@ priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialErr
             if n == 0 {
                 Geometry.Empty(.MultiPoint)
             } else {
-                let pts = Vec.with_capacity<Coord>(n)
+                let cap = checked_wkb_cap(r, n, 5u64 + coord_bytes)?
+                let pts = Vec.with_capacity<Coord>(cap)
                 for _ in 0..n {
-                    let sub = r.read_geom()?.geom
-                    if sub is .Point(c) {
-                        pts.push(c)
-                    } else {
-                        fail SpatialError.new("Expected Point inside WKB MultiPoint")
+                    let sub_sg = r.read_geom(depth + 1)?
+                    match sub_sg.geom {
+                        .Point(c) => pts.push(c),
+                        .Empty(.Point) => (),
+                        _ => fail SpatialError.new("Expected Point inside WKB MultiPoint"),
                     }
                 }
                 Geometry.MultiPoint(move pts)
@@ -946,13 +1066,14 @@ priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialErr
             if n == 0 {
                 Geometry.Empty(.MultiLineString)
             } else {
-                let lines = Vec.with_capacity<Vec<Coord>>(n)
+                let cap = checked_wkb_cap(r, n, 9u64)?
+                let lines = Vec.with_capacity<Vec<Coord>>(cap)
                 for _ in 0..n {
-                    let sub = r.read_geom()?.geom
-                    if sub is .LineString(ls) {
-                        lines.push(move ls)
-                    } else {
-                        fail SpatialError.new("Expected LineString inside WKB MultiLineString")
+                    let sub_sg = r.read_geom(depth + 1)?
+                    match sub_sg.geom {
+                        .LineString(ls) => lines.push(ls.clone()),
+                        .Empty(.LineString) => lines.push([]),
+                        _ => fail SpatialError.new("Expected LineString inside WKB MultiLineString"),
                     }
                 }
                 Geometry.MultiLineString(move lines)
@@ -963,13 +1084,14 @@ priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialErr
             if n == 0 {
                 Geometry.Empty(.MultiPolygon)
             } else {
-                let polys = Vec.with_capacity<PolygonRings>(n)
+                let cap = checked_wkb_cap(r, n, 9u64)?
+                let polys = Vec.with_capacity<PolygonRings>(cap)
                 for _ in 0..n {
-                    let sub = r.read_geom()?.geom
-                    if sub is .Polygon(p) {
-                        polys.push(move p)
-                    } else {
-                        fail SpatialError.new("Expected Polygon inside WKB MultiPolygon")
+                    let sub_sg = r.read_geom(depth + 1)?
+                    match sub_sg.geom {
+                        .Polygon(p) => polys.push(p.clone()),
+                        .Empty(.Polygon) => polys.push(PolygonRings.new([])),
+                        _ => fail SpatialError.new("Expected Polygon inside WKB MultiPolygon"),
                     }
                 }
                 Geometry.MultiPolygon(move polys)
@@ -980,9 +1102,10 @@ priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialErr
             if n == 0 {
                 Geometry.Empty(.GeometryCollection)
             } else {
-                let gs = Vec.with_capacity<Geometry>(n)
+                let cap = checked_wkb_cap(r, n, 9u64)?
+                let gs = Vec.with_capacity<Geometry>(cap)
                 for _ in 0..n {
-                    let sub = r.read_geom()?
+                    let sub = r.read_geom(depth + 1)?
                     gs.push(move sub.geom)
                 }
                 Geometry.GeometryCollection(move gs)

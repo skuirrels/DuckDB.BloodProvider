@@ -27,9 +27,54 @@ pub fn InstanceCache.close(move cache: InstanceCache) needs { duckdb.sys.DuckDbA
     }
 }
 
+// Reference-counted wrapper for duckdb_database so duplicated/child Connections
+// never outlive and UAF their parent database handle regardless of close order.
+@derive(Copy)
+struct SharedDbHandle {
+    raw: u64
+    refs: u64
+}
+
+priv fn release_shared_db(move opt: Option<std.sync.Shared<std.sync.Mutex<SharedDbHandle>>>) needs { duckdb.sys.DuckDbApi } {
+    match move opt {
+        .Some(shared) => {
+            let to_close: u64 = std.sync.Shared.with_mutex(shared) { mut st =>
+                if st.refs > 1 {
+                    st.refs = st.refs - 1
+                    0u64
+                } else {
+                    st.refs = 0
+                    let h = st.raw
+                    st.raw = 0
+                    h
+                }
+            }
+            std.sync.Shared.release_mutex(move shared)
+            if to_close != 0 {
+                let h = to_close
+                duckdb.sys.DuckDbApi.close(mut h)
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn retain_shared_db(opt: Option<std.sync.Shared<std.sync.Mutex<SharedDbHandle>>>) -> Option<std.sync.Shared<std.sync.Mutex<SharedDbHandle>>> {
+    match opt {
+        .Some(shared) => {
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                st.refs = st.refs + 1
+            }
+            .Some(shared.share())
+        },
+        .None => .None,
+    }
+}
+
 // Linear owned handle to a duckdb_database instance.
 pub linear struct Database {
     priv raw: u64
+    priv owner: Option<std.sync.Shared<std.sync.Mutex<SharedDbHandle>>>
 }
 
 pub fn Database.open_in_memory() -> Database needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
@@ -77,10 +122,14 @@ pub fn Database.open_with_connection_string(cs: ConnectionString) -> Database ne
     if err_ptr != 0 {
         duckdb.sys.DuckDbApi.free(err_ptr)
     }
-    Database { raw: db }
+    let owner = std.sync.Shared.new_mutex(SharedDbHandle { raw: db, refs: 1 })
+    Database { raw: db, owner: .Some(move owner) }
 }
 
 pub fn Database.open_cached(cache: InstanceCache, cs: ConnectionString) -> Database needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    if !cs.is_shared_cache() {
+        return Database.open_with_connection_string(cs)?
+    }
     let cfg: u64 = 0
     if duckdb.sys.DuckDbApi.create_config(mut cfg) != duckdb.sys.DUCKDB_SUCCESS {
         fail DuckDbError.new(.Connection, "Failed to create DuckDB config")
@@ -116,7 +165,8 @@ pub fn Database.open_cached(cache: InstanceCache, cs: ConnectionString) -> Datab
     if err_ptr != 0 {
         duckdb.sys.DuckDbApi.free(err_ptr)
     }
-    Database { raw: db }
+    let owner = std.sync.Shared.new_mutex(SharedDbHandle { raw: db, refs: 1 })
+    Database { raw: db, owner: .Some(move owner) }
 }
 
 pub fn Database.connect(db: Database) -> Connection needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
@@ -124,7 +174,7 @@ pub fn Database.connect(db: Database) -> Connection needs { duckdb.sys.DuckDbApi
     if duckdb.sys.DuckDbApi.connect(db.raw, mut conn) != duckdb.sys.DUCKDB_SUCCESS {
         fail DuckDbError.new(.Connection, "Failed to connect to DuckDB database")
     }
-    Connection { raw: conn, owned_db: 0, parent_db: db.raw }
+    Connection { raw: conn, parent_db: db.raw, owner: retain_shared_db(db.owner) }
 }
 
 pub fn Database.raw_handle(db: Database) -> u64 {
@@ -132,19 +182,16 @@ pub fn Database.raw_handle(db: Database) -> u64 {
 }
 
 pub fn Database.close(move db: Database) needs { duckdb.sys.DuckDbApi } {
-    let Database { raw: h } = move db
-    if h != 0 {
-        duckdb.sys.DuckDbApi.close(mut h)
-    }
+    let Database { owner, .. } = move db
+    release_shared_db(move owner)
 }
 
 // Linear owned handle to a duckdb_connection.
-// If opened via Connection.open / open_in_memory, owns its underlying duckdb_database
-// and closes both on Connection.close(move conn).
+// Shares refcounted ownership of its underlying duckdb_database with any duplicates.
 pub linear struct Connection {
     priv raw: u64
-    priv owned_db: u64
     priv parent_db: u64
+    priv owner: Option<std.sync.Shared<std.sync.Mutex<SharedDbHandle>>>
 }
 
 pub fn Connection.open_in_memory() -> Connection needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
@@ -164,9 +211,8 @@ pub fn Connection.open_with_connection_string(cs: ConnectionString) -> Connectio
         db.close()
         fail DuckDbError.new(.Connection, "Failed to open connection to DuckDB database")
     }
-    // Transfer ownership of db_raw into Connection without closing db
-    let Database { raw: transferred } = move db
-    Connection { raw: conn, owned_db: transferred, parent_db: transferred }
+    let Database { raw: transferred, owner } = move db
+    Connection { raw: conn, parent_db: transferred, owner: move owner }
 }
 
 pub fn Connection.open_cached(cache: InstanceCache, conn_str: str) -> Connection needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
@@ -178,12 +224,12 @@ pub fn Connection.open_cached(cache: InstanceCache, conn_str: str) -> Connection
         db.close()
         fail DuckDbError.new(.Connection, "Failed to connect to cached DuckDB database")
     }
-    let Database { raw: transferred } = move db
-    Connection { raw: conn, owned_db: transferred, parent_db: transferred }
+    let Database { raw: transferred, owner } = move db
+    Connection { raw: conn, parent_db: transferred, owner: move owner }
 }
 
 // Opens a second connection against the same underlying duckdb_database instance.
-// The duplicated connection does NOT close the database handle when closed.
+// Retains refcounted database ownership so closing the original Connection first is safe.
 pub fn Connection.duplicate(conn: Connection) -> Connection needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
     if conn.parent_db == 0 {
         fail DuckDbError.new(.InvalidState, "Cannot duplicate connection without parent database")
@@ -192,7 +238,7 @@ pub fn Connection.duplicate(conn: Connection) -> Connection needs { duckdb.sys.D
     if duckdb.sys.DuckDbApi.connect(conn.parent_db, mut new_conn) != duckdb.sys.DUCKDB_SUCCESS {
         fail DuckDbError.new(.Connection, "Failed to duplicate DuckDB connection")
     }
-    Connection { raw: new_conn, owned_db: 0, parent_db: conn.parent_db }
+    Connection { raw: new_conn, parent_db: conn.parent_db, owner: retain_shared_db(conn.owner) }
 }
 
 pub fn Connection.raw_handle(conn: Connection) -> u64 {
@@ -200,7 +246,7 @@ pub fn Connection.raw_handle(conn: Connection) -> u64 {
 }
 
 pub fn Connection.from_raw_borrowed(raw: u64, parent_db: u64) -> Connection {
-    Connection { raw, owned_db: 0, parent_db }
+    Connection { raw, parent_db, owner: .None }
 }
 
 pub fn Connection.interrupt(conn: Connection) needs { duckdb.sys.DuckDbApi } {
@@ -262,15 +308,24 @@ pub fn Connection.create_appender_ext(
     Appender.create_ext_raw(conn.raw, catalog, schema, table)?
 }
 
-// Scoped RAII-style appender helper: guarantees flush+close on exit (existing errors win during unwind).
+// Scoped RAII-style appender helper: flushes & closes on success, clears & discards buffered rows on error.
 pub fn Connection.with_appender<R>(
     conn: Connection,
     table: str,
     f: (mut Appender) -> R fails E,
 ) -> R needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError, E } {
     let app = conn.create_appender(table)?
-    defer app.close()?
-    f(mut app)?
+    let ok = false
+    defer {
+        if ok {
+            app.close()?
+        } else {
+            app.abort()
+        }
+    }
+    let val = f(mut app)?
+    ok = true
+    val
 }
 
 pub fn Connection.with_appender_ext<R>(
@@ -281,8 +336,17 @@ pub fn Connection.with_appender_ext<R>(
     f: (mut Appender) -> R fails E,
 ) -> R needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError, E } {
     let app = conn.create_appender_ext(catalog, schema, table)?
-    defer app.close()?
-    f(mut app)?
+    let ok = false
+    defer {
+        if ok {
+            app.close()?
+        } else {
+            app.abort()
+        }
+    }
+    let val = f(mut app)?
+    ok = true
+    val
 }
 
 pub fn Connection.begin_transaction(move conn: Connection) -> Transaction needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
@@ -290,13 +354,11 @@ pub fn Connection.begin_transaction(move conn: Connection) -> Transaction needs 
 }
 
 pub fn Connection.close(move conn: Connection) needs { duckdb.sys.DuckDbApi } {
-    let Connection { raw: c, owned_db: d, .. } = move conn
+    let Connection { raw: c, owner, .. } = move conn
     if c != 0 {
         duckdb.sys.DuckDbApi.disconnect(mut c)
     }
-    if d != 0 {
-        duckdb.sys.DuckDbApi.close(mut d)
-    }
+    release_shared_db(move owner)
 }
 
 // --- Internal helpers shared across driver modules ---

@@ -4,10 +4,10 @@ namespace duckdb.driver
 // Enables authoring native loadable DuckDB C-ABI extensions directly in Blood
 // compiled with `blood build <pkg> --emit cdylib -o my_ext.duckdb_extension`.
 //
-// In a DuckDB C extension entrypoint:
+// In a DuckDB C extension entrypoint (matches duckdb_extension.h: `bool ext_init_c_api(info, struct duckdb_extension_access *access)`):
 //   @export("my_ext_init_c_api")
-//   pub fn my_ext_init_c_api(info: u64, access: duckdb.sys.DuckDbExtensionAccess) -> bool { ... }
-// `ExtensionContext` wraps `info` + `access` safely for reporting errors, fetching the
+//   pub fn my_ext_init_c_api(info: u64, access_ptr: u64) -> bool { ... }
+// `ExtensionContext` wraps `info` + `*access` safely for reporting errors, fetching the
 // host `duckdb_database`, and connecting to register Blood Scalar/Table/Aggregate UDFs.
 
 pub const DUCKDB_C_API_VERSION: str = "v1.2.0"
@@ -20,6 +20,15 @@ pub struct ExtensionContext {
 
 pub fn ExtensionContext.new(info: u64, access: duckdb.sys.DuckDbExtensionAccess) -> ExtensionContext {
     ExtensionContext { info, access }
+}
+
+// Safely dereference the C `struct duckdb_extension_access *` passed by DuckDB's extension loader.
+pub fn ExtensionContext.from_raw(info: u64, access_ptr: u64) -> Option<ExtensionContext> needs { std.Unsafe } {
+    if info == 0 || access_ptr == 0 {
+        return .None
+    }
+    let access = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbExtensionAccess>(access_ptr).read()
+    .Some(ExtensionContext { info, access })
 }
 
 pub fn ExtensionContext.set_error(ctx: ExtensionContext, msg: str) needs { duckdb.sys.IndirectApi, std.Unsafe } {

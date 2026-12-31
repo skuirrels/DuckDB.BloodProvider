@@ -74,6 +74,20 @@ pub fn QueryResult.is_streaming(qr: QueryResult) -> bool {
     qr.is_streaming
 }
 
+// Fallible streaming-safe row advance: checks DuckDB runtime errors when a chunk returns NULL.
+pub fn QueryResult.try_next_row(mut qr: QueryResult) -> bool needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    if qr.next_row() {
+        return true
+    }
+    let err_ptr = duckdb.sys.DuckDbApi.result_error(mut qr.raw)
+    if err_ptr != 0 {
+        let code = duckdb.sys.DuckDbApi.result_error_type(mut qr.raw)
+        let msg = duckdb.sys.read_cstr_lossy(err_ptr)
+        fail DuckDbError.from_native(code, move msg)
+    }
+    false
+}
+
 // Advance cursor to the next row, lazily fetching the next columnar DataChunk when needed.
 pub fn QueryResult.next_row(mut qr: QueryResult) -> bool needs { duckdb.sys.DuckDbApi } {
     if qr.exhausted {
@@ -309,6 +323,10 @@ priv fn read_vector_value(vec: u64, lt: LogicalType, row_idx: u64) -> DuckDbValu
         .Union(members) => {
             // DuckDB UNION child 0 is a UTINYINT tag; child (tag + 1) is the active member
             let tag_vec = duckdb.sys.DuckDbApi.struct_vector_get_child(vec, 0)
+            let tag_val = duckdb.sys.DuckDbApi.vector_get_validity(tag_vec)
+            if !duckdb.sys.validity_is_valid(tag_val, row_idx) {
+                return .Null
+            }
             let tag_data = duckdb.sys.DuckDbApi.vector_get_data(tag_vec)
             let tag_idx = std.ffi.Ptr.from_raw<u8>(tag_data).read_at(row_idx).to_u64()
             if tag_idx >= members.len() {
@@ -378,9 +396,20 @@ priv fn read_primitive_vector(data_ptr: u64, id: LogicalTypeId, row_idx: u64) ->
             .Bit(BitString { bytes: duckdb.sys.read_string_t_bytes(st) })
         },
         .Bignum => {
+            // DuckDB BIGNUM encodes a 3-byte header: bit 7 of byte 0 == 0 means negative,
+            // and negative payloads have all magnitude bytes bitwise-inverted (~b).
             let st = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbStringT>(data_ptr).read_at(row_idx)
-            let bytes = duckdb.sys.read_string_t_bytes(st)
-            .Bignum(Bignum { bytes: move bytes, is_negative: false })
+            let raw = duckdb.sys.read_string_t_bytes(st)
+            if raw.len() < 4 {
+                fail DuckDbError.new(.DataCorruption, "Invalid BIGNUM payload length ${raw.len()}")
+            }
+            let is_negative = (raw[0] & 0x80u8) == 0u8
+            let mag = Vec.with_capacity<u8>(raw.len() - 3)
+            for i in 3..raw.len() {
+                let b = if is_negative { raw[i] ^ 0xFFu8 } else { raw[i] }
+                mag.push(b)
+            }
+            .Bignum(Bignum { bytes: move mag, is_negative })
         },
         .SqlNull => .Null,
         _ => fail DuckDbError.new(.UnknownType, "Unsupported primitive DuckDB type: $id"),

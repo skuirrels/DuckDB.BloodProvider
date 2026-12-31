@@ -160,6 +160,9 @@ priv fn build_ducklake_attach_sql_parts(
     if catalog_name.trim().is_empty() {
         fail ProviderError.new(.InvalidOption, "DuckLake catalog_name must not be empty")
     }
+    if snapshot_version.is_some() && snapshot_time.is_some() {
+        fail ProviderError.new(.InvalidOption, "Cannot specify both snapshot_version and snapshot_time on DuckLake attach")
+    }
     if ducklake_version.is_some() && !caps.supports_ducklake_version_selection {
         fail ProviderError.new(
             .UnsupportedOperation,
@@ -169,6 +172,9 @@ priv fn build_ducklake_attach_sql_parts(
 
     let (source_uri, extra_opts) = match attach_mode {
         .LocalMetadata { metadata_path, data_path } => {
+            if metadata_path.trim().is_empty() {
+                fail ProviderError.new(.InvalidOption, "DuckLake LocalMetadata metadata_path must not be empty")
+            }
             let uri = if metadata_path.starts_with("ducklake:") {
                 metadata_path.clone()
             } else {
@@ -181,11 +187,14 @@ priv fn build_ducklake_attach_sql_parts(
             (move uri, move opts)
         },
         .NamedSecret(sec) => {
-            let opts: Vec<str> = ["TYPE ducklake"]
+            if sec.trim().is_empty() {
+                fail ProviderError.new(.InvalidOption, "DuckLake NamedSecret name must not be empty")
+            }
+            let opts: Vec<str> = []
             ("ducklake:${sec}", move opts)
         },
         .DefaultSecret => {
-            let opts: Vec<str> = ["TYPE ducklake"]
+            let opts: Vec<str> = []
             ("ducklake:", move opts)
         },
     }
@@ -197,7 +206,7 @@ priv fn build_ducklake_attach_sql_parts(
         extra_opts.push("AUTOMATIC_MIGRATION true")
     }
     if ducklake_version is .Some(ver) {
-        extra_opts.push("METADATA_VERSION ${quote_sql_str(ver)}")
+        extra_opts.push("DUCKLAKE_VERSION ${quote_sql_str(ver)}")
     }
     if snapshot_version is .Some(sv) {
         extra_opts.push("SNAPSHOT_VERSION ${sv}")
@@ -218,6 +227,13 @@ pub fn open_ducklake(
     lake_opts: DuckLakeOptions,
     move models: ModelRegistry,
 ) -> DbContext needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    if !(base_opts.profile is .Native | .DuckLake) {
+        fail ProviderError.new(.InvalidOption, "DuckLake cannot be combined with profile ${base_opts.profile}")
+    }
+    let cs_lower = std.text.ascii_lower_str(base_opts.connection_string)
+    if !cs_lower.contains(":memory:") && !cs_lower.is_empty() {
+        fail ProviderError.new(.InvalidOption, "DuckLake host connection must use :memory:")
+    }
     let start_ns = std.perf.now_ns()
     DbDiagnostics.emit(OperationEventData {
         event_id: .DuckLakeAttachStarting
@@ -339,6 +355,9 @@ pub struct DuckLakeMaintenance {
 pub fn DbContext.ducklake(ctx: DbContext, move catalog_name: str) -> DuckLakeMaintenance fails { ProviderError } {
     if !(ctx.capabilities().profile is .DuckLake) {
         fail ProviderError.new(.UnsupportedOperation, "DuckLake maintenance facade requires BackendProfile.DuckLake")
+    }
+    if catalog_name.trim().is_empty() {
+        fail ProviderError.new(.InvalidOption, "DuckLake catalog_name must not be empty")
     }
     DuckLakeMaintenance { catalog_name }
 }

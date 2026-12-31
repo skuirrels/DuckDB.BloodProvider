@@ -95,6 +95,7 @@ pub struct MigrationReport {
 pub linear struct MigrationLockGuard {
     priv owner: str
     priv strategy: MigrationLockStrategy
+    priv qualified_lock_table: str
 }
 
 pub fn MigrationLockGuard.owner(g: MigrationLockGuard) -> str {
@@ -109,26 +110,35 @@ pub fn DbContext.acquire_migration_lock(
         fail ProviderError.new(.UnsupportedOperation, "Migrations are not supported on profile ${caps.profile}")
     }
     let timeout_ms = ctx.options().migration_lock_timeout_ms
-    let owner = "blood-migrator-${std.sync.next_unique_id()}"
-    let qtbl = quote_ident(MIGRATIONS_LOCK_TABLE)
+    let capped_timeout_ms = if timeout_ms > 3600000u64 { 3600000u64 } else { timeout_ms }
+    let owner = "blood-migrator-${std.perf.now_ns()}-${std.sync.next_unique_id()}"
+    let (cur_cat, cur_sch) = active_catalog_and_schema(ctx.connection())?
+    let qtbl = "${quote_ident(cur_cat)}.${quote_ident(cur_sch)}.${quote_ident(MIGRATIONS_LOCK_TABLE)}"
 
     match caps.migration_lock_strategy {
         .KeyedInsert => {
             let _ = ctx.execute_sql(
                 "CREATE TABLE IF NOT EXISTS ${qtbl} (\"id\" INTEGER PRIMARY KEY, \"owner\" VARCHAR NOT NULL, \"acquired_at\" TIMESTAMP NOT NULL)",
             )?
-            let deadline_ns = std.perf.now_ns() + (timeout_ms * 1000000u64)
+            let deadline_ns = std.perf.now_ns() + (capped_timeout_ms * 1000000u64)
             loop {
                 let ins = try ctx.execute_sql(
                     "INSERT INTO ${qtbl} (\"id\", \"owner\", \"acquired_at\") VALUES (1, ${quote_sql_str(owner)}, CURRENT_TIMESTAMP)",
                 )
                 match ins {
-                    .Ok(_) => return MigrationLockGuard { owner: move owner, strategy: .KeyedInsert },
-                    .Err(_) => {
+                    .Ok(_) => return MigrationLockGuard { owner: move owner, strategy: .KeyedInsert, qualified_lock_table: move qtbl },
+                    .Err(e) => {
+                        let is_contention = e.is_write_conflict()
+                            || (e.driver_kind is .Some(.Constraint))
+                            || e.message.contains("Duplicate key")
+                            || e.message.contains("PRIMARY KEY")
+                        if !is_contention {
+                            fail e
+                        }
                         if std.perf.now_ns() >= deadline_ns {
                             fail ProviderError.new(
                                 .MigrationLockTimeout,
-                                "Timed out after ${timeout_ms}ms waiting for migration lock '${MIGRATIONS_LOCK_TABLE}'. If a previous process crashed, clear the stale lock with: DELETE FROM ${qtbl} WHERE \"id\" = 1;",
+                                "Timed out after ${timeout_ms}ms waiting for migration lock '${MIGRATIONS_LOCK_TABLE}'. If a previous process crashed, clear the stale lock with: DELETE FROM \"__blood_migrations_lock\" WHERE \"id\" = 1;",
                             )
                         }
                         migration_wait_ms(15)
@@ -140,26 +150,24 @@ pub fn DbContext.acquire_migration_lock(
             let _ = ctx.execute_sql(
                 "CREATE TABLE IF NOT EXISTS ${qtbl} (\"id\" INTEGER, \"owner\" VARCHAR, \"acquired_at\" TIMESTAMP)",
             )?
-            let cnt_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qtbl} WHERE \"id\" = 1", [])?
-            if cnt_rows[0][0] is .Int64(0) {
-                let _ = ctx.execute_sql(
-                    "INSERT INTO ${qtbl} (\"id\", \"owner\", \"acquired_at\") VALUES (1, '', TIMESTAMP '1970-01-01 00:00:00')",
-                )?
-            }
-            let deadline_ns = std.perf.now_ns() + (timeout_ms * 1000000u64)
+            let _ = ctx.execute_sql(
+                "INSERT INTO ${qtbl} (\"id\", \"owner\", \"acquired_at\") SELECT 1, '', TIMESTAMP '1970-01-01 00:00:00' WHERE NOT EXISTS (SELECT 1 FROM ${qtbl} WHERE \"id\" = 1)",
+            )?
+            let deadline_ns = std.perf.now_ns() + (capped_timeout_ms * 1000000u64)
             loop {
                 let upd = try ctx.execute_sql(
                     "UPDATE ${qtbl} SET \"owner\" = ${quote_sql_str(owner)}, \"acquired_at\" = CURRENT_TIMESTAMP WHERE \"id\" = 1 AND \"owner\" = ''",
                 )
                 match upd {
-                    .Ok(changed) if changed >= 1 => {
-                        return MigrationLockGuard { owner: move owner, strategy: .ConditionalUpdate }
+                    .Ok(changed) if changed == 1 => {
+                        return MigrationLockGuard { owner: move owner, strategy: .ConditionalUpdate, qualified_lock_table: move qtbl }
                     },
+                    .Err(e) if !e.is_write_conflict() => fail e,
                     _ => {
                         if std.perf.now_ns() >= deadline_ns {
                             fail ProviderError.new(
                                 .MigrationLockTimeout,
-                                "Timed out after ${timeout_ms}ms waiting for DuckLake migration lock '${MIGRATIONS_LOCK_TABLE}'. If a previous process crashed, clear the stale lock with: UPDATE ${qtbl} SET \"owner\" = '' WHERE \"id\" = 1;",
+                                "Timed out after ${timeout_ms}ms waiting for DuckLake migration lock '${MIGRATIONS_LOCK_TABLE}'. If a previous process crashed, clear the stale lock with: UPDATE \"__blood_migrations_lock\" SET \"owner\" = '' WHERE \"id\" = 1;",
                             )
                         }
                         migration_wait_ms(15)
@@ -174,11 +182,10 @@ pub fn MigrationLockGuard.release(
     move guard: MigrationLockGuard,
     ctx: DbContext,
 ) needs { duckdb.sys.DuckDbApi, std.Unsafe } {
-    let MigrationLockGuard { owner, strategy } = move guard
-    let qtbl = quote_ident(MIGRATIONS_LOCK_TABLE)
+    let MigrationLockGuard { owner, strategy, qualified_lock_table } = move guard
     let sql = match strategy {
-        .KeyedInsert => "DELETE FROM ${qtbl} WHERE \"id\" = 1 AND \"owner\" = ${quote_sql_str(owner)}",
-        .ConditionalUpdate => "UPDATE ${qtbl} SET \"owner\" = '' WHERE \"id\" = 1 AND \"owner\" = ${quote_sql_str(owner)}",
+        .KeyedInsert => "DELETE FROM ${qualified_lock_table} WHERE \"id\" = 1 AND \"owner\" = ${quote_sql_str(owner)}",
+        .ConditionalUpdate => "UPDATE ${qualified_lock_table} SET \"owner\" = '' WHERE \"id\" = 1 AND \"owner\" = ${quote_sql_str(owner)}",
     }
     match try ctx.execute_sql(sql) {
         .Ok(_) => (),
@@ -217,7 +224,7 @@ pub fn DbContext.applied_migrations(
     let qtbl = quote_ident(MIGRATIONS_HISTORY_TABLE)
     let exists_rows = execute_prepared_rows(
         ctx.connection(),
-        "SELECT COUNT(*)::BIGINT FROM duckdb_tables() WHERE table_name = ?",
+        "SELECT COUNT(*)::BIGINT FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = current_schema() AND table_name = ?",
         [.Varchar(MIGRATIONS_HISTORY_TABLE)],
     )?
     if exists_rows[0][0] is .Int64(0) {
@@ -289,9 +296,14 @@ pub fn generate_migration_op_sql(
             ]
         },
         .AddColumn { schema, table, column } => {
+            if column.is_primary_key {
+                fail ProviderError.new(
+                    .UnsupportedOperation,
+                    "DuckDB does not support adding a PRIMARY KEY column via ALTER TABLE ADD COLUMN on '${table}.${column.name}'; use RebuildTable with enable_migration_table_rebuilds()",
+                )
+            }
             let qtbl = qualified_table_name(schema, table)
-            let has_inline_constraint = (!column.nullable && caps.supports_schema_constraints)
-                || column.is_primary_key
+            let has_inline_constraint = !column.nullable && caps.supports_schema_constraints
             if has_inline_constraint && !caps.supports_add_column_constraints {
                 fail ProviderError.new(
                     .UnsupportedOperation,
@@ -493,6 +505,12 @@ priv fn generate_rebuild_table_sql(
     }
 
     // 3. Copy compatible non-computed columns from backup into recreated table
+    let computed_set = Set.new<str>()
+    for c in target.columns {
+        if c.value_gen is .Computed {
+            let _ = computed_set.insert(c.name.clone())
+        }
+    }
     let copy_cols: Vec<str> = []
     if copy_columns.is_empty() {
         for c in target.columns {
@@ -502,6 +520,12 @@ priv fn generate_rebuild_table_sql(
         }
     } else {
         for c in copy_columns {
+            if computed_set.contains(c) {
+                fail ProviderError.new(
+                    .ModelValidation,
+                    "RebuildTable copy_columns cannot include computed column '${c}' on '${table}'",
+                )
+            }
             copy_cols.push(c.clone())
         }
     }
@@ -617,19 +641,25 @@ priv fn compile_ops_for_context(
 ) -> Vec<str> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let all: Vec<str> = []
     for op in ops {
-        // Live DB check for RebuildTable inbound FK safety in addition to ModelRegistry check
+        // Live DB check for RebuildTable inbound FK safety using quote-aware FK parser (no LIKE wildcard injection)
         if op is .RebuildTable { target, .. } {
             if target.source is .Physical { table, .. } {
                 let fk_rows = execute_prepared_rows(
                     ctx.connection(),
-                    "SELECT COUNT(*)::BIGINT FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY' AND constraint_text LIKE ?",
-                    [.Varchar("%REFERENCES ${table}(%")],
+                    "SELECT constraint_text FROM duckdb_constraints() WHERE database_name = current_database() AND constraint_type = 'FOREIGN KEY'",
+                    [],
                 )?
-                if fk_rows[0][0] is .Int64(n) && n > 0 {
-                    fail ProviderError.new(
-                        .UnsupportedOperation,
-                        "Cannot rebuild table '${table}' because live database constraints reference it via foreign key",
-                    )
+                for fr in fk_rows {
+                    if fr[0] is .Varchar(ctext) {
+                        if parse_fk_reference(ctext) is .Some((ptable, _)) {
+                            if ptable == table {
+                                fail ProviderError.new(
+                                    .UnsupportedOperation,
+                                    "Cannot rebuild table '${table}' because live database constraints reference it via foreign key",
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -712,6 +742,7 @@ pub fn generate_migration_script(
 
     let end_excl: u64 = match script_opts.to_migration {
         .None => migrations.len(),
+        .Some(tid) if tid == "0" || tid.is_empty() => 0,
         .Some(tid) => {
             let found: Option<u64> = .None
             for i in 0..migrations.len() {
@@ -728,25 +759,49 @@ pub fn generate_migration_script(
     }
 
     let qhist = quote_ident(MIGRATIONS_HISTORY_TABLE)
-    for i in start_idx..end_excl {
-        let m = migrations[i]
-        buf.push_str("-- Migration: ")
-        buf.push_str(m.id)
-        buf.push_str("\nBEGIN TRANSACTION;\n")
-        for op in m.up {
-            let stmts = generate_migration_op_sql(op, caps, opts, models)?
-            for s in stmts {
-                buf.push_str(s)
-                buf.push_str(";\n")
+    if start_idx <= end_excl {
+        for i in start_idx..end_excl {
+            let m = migrations[i]
+            buf.push_str("-- Migration: ")
+            buf.push_str(m.id)
+            buf.push_str("\nBEGIN TRANSACTION;\n")
+            for op in m.up {
+                let stmts = generate_migration_op_sql(op, caps, opts, models)?
+                for s in stmts {
+                    buf.push_str(s)
+                    buf.push_str(";\n")
+                }
             }
+            buf.push_str("INSERT INTO ")
+            buf.push_str(qhist)
+            buf.push_str(" (\"migration_id\", \"product_version\", \"applied_at\") VALUES (")
+            buf.push_str(quote_sql_str(m.id))
+            buf.push_str(", ")
+            buf.push_str(quote_sql_str(MIGRATIONS_PRODUCT_VERSION))
+            buf.push_str(", CURRENT_TIMESTAMP);\nCOMMIT;\n\n")
         }
-        buf.push_str("INSERT INTO ")
-        buf.push_str(qhist)
-        buf.push_str(" (\"migration_id\", \"product_version\", \"applied_at\") VALUES (")
-        buf.push_str(quote_sql_str(m.id))
-        buf.push_str(", ")
-        buf.push_str(quote_sql_str(MIGRATIONS_PRODUCT_VERSION))
-        buf.push_str(", CURRENT_TIMESTAMP);\nCOMMIT;\n\n")
+    } else {
+        // Downgrade script: emit `down` ops in reverse order from start_idx - 1 down to end_excl
+        let cur = start_idx
+        while cur > end_excl {
+            cur = cur - 1
+            let m = migrations[cur]
+            buf.push_str("-- Revert Migration: ")
+            buf.push_str(m.id)
+            buf.push_str("\nBEGIN TRANSACTION;\n")
+            for op in m.down {
+                let stmts = generate_migration_op_sql(op, caps, opts, models)?
+                for s in stmts {
+                    buf.push_str(s)
+                    buf.push_str(";\n")
+                }
+            }
+            buf.push_str("DELETE FROM ")
+            buf.push_str(qhist)
+            buf.push_str(" WHERE \"migration_id\" = ")
+            buf.push_str(quote_sql_str(m.id))
+            buf.push_str(";\nCOMMIT;\n\n")
+        }
     }
 
     bytes_to_sql(buf)?

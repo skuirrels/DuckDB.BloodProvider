@@ -124,17 +124,37 @@ priv fn bulk_insert_attempt(
     mut rows: Vec<Map<str, duckdb.driver.DuckDbValue>>,
     hilo: HiLoAllocator,
 ) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let caps = ctx.capabilities()
+    ent.validate(caps)?
     if rows.is_empty() {
         return 0
     }
-    let caps = ctx.capabilities()
     let (schema, table) = match ent.source {
         .Physical { schema, table } => (schema.clone(), table.clone()),
         _ => fail ProviderError.new(.UnsupportedOperation, "BulkInsert requires a physical table entity"),
     }
 
+    // Validate column compatibility for Appender BulkInsert (skip Computed; reject STRUCT / nested LIST / RawReaderOnly)
+    let append_cols: Vec<ColumnDef> = []
+    for col in ent.columns {
+        if col.value_gen is .Computed {
+            continue
+        }
+        if !col.struct_path.is_empty() {
+            fail ProviderError.new(.UnsupportedOperation, "BulkInsert does not support STRUCT-mapped column '${col.name}'")
+        }
+        let info = inspect_store_type(col.store_type)
+        if info.support is .ComplexProperty | .RawReaderOnly | .Unsupported {
+            fail ProviderError.new(.UnsupportedOperation, "BulkInsert does not support column '${col.name}' of store type '${col.store_type}'")
+        }
+        if info.store_type.ends_with("[][]") {
+            fail ProviderError.new(.UnsupportedOperation, "BulkInsert does not support nested LIST column '${col.name}' (${col.store_type})")
+        }
+        append_cols.push(col.clone())
+    }
+
     // Reserve AutoIncrement (in 8,192-row chunks) or Hi-Lo keys and write them back onto rows
-    reserve_bulk_keys(ctx, ent, table, mut rows, hilo, caps)?
+    reserve_bulk_keys(ctx, ent, schema, table, mut rows, hilo, caps)?
 
     let wrap_tx = ctx.options().enable_retry_on_failure
     if wrap_tx {
@@ -145,7 +165,7 @@ priv fn bulk_insert_attempt(
         ctx.connection().with_appender_ext(.None, schema, table) { mut app =>
             for row in rows {
                 app.begin_row()?
-                for col in ent.columns {
+                for col in append_cols {
                     let val = row.get_cloned(col.name) ?? .Null
                     app.append_value(val)?
                 }
@@ -158,7 +178,10 @@ priv fn bulk_insert_attempt(
     match append_res {
         .Ok(n) => {
             if wrap_tx {
-                let _ = ctx.execute_sql("COMMIT")?
+                let _ = ctx.execute_sql("COMMIT") catch { e => {
+                    rollback_best_effort(ctx)
+                    fail e
+                } }
             }
             n
         },
@@ -174,13 +197,14 @@ priv fn bulk_insert_attempt(
 priv fn reserve_bulk_keys(
     ctx: DbContext,
     ent: EntityMeta,
+    schema: Option<str>,
     table: str,
     mut rows: Vec<Map<str, duckdb.driver.DuckDbValue>>,
     hilo: HiLoAllocator,
     caps: EngineCapabilities,
 ) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     for col in ent.columns {
-        if col.value_gen is .AutoIncrement && caps.supports_bulk_insert_key_reservation && caps.supports_sequences {
+        if col.value_gen is .AutoIncrement {
             let missing_indices: Vec<u64> = []
             for ri in 0..rows.len() {
                 if is_missing_or_zero_key(rows[ri].get_cloned(col.name), .AutoIncrement) {
@@ -188,21 +212,24 @@ priv fn reserve_bulk_keys(
                 }
             }
             if !missing_indices.is_empty() {
+                if !caps.supports_bulk_insert_key_reservation || !caps.supports_sequences {
+                    fail ProviderError.new(
+                        .UnsupportedOperation,
+                        "BulkInsert key reservation for AutoIncrement column '${col.name}' is not supported on ${caps.profile}",
+                    )
+                }
                 let seq = sequence_name_for(table, col.name)
+                let qseq = quote_ident(seq)
                 let offset: u64 = 0
                 while offset < missing_indices.len() {
                     let rem = missing_indices.len() - offset
                     let chunk = if rem < KEY_RESERVE_CHUNK_SIZE { rem } else { KEY_RESERVE_CHUNK_SIZE }
-                    let sql = "SELECT nextval(${quote_sql_str(seq)})::BIGINT FROM range(${chunk})"
+                    let sql = "SELECT nextval(${quote_sql_str(qseq)})::BIGINT FROM range(${chunk})"
                     let key_rows = execute_prepared_rows(ctx.connection(), sql, [])?
                     for ki in 0..chunk {
                         let target_row_idx = missing_indices[offset + ki]
                         let k = match key_rows[ki][0] { .Int64(v) => v, _ => 0 }
-                        let kval = if col.store_type == "INTEGER" {
-                            duckdb.driver.DuckDbValue.Int32(k.to_i32())
-                        } else {
-                            duckdb.driver.DuckDbValue.Int64(k)
-                        }
+                        let kval = integer_key_value(col.store_type, k)?
                         let row_copy = rows[target_row_idx].clone()
                         row_copy.insert(col.name.clone(), move kval)
                         vec_set(mut rows, target_row_idx, move row_copy)?
@@ -213,12 +240,8 @@ priv fn reserve_bulk_keys(
         } else if col.value_gen is .HiLo {
             for ri in 0..rows.len() {
                 if is_missing_or_zero_key(rows[ri].get_cloned(col.name), .HiLo) {
-                    let k = hilo.next_key(ctx, DEFAULT_HILO_TABLE, table, col.name, DEFAULT_HILO_BLOCK_SIZE)?
-                    let kval = if col.store_type == "INTEGER" {
-                        duckdb.driver.DuckDbValue.Int32(k.to_i32())
-                    } else {
-                        duckdb.driver.DuckDbValue.Int64(k)
-                    }
+                    let k = hilo.next_key_in_schema(ctx, DEFAULT_HILO_TABLE, schema, table, col.name, DEFAULT_HILO_BLOCK_SIZE)?
+                    let kval = integer_key_value(col.store_type, k)?
                     let row_copy = rows[ri].clone()
                     row_copy.insert(col.name.clone(), move kval)
                     vec_set(mut rows, ri, move row_copy)?
@@ -283,11 +306,19 @@ priv fn upsert_attempt(
     mut rows: Vec<Map<str, duckdb.driver.DuckDbValue>>,
     upsert_opts: UpsertOptions,
 ) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if upsert_opts.batch_size is .Some(0) {
+        fail ProviderError.new(.InvalidOption, "Upsert batch_size must be greater than 0")
+    }
     if rows.is_empty() {
         return 0
     }
     let caps = ctx.capabilities()
-    let qtbl = entity_qualified_name(ent)?
+    ent.validate(caps)?
+    let (schema, table) = match ent.source {
+        .Physical { schema, table } => (schema.clone(), table.clone()),
+        _ => fail ProviderError.new(.UnsupportedOperation, "Upsert requires a physical table entity"),
+    }
+    let qtbl = qualified_table_name(schema, table)
     let pk_cols = ent.primary_key_columns()
     let conflict_cols = if upsert_opts.conflict_columns.is_empty() {
         pk_cols.clone()
@@ -296,6 +327,46 @@ priv fn upsert_attempt(
     }
     if conflict_cols.is_empty() {
         fail ProviderError.new(.ModelValidation, "Upsert requires a primary key or explicit conflict_columns")
+    }
+
+    // Validate all conflict columns exist on entity and are not Computed
+    let valid_col_set = Set.new<str>()
+    for col in ent.columns {
+        if !(col.value_gen is .Computed) {
+            let _ = valid_col_set.insert(col.name.clone())
+        }
+    }
+    for cc in conflict_cols {
+        if !valid_col_set.contains(cc) {
+            fail ProviderError.new(.ModelValidation, "Upsert conflict column '${cc}' does not exist or is computed on '${ent.name}'")
+        }
+    }
+
+    // Assign Hi-Lo keys for missing Hi-Lo PKs before staging (DuckLake / HiLo entities)
+    let hilo = HiLoAllocator.new()
+    defer hilo.close()
+    for col in ent.columns {
+        if col.value_gen is .HiLo {
+            for ri in 0..rows.len() {
+                if is_missing_or_zero_key(rows[ri].get_cloned(col.name), .HiLo) {
+                    let k = hilo.next_key_in_schema(ctx, DEFAULT_HILO_TABLE, schema, table, col.name, DEFAULT_HILO_BLOCK_SIZE)?
+                    let kval = integer_key_value(col.store_type, k)?
+                    let row_copy = rows[ri].clone()
+                    row_copy.insert(col.name.clone(), move kval)
+                    vec_set(mut rows, ri, move row_copy)?
+                }
+            }
+        }
+    }
+
+    // Reject NULL conflict keys up front (NULL = NULL is false in SQL MERGE / read-back joins)
+    for ri in 0..rows.len() {
+        for cc in conflict_cols {
+            let v = rows[ri].get_cloned(cc) ?? .Null
+            if v is .Null {
+                fail ProviderError.new(.ModelValidation, "Upsert row $ri has NULL value for conflict column '${cc}'")
+            }
+        }
     }
 
     let is_alt_target = !same_str_list(conflict_cols, pk_cols)
@@ -324,12 +395,15 @@ priv fn upsert_attempt(
             update_cols.push(col.name.clone())
         }
     }
+    if staged_cols.is_empty() {
+        fail ProviderError.new(.ModelValidation, "Upsert on '${ent.name}' has no stageable columns")
+    }
 
-    let ncols = if staged_cols.len() > 0 { staged_cols.len() } else { 1u64 }
+    let ncols = staged_cols.len()
     let budget_rows = UPSERT_DEFAULT_CELL_BUDGET / ncols
     let chunk_size = match upsert_opts.batch_size {
-        .Some(bs) if bs > 0 => bs,
-        _ => if budget_rows > 0 { budget_rows } else { 1u64 },
+        .Some(bs) => bs,
+        .None => if budget_rows > 0 { budget_rows } else { 1u64 },
     }
 
     let use_merge = (upsert_opts.match_mode is .LogicalKeyMerge) || (caps.upsert_strategy is .Merge)
@@ -337,19 +411,26 @@ priv fn upsert_attempt(
 
     let stage_id = std.sync.next_unique_id()
     let stage_name = "__blood_upsert_stage_${stage_id}"
-    let qstage = quote_ident(stage_name)
+    let qstage = "\"temp\".\"main\".${quote_ident(stage_name)}"
+    let ord_col = "\"__blood_upsert_ord\""
 
-    // Create temp staging table with __ord for deterministic last-wins (or first-wins for key-only) dedup
-    let stage_col_defs: Vec<str> = ["\"__ord\" BIGINT"]
+    // Create temp staging table explicitly in temp.main so attached catalogs (DuckLake / Encrypted) resolve cleanly
+    let stage_col_defs: Vec<str> = ["${ord_col} BIGINT"]
     for c in staged_cols {
         stage_col_defs.push("${quote_ident(c.name)} ${c.store_type}")
     }
-    let _ = ctx.execute_sql("CREATE TEMP TABLE ${qstage} (${std.text.join(stage_col_defs, ", ")})")?
+    let _ = ctx.execute_sql("CREATE TEMP TABLE ${quote_ident(stage_name)} (${std.text.join(stage_col_defs, ", ")})")?
     defer {
-        let _ = try ctx.execute_sql("DROP TABLE IF EXISTS ${qstage}")
+        match try ctx.execute_sql("DROP TABLE IF EXISTS ${qstage}") {
+            .Ok(_) => (),
+            .Err(drop_err) => {
+                let _ = drop_err.kind
+            },
+        }
     }
 
-    let wrap_tx = ctx.options().enable_retry_on_failure
+    // Wrap multi-chunk upserts or retryable upserts in a provider-owned transaction for atomicity
+    let wrap_tx = ctx.options().enable_retry_on_failure || rows.len() > chunk_size
     if wrap_tx {
         let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     }
@@ -361,7 +442,7 @@ priv fn upsert_attempt(
             let count = if rem < chunk_size { rem } else { chunk_size }
 
             let _ = ctx.execute_sql("DELETE FROM ${qstage}")?
-            ctx.connection().with_appender(stage_name) { mut app =>
+            ctx.connection().with_appender_ext(.Some("temp"), .Some("main"), stage_name) { mut app =>
                 for bi in 0..count {
                     let row = rows[offset + bi]
                     app.begin_row()?
@@ -377,7 +458,7 @@ priv fn upsert_attempt(
             let conflict_list = std.text.join([quote_ident(c) for c in conflict_cols], ", ")
             let dedup_order = if update_cols.is_empty() { "ASC" } else { "DESC" }
             let src_select = if needs_dedup {
-                "SELECT ${col_list} FROM ${qstage} QUALIFY ROW_NUMBER() OVER (PARTITION BY ${conflict_list} ORDER BY \"__ord\" ${dedup_order}) = 1"
+                "SELECT ${col_list} FROM ${qstage} QUALIFY ROW_NUMBER() OVER (PARTITION BY ${conflict_list} ORDER BY ${ord_col} ${dedup_order}) = 1"
             } else {
                 "SELECT ${col_list} FROM ${qstage}"
             }
@@ -413,7 +494,7 @@ priv fn upsert_attempt(
             if !readback_gen_cols.is_empty() {
                 let rb_select = std.text.join(["\"__t\".${quote_ident(c)}" for c in readback_gen_cols], ", ")
                 let join_cond = std.text.join(["\"__t\".${quote_ident(c)} = \"__s\".${quote_ident(c)}" for c in conflict_cols], " AND ")
-                let rb_sql = "SELECT \"__s\".\"__ord\", ${rb_select} FROM ${qstage} AS \"__s\" INNER JOIN ${qtbl} AS \"__t\" ON ${join_cond}"
+                let rb_sql = "SELECT \"__s\".${ord_col}, ${rb_select} FROM ${qstage} AS \"__s\" INNER JOIN ${qtbl} AS \"__t\" ON ${join_cond}"
                 let rb_rows = execute_prepared_rows(ctx.connection(), rb_sql, [])?
                 for r in rb_rows {
                     if r[0] is .Int64(ord) {
@@ -437,7 +518,10 @@ priv fn upsert_attempt(
     match batch_res {
         .Ok(n) => {
             if wrap_tx {
-                let _ = ctx.execute_sql("COMMIT")?
+                let _ = ctx.execute_sql("COMMIT") catch { e => {
+                    rollback_best_effort(ctx)
+                    fail e
+                } }
             }
             n
         },
@@ -519,6 +603,18 @@ pub fn DbContext.export_to_parquet(
     })
 
     let run_res = try {
+        if dest_path.trim().is_empty() {
+            fail ProviderError.new(.InvalidOption, "ExportToParquet requires a non-empty dest_path")
+        }
+        if export_opts.row_group_size is .Some(0) {
+            fail ProviderError.new(.InvalidOption, "ExportToParquet row_group_size must be greater than 0")
+        }
+        if export_opts.overwrite_or_ignore && export_opts.partition_by.is_empty() {
+            fail ProviderError.new(
+                .InvalidOption,
+                "ExportToParquet OVERWRITE_OR_IGNORE is only valid with PARTITION_BY in DuckDB",
+            )
+        }
         let plan = ctx.get_command_plan(q)?
         let opts_parts: Vec<str> = [
             "FORMAT PARQUET",

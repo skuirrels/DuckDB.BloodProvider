@@ -12,8 +12,8 @@ pub fn execute_with_retry<R>(
         return body()?
     }
 
-    let max_attempts = opts.max_retry_count + 1
-    let attempt: u32 = 0
+    let max_attempts: u64 = opts.max_retry_count.to_u64() + 1u64
+    let attempt: u64 = 0
     loop {
         match body() {
             .Ok(val) => return val,
@@ -22,10 +22,12 @@ pub fn execute_with_retry<R>(
                 if !err.is_write_conflict() || attempt >= max_attempts {
                     fail err
                 }
-                // Bounded exponential backoff (25ms, 50ms, 100ms, ... capped at max_retry_delay_ms)
-                let delay_ms = compute_backoff_ms(attempt, opts.max_retry_delay_ms)
+                // Bounded exponential backoff with jitter (capped at 60s to prevent overflow)
+                let delay_ms = compute_backoff_ms(attempt.to_u32(), opts.max_retry_delay_ms)
                 if delay_ms > 0 {
-                    busy_wait_us(delay_ms * 1000u64)
+                    let capped_ms = if delay_ms > 60000u64 { 60000u64 } else { delay_ms }
+                    let jitter_us = std.perf.now_ns() % 1000u64
+                    busy_wait_us(capped_ms * 1000u64 + jitter_us)
                 }
             },
         }

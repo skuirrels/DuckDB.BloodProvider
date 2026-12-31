@@ -10,6 +10,7 @@ pub enum EntityState {
     Added,
     Modified,
     Deleted,
+    Detached,
 }
 
 @derive(Show)
@@ -97,7 +98,8 @@ pub fn ChangeTracker.mark_deleted(mut ct: ChangeTracker, entry_idx: u64) fails {
         fail ProviderError.new(.InvalidOption, "Tracked entry index $entry_idx out of bounds")
     }
     let e = ct.entries[entry_idx].clone()
-    e.state = .Deleted
+    // Marking an Added (unpersisted) entry deleted detaches it instead of issuing a bogus DB DELETE.
+    e.state = if e.state is .Added { .Detached } else { .Deleted }
     vec_set(mut ct.entries, entry_idx, move e)?
 }
 
@@ -116,7 +118,7 @@ pub fn ChangeTracker.accept_all_changes(mut ct: ChangeTracker) {
     let kept: Vec<TrackedEntry> = []
     for e in move old {
         match e.state {
-            .Deleted => (),
+            .Deleted | .Detached => (),
             _ => {
                 let snap = e.current.clone()
                 kept.push(TrackedEntry {
@@ -147,11 +149,14 @@ pub fn values_equal(a: duckdb.driver.DuckDbValue, b: duckdb.driver.DuckDbValue) 
         (.UInt64(x), .UInt64(y)) => x == y,
         (.HugeInt(x), .HugeInt(y)) => x == y,
         (.UHugeInt(x), .UHugeInt(y)) => x == y,
-        (.Float(x), .Float(y)) => x == y,
-        (.Double(x), .Double(y)) => x == y,
+        (.Float(x), .Float(y)) => x == y || (x != x && y != y),
+        (.Double(x), .Double(y)) => x == y || (x != x && y != y),
         (.Decimal(x), .Decimal(y)) => x == y,
         (.Varchar(x), .Varchar(y)) => x == y,
         (.Blob(x), .Blob(y)) => x == y,
+        (.Bit(x), .Bit(y)) => x == y,
+        (.Bignum(x), .Bignum(y)) => x == y,
+        (.Geometry(x), .Geometry(y)) => x == y,
         (.Date(x), .Date(y)) => x == y,
         (.Time(x), .Time(y)) => x == y,
         (.TimeNs(x), .TimeNs(y)) => x == y,
@@ -165,6 +170,9 @@ pub fn values_equal(a: duckdb.driver.DuckDbValue, b: duckdb.driver.DuckDbValue) 
         (.Interval(x), .Interval(y)) => x == y,
         (.Uuid(x), .Uuid(y)) => x == y,
         (.Enum(x), .Enum(y)) => x == y,
+        (.Union { tag: tx, value: vx }, .Union { tag: ty, value: vy }) => {
+            tx == ty && values_equal(vx.view(), vy.view())
+        },
         (.List(xs), .List(ys)) | (.Array(xs), .Array(ys)) => {
             if xs.len() != ys.len() {
                 return false
@@ -180,8 +188,15 @@ pub fn values_equal(a: duckdb.driver.DuckDbValue, b: duckdb.driver.DuckDbValue) 
             if xs.len() != ys.len() {
                 return false
             }
-            for i in 0..xs.len() {
-                if !values_equal(xs[i].key, ys[i].key) || !values_equal(xs[i].value, ys[i].value) {
+            for x in xs {
+                let matched = for y in ys {
+                    if values_equal(x.key, y.key) && values_equal(x.value, y.value) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched {
                     return false
                 }
             }
