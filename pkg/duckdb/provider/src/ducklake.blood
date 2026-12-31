@@ -1,0 +1,444 @@
+namespace duckdb.provider
+
+// DuckLake Profile replicating DuckDB.EFCoreProvider DuckLake support:
+// - Local metadata catalog or named/default DuckDB secret attachment onto in-memory host
+// - Secondary catalog attachments (`also_attach` / `also_attach_named_secret`)
+// - Read-only, automatic_migration, ducklake_version (gated on DuckDB 2.0), and catalog-wide historical snapshot/timestamp
+// - Commit metadata (`set_ducklake_commit_message`)
+// - Typed maintenance facade (`snapshots`, `expire_snapshots`, `cleanup_old_files`,
+//   `delete_orphaned_files`, `flush_inlined_data`, `merge_adjacent_files`, `rewrite_data_files`)
+//   defaulting destructive operations to `dry_run: true`.
+
+@derive(Eq, Show)
+pub enum DuckLakeAttachMode {
+    LocalMetadata { metadata_path: str, data_path: Option<str> },
+    NamedSecret(str),
+    DefaultSecret,
+}
+
+@derive(Eq, Show)
+pub struct SecondaryDuckLakeAttach {
+    pub catalog_name: str
+    pub attach_mode: DuckLakeAttachMode
+    pub read_only: bool
+}
+
+@derive(Eq, Show)
+pub struct DuckLakeOptions {
+    pub catalog_name: str
+    pub attach_mode: DuckLakeAttachMode
+    pub create_if_not_exists: bool
+    pub read_only: bool
+    pub automatic_migration: bool
+    pub ducklake_version: Option<str>
+    pub snapshot_version: Option<i64>
+    pub snapshot_time: Option<str>
+    pub extension_mode: ExtensionLoadMode
+    pub secondary_attaches: Vec<SecondaryDuckLakeAttach>
+}
+
+pub fn DuckLakeOptions.local(move catalog_name: str, move metadata_path: str, move data_path: Option<str>) -> DuckLakeOptions {
+    DuckLakeOptions {
+        catalog_name
+        attach_mode: .LocalMetadata { metadata_path, data_path }
+        create_if_not_exists: true
+        read_only: false
+        automatic_migration: false
+        ducklake_version: .None
+        snapshot_version: .None
+        snapshot_time: .None
+        extension_mode: .LoadOnly
+        secondary_attaches: []
+    }
+}
+
+pub fn DuckLakeOptions.named_secret(move catalog_name: str, move secret_name: str) -> DuckLakeOptions {
+    DuckLakeOptions {
+        catalog_name
+        attach_mode: .NamedSecret(move secret_name)
+        create_if_not_exists: false
+        read_only: false
+        automatic_migration: false
+        ducklake_version: .None
+        snapshot_version: .None
+        snapshot_time: .None
+        extension_mode: .LoadOnly
+        secondary_attaches: []
+    }
+}
+
+pub fn DuckLakeOptions.default_secret(move catalog_name: str) -> DuckLakeOptions {
+    DuckLakeOptions {
+        catalog_name
+        attach_mode: .DefaultSecret
+        create_if_not_exists: false
+        read_only: false
+        automatic_migration: false
+        ducklake_version: .None
+        snapshot_version: .None
+        snapshot_time: .None
+        extension_mode: .LoadOnly
+        secondary_attaches: []
+    }
+}
+
+pub fn DuckLakeOptions.as_read_only(move o: DuckLakeOptions) -> DuckLakeOptions {
+    DuckLakeOptions { read_only: true, ..o }
+}
+
+pub fn DuckLakeOptions.with_automatic_migration(move o: DuckLakeOptions) -> DuckLakeOptions {
+    DuckLakeOptions { automatic_migration: true, ..o }
+}
+
+pub fn DuckLakeOptions.with_ducklake_version(move o: DuckLakeOptions, move ver: str) -> DuckLakeOptions {
+    DuckLakeOptions { ducklake_version: .Some(move ver), ..o }
+}
+
+pub fn DuckLakeOptions.at_snapshot_version(move o: DuckLakeOptions, version: i64) -> DuckLakeOptions {
+    DuckLakeOptions { snapshot_version: .Some(version), read_only: true, ..o }
+}
+
+pub fn DuckLakeOptions.at_snapshot_time(move o: DuckLakeOptions, move ts_iso: str) -> DuckLakeOptions {
+    DuckLakeOptions { snapshot_time: .Some(move ts_iso), read_only: true, ..o }
+}
+
+pub fn DuckLakeOptions.also_attach(
+    move o: DuckLakeOptions,
+    move catalog_name: str,
+    move metadata_path: str,
+    move data_path: Option<str>,
+    read_only: bool,
+) -> DuckLakeOptions {
+    o.secondary_attaches.push(SecondaryDuckLakeAttach {
+        catalog_name
+        attach_mode: .LocalMetadata { metadata_path, data_path }
+        read_only
+    })
+    o
+}
+
+pub fn DuckLakeOptions.also_attach_named_secret(
+    move o: DuckLakeOptions,
+    move catalog_name: str,
+    move secret_name: str,
+    read_only: bool,
+) -> DuckLakeOptions {
+    o.secondary_attaches.push(SecondaryDuckLakeAttach {
+        catalog_name
+        attach_mode: .NamedSecret(move secret_name)
+        read_only
+    })
+    o
+}
+
+pub fn build_ducklake_attach_sql(
+    lake_opts: DuckLakeOptions,
+    caps: EngineCapabilities,
+) -> str fails { ProviderError } {
+    build_ducklake_attach_sql_parts(
+        lake_opts.catalog_name,
+        lake_opts.attach_mode,
+        lake_opts.read_only,
+        lake_opts.automatic_migration,
+        lake_opts.ducklake_version,
+        lake_opts.snapshot_version,
+        lake_opts.snapshot_time,
+        caps,
+    )?
+}
+
+priv fn build_ducklake_attach_sql_parts(
+    catalog_name: str,
+    attach_mode: DuckLakeAttachMode,
+    read_only: bool,
+    automatic_migration: bool,
+    ducklake_version: Option<str>,
+    snapshot_version: Option<i64>,
+    snapshot_time: Option<str>,
+    caps: EngineCapabilities,
+) -> str fails { ProviderError } {
+    if catalog_name.trim().is_empty() {
+        fail ProviderError.new(.InvalidOption, "DuckLake catalog_name must not be empty")
+    }
+    if ducklake_version.is_some() && !caps.supports_ducklake_version_selection {
+        fail ProviderError.new(
+            .UnsupportedOperation,
+            "Selecting a DuckLake catalog version requires DuckDB 2.0+",
+        )
+    }
+
+    let (source_uri, extra_opts) = match attach_mode {
+        .LocalMetadata { metadata_path, data_path } => {
+            let uri = if metadata_path.starts_with("ducklake:") {
+                metadata_path.clone()
+            } else {
+                "ducklake:${metadata_path}"
+            }
+            let opts: Vec<str> = []
+            if data_path is .Some(dp) {
+                opts.push("DATA_PATH ${quote_sql_str(dp)}")
+            }
+            (move uri, move opts)
+        },
+        .NamedSecret(sec) => {
+            let opts: Vec<str> = ["TYPE ducklake"]
+            ("ducklake:${sec}", move opts)
+        },
+        .DefaultSecret => {
+            let opts: Vec<str> = ["TYPE ducklake"]
+            ("ducklake:", move opts)
+        },
+    }
+
+    if read_only {
+        extra_opts.push("READ_ONLY")
+    }
+    if automatic_migration {
+        extra_opts.push("AUTOMATIC_MIGRATION true")
+    }
+    if ducklake_version is .Some(ver) {
+        extra_opts.push("METADATA_VERSION ${quote_sql_str(ver)}")
+    }
+    if snapshot_version is .Some(sv) {
+        extra_opts.push("SNAPSHOT_VERSION ${sv}")
+    } else if snapshot_time is .Some(st) {
+        extra_opts.push("SNAPSHOT_TIME ${quote_sql_str(st)}")
+    }
+
+    let qcat = quote_ident(catalog_name)
+    if extra_opts.is_empty() {
+        "ATTACH ${quote_sql_str(source_uri)} AS ${qcat}"
+    } else {
+        "ATTACH ${quote_sql_str(source_uri)} AS ${qcat} (${std.text.join(extra_opts, ", ")})"
+    }
+}
+
+pub fn open_ducklake(
+    move base_opts: ProviderOptions,
+    lake_opts: DuckLakeOptions,
+    move models: ModelRegistry,
+) -> DbContext needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    let start_ns = std.perf.now_ns()
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .DuckLakeAttachStarting
+        operation: "DuckLakeAttach"
+        target: lake_opts.catalog_name.clone()
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+
+    let host_opts = ProviderOptions {
+        connection_string: "Data Source=:memory:"
+        profile: .DuckLake
+        ..base_opts
+    }.with_extension("ducklake", lake_opts.extension_mode)
+
+    let ctx = DbContext.open_with_models(move host_opts, move models) catch { e => {
+        DbDiagnostics.emit(OperationEventData {
+            event_id: .DuckLakeAttachFailed
+            operation: "DuckLakeAttach"
+            target: lake_opts.catalog_name.clone()
+            duration_us: (std.perf.now_ns() - start_ns) / 1000u64
+            rows_affected: .None
+            error_message: .Some(e.message.clone())
+        })
+        fail e
+    } }
+
+    let attach_res = try {
+        let primary_sql = build_ducklake_attach_sql(lake_opts, ctx.capabilities())?
+        let _ = ctx.execute_sql(primary_sql)?
+        for sec in lake_opts.secondary_attaches {
+            let sec_sql = build_ducklake_attach_sql_parts(
+                sec.catalog_name,
+                sec.attach_mode,
+                sec.read_only,
+                false,
+                .None,
+                .None,
+                .None,
+                ctx.capabilities(),
+            )?
+            let _ = ctx.execute_sql(sec_sql)?
+        }
+        let _ = ctx.execute_sql("USE ${quote_ident(lake_opts.catalog_name)}")?
+    }
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+    match attach_res {
+        .Ok(_) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .DuckLakeAttachCompleted
+                operation: "DuckLakeAttach"
+                target: lake_opts.catalog_name.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .None
+            })
+            ctx
+        },
+        .Err(err) => {
+            ctx.close()
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .DuckLakeAttachFailed
+                operation: "DuckLakeAttach"
+                target: lake_opts.catalog_name.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .Some(err.message.clone())
+            })
+            fail err
+        },
+    }
+}
+
+// --- Commit Metadata & Typed Maintenance Facade ---
+
+pub fn set_ducklake_commit_message(
+    ctx: DbContext,
+    catalog_name: str,
+    author: str,
+    message: str,
+    extra_info: Option<str>,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let sql = match extra_info {
+        .Some(info) => {
+            "CALL ducklake_set_commit_message(${quote_sql_str(catalog_name)}, ${quote_sql_str(author)}, ${quote_sql_str(message)}, extra_info => ${quote_sql_str(info)})"
+        },
+        .None => {
+            "CALL ducklake_set_commit_message(${quote_sql_str(catalog_name)}, ${quote_sql_str(author)}, ${quote_sql_str(message)})"
+        },
+    }
+    let _ = ctx.execute_sql(sql)?
+}
+
+@derive(Eq, Show)
+pub struct DuckLakeSnapshotInfo {
+    pub snapshot_id: i64
+    pub snapshot_time: str
+    pub commit_message: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct DuckLakeMaintenanceOptions {
+    pub dry_run: bool
+}
+
+pub fn DuckLakeMaintenanceOptions.safe_default() -> DuckLakeMaintenanceOptions {
+    DuckLakeMaintenanceOptions { dry_run: true }
+}
+
+pub fn DuckLakeMaintenanceOptions.execute() -> DuckLakeMaintenanceOptions {
+    DuckLakeMaintenanceOptions { dry_run: false }
+}
+
+pub struct DuckLakeMaintenance {
+    pub catalog_name: str
+}
+
+pub fn DbContext.ducklake(ctx: DbContext, move catalog_name: str) -> DuckLakeMaintenance fails { ProviderError } {
+    if !(ctx.capabilities().profile is .DuckLake) {
+        fail ProviderError.new(.UnsupportedOperation, "DuckLake maintenance facade requires BackendProfile.DuckLake")
+    }
+    DuckLakeMaintenance { catalog_name }
+}
+
+pub fn DuckLakeMaintenance.snapshots(
+    m: DuckLakeMaintenance,
+    ctx: DbContext,
+) -> Vec<DuckLakeSnapshotInfo> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT snapshot_id::BIGINT, CAST(snapshot_time AS VARCHAR), commit_message FROM ducklake_snapshots(${quote_sql_str(m.catalog_name)}) ORDER BY snapshot_id ASC",
+        [],
+    )?
+    let out: Vec<DuckLakeSnapshotInfo> = []
+    for r in rows {
+        let sid = match r[0] { .Int64(v) => v, _ => 0 }
+        let stime = match r[1] { .Varchar(s) => s.clone(), _ => "" }
+        let msg: Option<str> = match r[2] { .Varchar(s) => .Some(s.clone()), _ => .None }
+        out.push(DuckLakeSnapshotInfo {
+            snapshot_id: sid
+            snapshot_time: move stime
+            commit_message: move msg
+        })
+    }
+    out
+}
+
+pub fn DuckLakeMaintenance.expire_snapshots_sql(
+    m: DuckLakeMaintenance,
+    older_than_iso: Option<str>,
+    opts: DuckLakeMaintenanceOptions,
+) -> str {
+    let args: Vec<str> = [quote_sql_str(m.catalog_name)]
+    if older_than_iso is .Some(ts) {
+        args.push("older_than => TIMESTAMPTZ ${quote_sql_str(ts)}")
+    }
+    if opts.dry_run {
+        args.push("dry_run => true")
+    }
+    "CALL ducklake_expire_snapshots(${std.text.join(args, ", ")})"
+}
+
+pub fn DuckLakeMaintenance.expire_snapshots(
+    m: DuckLakeMaintenance,
+    ctx: DbContext,
+    older_than_iso: Option<str>,
+    opts: DuckLakeMaintenanceOptions,
+) -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    execute_prepared_rows(ctx.connection(), m.expire_snapshots_sql(older_than_iso, opts), [])?
+}
+
+pub fn DuckLakeMaintenance.cleanup_old_files_sql(
+    m: DuckLakeMaintenance,
+    opts: DuckLakeMaintenanceOptions,
+) -> str {
+    let dry = if opts.dry_run { ", dry_run => true" } else { "" }
+    "CALL ducklake_cleanup_old_files(${quote_sql_str(m.catalog_name)}, cleanup_all => true${dry})"
+}
+
+pub fn DuckLakeMaintenance.cleanup_old_files(
+    m: DuckLakeMaintenance,
+    ctx: DbContext,
+    opts: DuckLakeMaintenanceOptions,
+) -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    execute_prepared_rows(ctx.connection(), m.cleanup_old_files_sql(opts), [])?
+}
+
+pub fn DuckLakeMaintenance.delete_orphaned_files_sql(
+    m: DuckLakeMaintenance,
+    opts: DuckLakeMaintenanceOptions,
+) -> str {
+    let dry = if opts.dry_run { ", dry_run => true" } else { "" }
+    "CALL ducklake_delete_orphaned_files(${quote_sql_str(m.catalog_name)}, cleanup_all => true${dry})"
+}
+
+pub fn DuckLakeMaintenance.delete_orphaned_files(
+    m: DuckLakeMaintenance,
+    ctx: DbContext,
+    opts: DuckLakeMaintenanceOptions,
+) -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    execute_prepared_rows(ctx.connection(), m.delete_orphaned_files_sql(opts), [])?
+}
+
+pub fn DuckLakeMaintenance.flush_inlined_data(
+    m: DuckLakeMaintenance,
+    ctx: DbContext,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let _ = ctx.execute_sql("CALL ducklake_flush_inlined_data(${quote_sql_str(m.catalog_name)})")?
+}
+
+pub fn DuckLakeMaintenance.merge_adjacent_files(
+    m: DuckLakeMaintenance,
+    ctx: DbContext,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let _ = ctx.execute_sql("CALL ducklake_merge_adjacent_files(${quote_sql_str(m.catalog_name)})")?
+}
+
+pub fn DuckLakeMaintenance.rewrite_data_files(
+    m: DuckLakeMaintenance,
+    ctx: DbContext,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let _ = ctx.execute_sql("CALL ducklake_rewrite_data_files(${quote_sql_str(m.catalog_name)})")?
+}

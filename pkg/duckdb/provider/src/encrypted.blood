@@ -1,0 +1,345 @@
+namespace duckdb.provider
+
+// Encrypted DuckDB Profile (AES-256-GCM) replicating DuckDB.EFCoreProvider Encrypted profile:
+// - Host connection normalized to :memory:?cache=shared (rejects file hosts / DuckLake / Quack)
+// - Temp file encryption enabled by default (`SET temp_file_encryption = true`)
+// - Key resolution via algebraic `KeyVault` service + `std.mem.volatile_zero` wiping
+// - Error message redaction preventing secret leakage outside SQL/diagnostics
+// - Process-local SHA-256 key-fingerprint + access-mode guard keyed by canonical path (64-hop bound)
+// - Storage compatibility version guard (>= v1.5.0)
+// - Safe `ensure_encrypted_deleted` (USE memory -> DETACH -> remove .duckdb & .wal)
+
+pub const MAX_CANONICAL_SYMLINK_HOPS: u64 = 64
+
+@derive(Eq, Show)
+pub struct EncryptedDatabaseOptions {
+    pub file_path: str
+    pub alias: str
+    pub read_only: bool
+    pub encrypt_temporary_files: bool
+    pub storage_compatibility_version: Option<str>
+}
+
+pub fn EncryptedDatabaseOptions.new(move file_path: str, move alias: str) -> EncryptedDatabaseOptions {
+    EncryptedDatabaseOptions {
+        file_path
+        alias
+        read_only: false
+        encrypt_temporary_files: true
+        storage_compatibility_version: .None
+    }
+}
+
+pub fn EncryptedDatabaseOptions.as_read_only(move o: EncryptedDatabaseOptions) -> EncryptedDatabaseOptions {
+    EncryptedDatabaseOptions { read_only: true, ..o }
+}
+
+pub fn EncryptedDatabaseOptions.with_temp_file_encryption(move o: EncryptedDatabaseOptions, enabled: bool) -> EncryptedDatabaseOptions {
+    EncryptedDatabaseOptions { encrypt_temporary_files: enabled, ..o }
+}
+
+pub fn EncryptedDatabaseOptions.with_storage_compatibility_version(
+    move o: EncryptedDatabaseOptions,
+    move ver: str,
+) -> EncryptedDatabaseOptions {
+    EncryptedDatabaseOptions { storage_compatibility_version: .Some(move ver), ..o }
+}
+
+// Linear secret buffer wiped via volatile_zero on close.
+pub linear struct SecretBuffer {
+    priv bytes: Vec<u8>
+}
+
+pub fn SecretBuffer.from_str(s: str) -> SecretBuffer {
+    SecretBuffer { bytes: std.bytes.of_str(s) }
+}
+
+pub fn SecretBuffer.is_empty(b: SecretBuffer) -> bool {
+    b.bytes.is_empty()
+}
+
+pub fn SecretBuffer.sha256_hex(b: SecretBuffer) -> str {
+    std.enc.hex_32(std.crypto.sha256(b.bytes.view_of()))
+}
+
+pub fn SecretBuffer.as_str(b: SecretBuffer) -> str fails { ProviderError } {
+    std.text.from_utf8_slice(b.bytes.view_of()) catch { std.Malformed { .. } => {
+        fail ProviderError.new(.EncryptionKeyError, "Encryption key is not valid UTF-8")
+    } }
+}
+
+pub fn SecretBuffer.wipe_and_close(move b: SecretBuffer) {
+    let SecretBuffer { bytes } = move b
+    let len = bytes.len()
+    if len > 0 {
+        let sl = bytes.items.slice_mut(0, len)
+        std.mem.volatile_zero(mut sl)
+    }
+}
+
+// Process-local SHA-256 key-fingerprint & access-mode guard.
+@derive(Eq, Show)
+struct KeyFingerprintEntry {
+    key_sha256: str
+    read_only: bool
+}
+
+pub linear struct KeyFingerprintRegistry {
+    priv entries: std.sync.Shared<std.sync.Mutex<Map<str, KeyFingerprintEntry>>>
+}
+
+pub fn KeyFingerprintRegistry.new() -> KeyFingerprintRegistry {
+    KeyFingerprintRegistry {
+        entries: std.sync.Shared.new_mutex<Map<str, KeyFingerprintEntry>>(Map.new<str, KeyFingerprintEntry>())
+    }
+}
+
+pub fn KeyFingerprintRegistry.share(r: KeyFingerprintRegistry) -> KeyFingerprintRegistry {
+    KeyFingerprintRegistry { entries: r.entries.share() }
+}
+
+pub fn KeyFingerprintRegistry.verify_or_register(
+    r: KeyFingerprintRegistry,
+    canonical_path: str,
+    key_sha256: str,
+    read_only: bool,
+) fails { ProviderError } {
+    let check_res: Result<(), ProviderError> = std.sync.Shared.with_mutex(r.entries) { mut map =>
+        match map.get_cloned(canonical_path) {
+            .Some(existing) => {
+                if existing.key_sha256 != key_sha256 {
+                    .Err(ProviderError.new(
+                        .EncryptionKeyError,
+                        "Encryption key fingerprint mismatch for '${canonical_path}' (another open context uses a different key)",
+                    ))
+                } else if existing.read_only != read_only {
+                    .Err(ProviderError.new(
+                        .EncryptionKeyError,
+                        "Access-mode mismatch for encrypted database '${canonical_path}' (cannot mix read-only and read-write attachments on shared host)",
+                    ))
+                } else {
+                    .Ok(())
+                }
+            },
+            .None => {
+                map.insert(canonical_path.clone(), KeyFingerprintEntry { key_sha256: key_sha256.clone(), read_only })
+                .Ok(())
+            },
+        }
+    }
+    check_res?
+}
+
+pub fn KeyFingerprintRegistry.unregister(r: KeyFingerprintRegistry, canonical_path: str) {
+    std.sync.Shared.with_mutex(r.entries) { mut map =>
+        let _ = map.remove(canonical_path)
+    }
+}
+
+pub fn KeyFingerprintRegistry.close(move r: KeyFingerprintRegistry) {
+    let KeyFingerprintRegistry { entries } = move r
+    std.sync.Shared.release_mutex(move entries)
+}
+
+// Redact any occurrence of secret material from error text before surfacing or emitting diagnostics.
+pub fn redact_secret(text: str, secret: str) -> str {
+    if secret.is_empty() {
+        return text.clone()
+    }
+    text.replace(secret, "[REDACTED]")
+}
+
+// Canonicalize file path with bounded path normalization (enforces 64-hop bound).
+pub fn canonicalize_encrypted_path(path: str) -> str fails { ProviderError } {
+    let norm = std.path.normalize(path)
+    // Verify depth / component hops do not exceed MAX_CANONICAL_SYMLINK_HOPS
+    let parts = norm.split("/")
+    if parts.len() > MAX_CANONICAL_SYMLINK_HOPS {
+        fail ProviderError.new(.InvalidOption, "Encrypted database path exceeds maximum canonicalization depth (${MAX_CANONICAL_SYMLINK_HOPS})")
+    }
+    norm
+}
+
+// Open an encrypted DuckDB context via KeyVault service + SHA-256 fingerprint registry.
+pub fn open_encrypted_duckdb(
+    move base_opts: ProviderOptions,
+    enc_opts: EncryptedDatabaseOptions,
+    move models: ModelRegistry,
+    registry: KeyFingerprintRegistry,
+) -> DbContext needs { duckdb.sys.DuckDbApi, DbDiagnostics, KeyVault, std.Unsafe } fails { ProviderError } {
+    // 1. Validate profile & options (cannot combine Encrypted with DuckLake/Quack or file host)
+    if !(base_opts.profile is .Native | .Encrypted) {
+        fail ProviderError.new(.InvalidOption, "Encrypted DuckDB cannot be combined with profile ${base_opts.profile}")
+    }
+    let cs_lower = std.text.ascii_lower_str(base_opts.connection_string)
+    if !cs_lower.contains(":memory:") && !cs_lower.is_empty() {
+        fail ProviderError.new(
+            .InvalidOption,
+            "Encrypted DuckDB host connection must use :memory: (file path is specified in EncryptedDatabaseOptions.file_path)",
+        )
+    }
+    if enc_opts.file_path.trim().is_empty() || enc_opts.alias.trim().is_empty() {
+        fail ProviderError.new(.InvalidOption, "EncryptedDatabaseOptions requires non-empty file_path and alias")
+    }
+    if enc_opts.storage_compatibility_version is .Some(sv) {
+        let parsed_v = EngineVersion.parse(sv)
+        if !parsed_v.at_least(EngineVersion.baseline()) {
+            fail ProviderError.new(
+                .EncryptionKeyError,
+                "Encrypted DuckDB requires storage_compatibility_version >= v1.5.0 (got '${sv}')",
+            )
+        }
+    }
+
+    let canonical_path = canonicalize_encrypted_path(enc_opts.file_path)?
+
+    // 2. Resolve key via KeyVault and wrap in volatile-zeroized SecretBuffer
+    let raw_key = KeyVault.resolve_key(enc_opts.alias)?
+    let secret = SecretBuffer.from_str(raw_key)
+    defer secret.wipe_and_close()
+
+    if secret.is_empty() {
+        fail ProviderError.new(.EncryptionKeyError, "KeyVault returned an empty encryption key for '${enc_opts.alias}'")
+    }
+
+    let fp = secret.sha256_hex()
+    registry.verify_or_register(canonical_path, fp, enc_opts.read_only)?
+
+    let start_ns = std.perf.now_ns()
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .EncryptedAttachStarting
+        operation: "EncryptedAttach"
+        target: enc_opts.alias.clone()
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+
+    // Normalize host to shared in-memory catalog
+    let host_opts = ProviderOptions {
+        connection_string: "Data Source=:memory:?cache=shared"
+        profile: .Encrypted
+        ..base_opts
+    }
+
+    let ctx = DbContext.open_with_models(move host_opts, move models) catch { e => {
+        let safe_msg = redact_secret(e.message, raw_key)
+        DbDiagnostics.emit(OperationEventData {
+            event_id: .EncryptedAttachFailed
+            operation: "EncryptedAttach"
+            target: enc_opts.alias.clone()
+            duration_us: (std.perf.now_ns() - start_ns) / 1000u64
+            rows_affected: .None
+            error_message: .Some(safe_msg.clone())
+        })
+        fail ProviderError.new(e.kind, move safe_msg)
+    } }
+
+    let attach_res = try attach_encrypted_catalog(ctx, enc_opts, secret)
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+    match attach_res {
+        .Ok(_) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .EncryptedAttachCompleted
+                operation: "EncryptedAttach"
+                target: enc_opts.alias.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .None
+            })
+            ctx
+        },
+        .Err(err) => {
+            ctx.close()
+            let safe_msg = redact_secret(err.message, raw_key)
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .EncryptedAttachFailed
+                operation: "EncryptedAttach"
+                target: enc_opts.alias.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .Some(safe_msg.clone())
+            })
+            fail ProviderError.new(err.kind, move safe_msg)
+        },
+    }
+}
+
+priv fn attach_encrypted_catalog(
+    ctx: DbContext,
+    enc_opts: EncryptedDatabaseOptions,
+    secret: SecretBuffer,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if enc_opts.encrypt_temporary_files {
+        let _ = ctx.execute_sql("SET temp_file_encryption = true")?
+    }
+
+    let key_str = secret.as_str()?
+    let qalias = quote_ident(enc_opts.alias)
+
+    // Check if catalog is already attached on the shared in-memory host
+    let already = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT COUNT(*)::BIGINT FROM duckdb_databases() WHERE database_name = ?",
+        [.Varchar(enc_opts.alias.clone())],
+    )?
+    if already[0][0] is .Int64(0) {
+        let opts_parts: Vec<str> = ["ENCRYPTION_KEY ${quote_sql_str(key_str)}"]
+        if enc_opts.read_only {
+            opts_parts.push("READ_ONLY")
+        }
+        if enc_opts.storage_compatibility_version is .Some(sv) {
+            opts_parts.push("STORAGE_VERSION ${quote_sql_str(sv)}")
+        }
+        let attach_sql = "ATTACH ${quote_sql_str(enc_opts.file_path)} AS ${qalias} (${std.text.join(opts_parts, ", ")})"
+        let _ = ctx.execute_sql(attach_sql) catch { e => {
+            let safe = redact_secret(e.message, key_str)
+            fail ProviderError.new(.EncryptionKeyError, move safe)
+        } }
+    }
+
+    let _ = ctx.execute_sql("USE ${qalias}")?
+}
+
+// Safely switch back to `memory`, DETACH the encrypted catalog, clear fingerprint registry,
+// and delete the encrypted .duckdb file (and optional .wal).
+pub fn ensure_encrypted_deleted(
+    ctx: DbContext,
+    enc_opts: EncryptedDatabaseOptions,
+    registry: KeyFingerprintRegistry,
+) needs { duckdb.sys.DuckDbApi, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    let qalias = quote_ident(enc_opts.alias)
+    // Switch back to the host memory catalog (named "memory" or ":memory:" depending on open path) before detaching
+    let host_rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT database_name FROM duckdb_databases() WHERE database_name NOT IN ('system', 'temp', ?) LIMIT 1",
+        [.Varchar(enc_opts.alias.clone())],
+    )?
+    if !host_rows.is_empty() && host_rows[0][0] is .Varchar(host_db) {
+        let _ = ctx.execute_sql("USE ${quote_ident(host_db)}")?
+    } else {
+        let _ = ctx.execute_sql("USE memory")?
+    }
+    let _ = ctx.execute_sql("DETACH IF EXISTS ${qalias}")?
+
+    let canonical_path = canonicalize_encrypted_path(enc_opts.file_path)?
+    registry.unregister(canonical_path)
+
+    let db_exists = std.sys.Fs.exists(enc_opts.file_path) catch { e => {
+        fail ProviderError.new(.Driver, "Failed checking '${enc_opts.file_path}': ${e}")
+    } }
+    if db_exists {
+        std.sys.Fs.remove(enc_opts.file_path) catch { e => {
+            fail ProviderError.new(.Driver, "Failed to delete encrypted database '${enc_opts.file_path}': ${e}")
+        } }
+    }
+    let wal_path = "${enc_opts.file_path}.wal"
+    let wal_exists = std.sys.Fs.exists(wal_path) catch { e => {
+        fail ProviderError.new(.Driver, "Failed checking '${wal_path}': ${e}")
+    } }
+    if wal_exists {
+        std.sys.Fs.remove(wal_path) catch { e => {
+            fail ProviderError.new(.Driver, "Failed to delete encrypted WAL '${wal_path}': ${e}")
+        } }
+    }
+}

@@ -127,7 +127,7 @@ pub fn ConnectionString.parse(input: str) -> ConnectionString fails { DuckDbErro
 pub fn ConnectionString.native_open_path(cs: ConnectionString) -> Option<str> {
     match cs.data_source {
         .InMemoryPrivate => .None,
-        .InMemoryShared => .Some(":memory:?cache=shared"),
+        .InMemoryShared => .Some(":memory:"),
         .File(p) => .Some(p.clone()),
         .MotherDuck(uri) => .Some(uri.clone()),
     }

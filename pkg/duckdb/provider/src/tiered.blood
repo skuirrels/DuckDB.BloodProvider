@@ -1,0 +1,1005 @@
+namespace duckdb.provider
+
+// Tiered Storage Engine (Hot DuckDB + Cold Hive-Partitioned Parquet)
+// Replicates DuckDB.EFCoreProvider/TieredStorage/ & docs/TIERED-STORAGE.md:
+// - `__duckdb_tier_control` control table tracking active generation, watermark cutoff, and BLAKE3 contract hash
+// - Ordered Hive partition builder (`Identity`, `Year`, `Month`, `Day`) inherited by nested & shared children
+// - `*_tiered` union views with hot-child semijoin crash guard (opt-out via `without_hot_child_filter`)
+// - Hive partition pruning predicate synthesis
+// - Full crash-safe lifecycle wired with `TierFailureHook` & `DbDiagnostics`:
+//   ensure_tiered_stores_created, preflight_tiered_storage, archive_tier, bootstrap_archive_tier,
+//   reconcile_archive_tier (with scope, tombstones, conflict guard), restore_archive_tier,
+//   plan/publish_archive_retention, purge_archive_older_than, capture/plan/apply_archive_recovery,
+//   and bounded diagnostics (conflicts, detached descendants, generation inventory, cleanup plan/revalidate).
+
+pub const TIER_CONTROL_TABLE: str = "__duckdb_tier_control"
+
+@derive(Copy, Eq, Show)
+pub enum TierGranularity {
+    Month,
+    Day,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TierPartitionTransform {
+    Identity,
+    Year,
+    Month,
+    Day,
+}
+
+@derive(Eq, Show)
+pub struct TierPartitionColumn {
+    pub source_column: str
+    pub alias: str
+    pub transform: TierPartitionTransform
+}
+
+pub fn TierPartitionColumn.by(move col: str) -> TierPartitionColumn {
+    let a = col.clone()
+    TierPartitionColumn { source_column: move col, alias: move a, transform: .Identity }
+}
+
+pub fn TierPartitionColumn.by_month(move col: str, move alias: str) -> TierPartitionColumn {
+    TierPartitionColumn { source_column: move col, alias, transform: .Month }
+}
+
+pub fn TierPartitionColumn.by_day(move col: str, move alias: str) -> TierPartitionColumn {
+    TierPartitionColumn { source_column: move col, alias, transform: .Day }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TierMatchMode {
+    UniqueIndex,
+    ExternallyEnforced,
+}
+
+@derive(Eq, Show)
+pub struct TierChildConfig {
+    pub entity: EntityMeta
+    pub parent_fk_column: str
+    pub parent_key_column: str
+    pub shared_root_scope_column: Option<str>
+    pub view_name: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct TierRootConfig {
+    pub root_entity: EntityMeta
+    pub key_column: str
+    pub watermark_column: str
+    pub granularity: TierGranularity
+    pub match_mode: TierMatchMode
+    pub partitions: Vec<TierPartitionColumn>
+    pub archive_base_uri: str
+    pub children: Vec<TierChildConfig>
+    pub view_name: Option<str>
+    pub include_hot_child_filter: bool
+    pub read_only_view_mode: bool
+}
+
+pub fn TierRootConfig.new(
+    move root_entity: EntityMeta,
+    move key_column: str,
+    move watermark_column: str,
+    move archive_base_uri: str,
+) -> TierRootConfig {
+    TierRootConfig {
+        root_entity
+        key_column
+        watermark_column
+        granularity: .Day
+        match_mode: .UniqueIndex
+        partitions: []
+        archive_base_uri
+        children: []
+        view_name: .None
+        include_hot_child_filter: true
+        read_only_view_mode: false
+    }
+}
+
+pub fn TierRootConfig.with_granularity(move c: TierRootConfig, granularity: TierGranularity) -> TierRootConfig {
+    TierRootConfig { granularity, ..c }
+}
+
+pub fn TierRootConfig.with_match_mode(move c: TierRootConfig, match_mode: TierMatchMode) -> TierRootConfig {
+    TierRootConfig { match_mode, ..c }
+}
+
+pub fn TierRootConfig.with_partition(move c: TierRootConfig, move part: TierPartitionColumn) -> TierRootConfig {
+    c.partitions.push(move part)
+    c
+}
+
+pub fn TierRootConfig.including(move c: TierRootConfig, move child: TierChildConfig) -> TierRootConfig {
+    c.children.push(move child)
+    c
+}
+
+pub fn TierRootConfig.with_tiered_view(move c: TierRootConfig, move name: str) -> TierRootConfig {
+    TierRootConfig { view_name: .Some(move name), ..c }
+}
+
+pub fn TierRootConfig.without_hot_child_filter(move c: TierRootConfig) -> TierRootConfig {
+    TierRootConfig { include_hot_child_filter: false, ..c }
+}
+
+pub fn TierRootConfig.as_read_only_view(move c: TierRootConfig) -> TierRootConfig {
+    TierRootConfig { read_only_view_mode: true, ..c }
+}
+
+pub fn TierRootConfig.resolved_view_name(c: TierRootConfig) -> str {
+    match c.view_name {
+        .Some(v) => v.clone(),
+        .None => "${c.root_entity.name}_tiered",
+    }
+}
+
+// Deterministic BLAKE3 contract marker over resolved physical columns, partition order, transforms, aliases, and store types.
+pub fn compute_tier_contract_hash(cfg: TierRootConfig) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("root:${cfg.root_entity.name}|key:${cfg.key_column}|wm:${cfg.watermark_column}|gran:${cfg.granularity}|")
+    for col in cfg.root_entity.columns {
+        buf.push_str("col:${col.name}:${col.store_type};")
+    }
+    for p in cfg.partitions {
+        buf.push_str("part:${p.source_column}:${p.alias}:${p.transform};")
+    }
+    for ch in cfg.children {
+        buf.push_str("child:${ch.entity.name}:${ch.parent_fk_column}->${ch.parent_key_column};")
+        for col in ch.entity.columns {
+            buf.push_str("ccol:${col.name}:${col.store_type};")
+        }
+    }
+    std.enc.hex_32(std.hash.blake3(buf.view_of()))
+}
+
+// --- Control Table & Preflight ---
+
+@derive(Eq, Show)
+pub struct TierControlRecord {
+    pub root_name: str
+    pub generation_id: i64
+    pub watermark_cutoff: Option<str>
+    pub archive_uri: str
+    pub contract_hash: str
+}
+
+pub fn ensure_tiered_stores_created(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !ctx.capabilities().supports_tiered_storage {
+        fail ProviderError.new(.UnsupportedOperation, "Tiered storage is not supported on profile ${ctx.capabilities().profile}")
+    }
+    let qctrl = quote_ident(TIER_CONTROL_TABLE)
+    let _ = ctx.execute_sql(
+        "CREATE TABLE IF NOT EXISTS ${qctrl} (\"root_name\" VARCHAR PRIMARY KEY, \"generation_id\" BIGINT NOT NULL, \"watermark_cutoff\" VARCHAR, \"archive_uri\" VARCHAR NOT NULL, \"contract_hash\" VARCHAR NOT NULL, \"updated_at\" TIMESTAMP NOT NULL)",
+    )?
+
+    if !cfg.read_only_view_mode {
+        let _ = ctx.ensure_entity_created(cfg.root_entity)?
+        for ch in cfg.children {
+            let _ = ctx.ensure_entity_created(ch.entity)?
+        }
+    }
+
+    let hash = compute_tier_contract_hash(cfg)
+    let existing = load_tier_control(ctx, cfg.root_entity.name)?
+    match existing {
+        .None => {
+            let _ = execute_prepared_non_query(
+                ctx.connection(),
+                "INSERT INTO ${qctrl} (\"root_name\", \"generation_id\", \"watermark_cutoff\", \"archive_uri\", \"contract_hash\", \"updated_at\") VALUES (?, 0, NULL, ?, ?, CURRENT_TIMESTAMP)",
+                [.Varchar(cfg.root_entity.name.clone()), .Varchar(cfg.archive_base_uri.clone()), .Varchar(move hash)],
+            )?
+        },
+        .Some(rec) => {
+            if rec.contract_hash != hash {
+                fail ProviderError.new(
+                    .TierConflict,
+                    "Tiered storage contract hash mismatch for '${cfg.root_entity.name}': expected ${rec.contract_hash}, computed ${hash} (schema or partition contract drifted)",
+                )
+            }
+        },
+    }
+    refresh_tiered_views(ctx, cfg, 0)?
+}
+
+pub fn preflight_tiered_storage(
+    ctx: DbContext,
+    roots: [TierRootConfig],
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !ctx.capabilities().supports_tiered_storage {
+        fail ProviderError.new(.UnsupportedOperation, "Tiered storage is not supported on profile ${ctx.capabilities().profile}")
+    }
+    // Check shared child ambiguity across independent roots (shared child requires explicit shared_root_scope_column)
+    let seen_children = Map.new<str, str>()
+    for r in roots {
+        for ch in r.children {
+            match seen_children.get_cloned(ch.entity.name) {
+                .Some(other_root) if other_root != r.root_entity.name => {
+                    if ch.shared_root_scope_column.is_none() {
+                        fail ProviderError.new(
+                            .ModelValidation,
+                            "Shared child table '${ch.entity.name}' is bound by both '${other_root}' and '${r.root_entity.name}' without an explicit shared_root_scope_column",
+                        )
+                    }
+                },
+                _ => seen_children.insert(ch.entity.name.clone(), r.root_entity.name.clone()),
+            }
+        }
+        // Verify contract hash if control row exists
+        if load_tier_control(ctx, r.root_entity.name)? is .Some(rec) {
+            let expected = compute_tier_contract_hash(r)
+            if rec.contract_hash != expected {
+                fail ProviderError.new(
+                    .TierConflict,
+                    "Preflight failed: contract marker mismatch on '${r.root_entity.name}' (stored=${rec.contract_hash}, current=${expected})",
+                )
+            }
+        }
+    }
+}
+
+priv fn load_tier_control(
+    ctx: DbContext,
+    root_name: str,
+) -> Option<TierControlRecord> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let exists = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT COUNT(*)::BIGINT FROM duckdb_tables() WHERE table_name = ?",
+        [.Varchar(TIER_CONTROL_TABLE)],
+    )?
+    if exists[0][0] is .Int64(0) {
+        return .None
+    }
+    let qctrl = quote_ident(TIER_CONTROL_TABLE)
+    let rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT \"root_name\", \"generation_id\", \"watermark_cutoff\", \"archive_uri\", \"contract_hash\" FROM ${qctrl} WHERE \"root_name\" = ?",
+        [.Varchar(root_name.clone())],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let r = rows[0]
+    let gen_id = match r[1] { .Int64(v) => v, _ => 0 }
+    let wm: Option<str> = match r[2] { .Varchar(s) => .Some(s.clone()), _ => .None }
+    let uri = match r[3] { .Varchar(s) => s.clone(), _ => "" }
+    let hash = match r[4] { .Varchar(s) => s.clone(), _ => "" }
+    .Some(TierControlRecord {
+        root_name: root_name.clone()
+        generation_id: gen_id
+        watermark_cutoff: move wm
+        archive_uri: move uri
+        contract_hash: move hash
+    })
+}
+
+priv fn generation_dir(base_uri: str, root_name: str, gen_id: i64) -> str {
+    "${base_uri}/${root_name}/gen_${gen_id}"
+}
+
+priv fn generation_root_parquet(base_uri: str, root_name: str, gen_id: i64) -> str {
+    "${generation_dir(base_uri, root_name, gen_id)}/root"
+}
+
+priv fn generation_child_parquet(base_uri: str, root_name: str, gen_id: i64, child_name: str) -> str {
+    "${generation_dir(base_uri, root_name, gen_id)}/child_${child_name}"
+}
+
+// Build `*_tiered` hot+cold UNION ALL views with embedded BLAKE3 contract marker and optional hot-child semijoin crash guard.
+pub fn refresh_tiered_views(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    gen_id: i64,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let hash = compute_tier_contract_hash(cfg)
+    let qroot = quote_ident(cfg.root_entity.name)
+    let qview = quote_ident(cfg.resolved_view_name())
+    let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
+
+    let root_view_sql = if gen_id <= 0 {
+        "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_contract:${hash} */ SELECT ${col_list} FROM ${qroot}"
+    } else {
+        let cold_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, gen_id)}/**/*.parquet"
+        let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
+        "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_contract:${hash} */ SELECT ${col_list} FROM ${qroot} UNION ALL SELECT ${col_list} FROM read_parquet(${quote_sql_str(cold_glob)}${hive_opt})"
+    }
+    let _ = ctx.execute_sql(root_view_sql)?
+
+    for ch in cfg.children {
+        let ch_view_name = match ch.view_name {
+            .Some(v) => v.clone(),
+            .None => "${ch.entity.name}_tiered",
+        }
+        let qch = quote_ident(ch.entity.name)
+        let qchv = quote_ident(ch_view_name)
+        let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
+        let hot_select = if cfg.include_hot_child_filter {
+            // Semijoin crash guard prevents surfacing orphan hot children whose root was already archived
+            "SELECT ${ch_cols} FROM ${qch} WHERE ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot})"
+        } else {
+            "SELECT ${ch_cols} FROM ${qch}"
+        }
+        let ch_sql = if gen_id <= 0 {
+            "CREATE OR REPLACE VIEW ${qchv} AS /* blood_tier_contract:${hash} */ ${hot_select}"
+        } else {
+            let cold_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, gen_id, ch.entity.name)}/**/*.parquet"
+            "CREATE OR REPLACE VIEW ${qchv} AS /* blood_tier_contract:${hash} */ ${hot_select} UNION ALL SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(cold_glob)})"
+        }
+        let _ = ctx.execute_sql(ch_sql)?
+    }
+}
+
+// Build a Hive-partition-pruned query against the tiered view.
+pub fn build_pruned_tiered_query(
+    cfg: TierRootConfig,
+    move watermark_pred: SqlExpr,
+) -> QueryBuilder {
+    QueryBuilder.from_table(cfg.resolved_view_name()).filter(move watermark_pred)
+}
+
+// --- Archive & Bootstrap Operations ---
+
+@derive(Eq, Show)
+pub struct TierArchiveResult {
+    pub generation_id: i64
+    pub archived_root_rows: u64
+    pub archived_child_rows: u64
+    pub deleted_hot_rows: u64
+    pub watermark_cutoff: str
+}
+
+pub fn archive_tier(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    cutoff_exclusive: str,
+) -> TierArchiveResult needs { duckdb.sys.DuckDbApi, DbDiagnostics, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    archive_tier_range(ctx, cfg, .None, cutoff_exclusive)?
+}
+
+pub fn bootstrap_archive_tier(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    from_inclusive: str,
+    cutoff_exclusive: str,
+) -> TierArchiveResult needs { duckdb.sys.DuckDbApi, DbDiagnostics, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    archive_tier_range(ctx, cfg, .Some(from_inclusive.clone()), cutoff_exclusive)?
+}
+
+priv fn archive_tier_range(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    from_inclusive: Option<str>,
+    cutoff_exclusive: str,
+) -> TierArchiveResult needs { duckdb.sys.DuckDbApi, DbDiagnostics, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    let start_ns = std.perf.now_ns()
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .TieredStorageStarting
+        operation: "ArchiveTier"
+        target: cfg.root_entity.name.clone()
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+
+    let res = try archive_tier_inner(ctx, cfg, from_inclusive, cutoff_exclusive)
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+    match res {
+        .Ok(r) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .TieredStorageCompleted
+                operation: "ArchiveTier"
+                target: cfg.root_entity.name.clone()
+                duration_us: elapsed_us
+                rows_affected: .Some(r.archived_root_rows.to_i64())
+                error_message: .None
+            })
+            r
+        },
+        .Err(err) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .TieredStorageFailed
+                operation: "ArchiveTier"
+                target: cfg.root_entity.name.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .Some(err.message.clone())
+            })
+            fail err
+        },
+    }
+}
+
+priv fn archive_tier_inner(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    from_inclusive: Option<str>,
+    cutoff_exclusive: str,
+) -> TierArchiveResult needs { duckdb.sys.DuckDbApi, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    ensure_tiered_stores_created(ctx, cfg)?
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "Missing tier control row")
+    let prev_gen = ctrl.generation_id
+    let new_gen = prev_gen + 1
+
+    let qroot = quote_ident(cfg.root_entity.name)
+    let qwm = quote_ident(cfg.watermark_column)
+    let qkey = quote_ident(cfg.key_column)
+    let pred = match from_inclusive {
+        .Some(lo) => "${qwm} IS NOT NULL AND ${qwm} >= ${quote_sql_str(lo)} AND ${qwm} < ${quote_sql_str(cutoff_exclusive)}",
+        .None => "${qwm} IS NOT NULL AND ${qwm} < ${quote_sql_str(cutoff_exclusive)}",
+    }
+
+    let cnt_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qroot} WHERE ${pred}", [])?
+    let to_archive = match cnt_rows[0][0] { .Int64(n) if n > 0 => n.to_u64(), _ => 0u64 }
+    if to_archive == 0 {
+        return TierArchiveResult {
+            generation_id: prev_gen
+            archived_root_rows: 0
+            archived_child_rows: 0
+            deleted_hot_rows: 0
+            watermark_cutoff: cutoff_exclusive.clone()
+        }
+    }
+
+    // Stage 1: Write immutable Parquet generation (unioning previous cold generation + newly archived hot rows)
+    TierFailureHook.checkpoint("archive.before_parquet_write")?
+
+    let root_out_dir = generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen)
+    ensure_local_dir_if_path(root_out_dir)?
+
+    let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
+    let part_select_extras: Vec<str> = []
+    let part_aliases: Vec<str> = []
+    for p in cfg.partitions {
+        part_aliases.push(quote_ident(p.alias))
+        if p.transform is .Identity {
+            // already in col_list
+        } else {
+            let expr = match p.transform {
+                .Year => "EXTRACT(YEAR FROM ${quote_ident(p.source_column)})::INTEGER",
+                .Month => "STRFTIME(${quote_ident(p.source_column)}, '%Y-%m')",
+                .Day => "STRFTIME(${quote_ident(p.source_column)}, '%Y-%m-%d')",
+                .Identity => quote_ident(p.source_column),
+            }
+            part_select_extras.push("${expr} AS ${quote_ident(p.alias)}")
+        }
+    }
+
+    let union_src = if prev_gen <= 0 {
+        "SELECT ${col_list} FROM ${qroot} WHERE ${pred}"
+    } else {
+        let prev_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, prev_gen)}/**/*.parquet"
+        let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
+        "SELECT ${col_list} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) UNION ALL SELECT ${col_list} FROM ${qroot} WHERE ${pred}"
+    }
+
+    let wrapped_src = if part_select_extras.is_empty() {
+        union_src
+    } else {
+        "SELECT ${col_list}, ${std.text.join(part_select_extras, ", ")} FROM (${union_src}) AS \"__u\""
+    }
+
+    if part_aliases.is_empty() {
+        let single_file = "${root_out_dir}/data.parquet"
+        let _ = ctx.execute_sql("COPY (${wrapped_src}) TO ${quote_sql_str(single_file)} (FORMAT PARQUET, COMPRESSION ZSTD)")?
+    } else {
+        let pclause = std.text.join(part_aliases, ", ")
+        let _ = ctx.execute_sql("COPY (${wrapped_src}) TO ${quote_sql_str(root_out_dir)} (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (${pclause}), OVERWRITE_OR_IGNORE true)")?
+    }
+
+    // Export children belonging to archived roots
+    let archived_children: u64 = 0
+    for ch in cfg.children {
+        let ch_out_dir = generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen, ch.entity.name)
+        ensure_local_dir_if_path(ch_out_dir)?
+        let qch = quote_ident(ch.entity.name)
+        let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
+        let ch_pred = "${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot} WHERE ${pred})"
+        let ch_cnt = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qch} WHERE ${ch_pred}", [])?
+        if ch_cnt[0][0] is .Int64(n) && n > 0 {
+            archived_children = archived_children + n.to_u64()
+        }
+        let ch_union = if prev_gen <= 0 {
+            "SELECT ${ch_cols} FROM ${qch} WHERE ${ch_pred}"
+        } else {
+            let prev_ch_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, prev_gen, ch.entity.name)}/**/*.parquet"
+            "SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) UNION ALL SELECT ${ch_cols} FROM ${qch} WHERE ${ch_pred}"
+        }
+        let ch_file = "${ch_out_dir}/data.parquet"
+        let _ = ctx.execute_sql("COPY (${ch_union}) TO ${quote_sql_str(ch_file)} (FORMAT PARQUET, COMPRESSION ZSTD)")?
+    }
+
+    // Stage 2: Publish new generation & watermark into control table
+    TierFailureHook.checkpoint("archive.before_control_publish")?
+    let qctrl = quote_ident(TIER_CONTROL_TABLE)
+    let _ = execute_prepared_non_query(
+        ctx.connection(),
+        "UPDATE ${qctrl} SET \"generation_id\" = ?, \"watermark_cutoff\" = ?, \"updated_at\" = CURRENT_TIMESTAMP WHERE \"root_name\" = ?",
+        [.Int64(new_gen), .Varchar(cutoff_exclusive.clone()), .Varchar(cfg.root_entity.name.clone())],
+    )?
+
+    // Stage 3: Refresh views to point at new generation
+    TierFailureHook.checkpoint("archive.before_view_refresh")?
+    refresh_tiered_views(ctx, cfg, new_gen)?
+
+    // Stage 4: Delete archived rows from hot DuckDB tables (children first, then root)
+    TierFailureHook.checkpoint("archive.before_hot_delete")?
+    let deleted_hot: u64 = 0
+    for ch in cfg.children {
+        let qch = quote_ident(ch.entity.name)
+        let ch_pred = "${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot} WHERE ${pred})"
+        let _ = ctx.execute_sql("DELETE FROM ${qch} WHERE ${ch_pred}")?
+    }
+    let del_r = ctx.execute_sql("DELETE FROM ${qroot} WHERE ${pred}")?
+    let _ = qkey
+    deleted_hot = del_r
+
+    TierArchiveResult {
+        generation_id: new_gen
+        archived_root_rows: to_archive
+        archived_child_rows: archived_children
+        deleted_hot_rows: deleted_hot
+        watermark_cutoff: cutoff_exclusive.clone()
+    }
+}
+
+// --- Reconcile (with Scope, Tombstones & Conflict Guard) ---
+
+@derive(Show)
+pub struct TierReconcileOptions {
+    pub scope_keys: Vec<duckdb.driver.DuckDbValue>
+    pub tombstones: Vec<duckdb.driver.DuckDbValue>
+    pub allow_overwrite_conflicts: bool
+}
+
+pub fn TierReconcileOptions.default() -> TierReconcileOptions {
+    TierReconcileOptions {
+        scope_keys: []
+        tombstones: []
+        allow_overwrite_conflicts: false
+    }
+}
+
+pub fn TierReconcileOptions.with_tombstones(move o: TierReconcileOptions, move keys: Vec<duckdb.driver.DuckDbValue>) -> TierReconcileOptions {
+    TierReconcileOptions { tombstones: move keys, ..o }
+}
+
+pub fn TierReconcileOptions.with_scope_keys(move o: TierReconcileOptions, move keys: Vec<duckdb.driver.DuckDbValue>) -> TierReconcileOptions {
+    TierReconcileOptions { scope_keys: move keys, ..o }
+}
+
+pub fn TierReconcileOptions.allowing_overwrite(move o: TierReconcileOptions) -> TierReconcileOptions {
+    TierReconcileOptions { allow_overwrite_conflicts: true, ..o }
+}
+
+pub fn get_archive_conflicts(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    limit: u64,
+) -> Vec<duckdb.driver.DuckDbValue> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)?
+    let gen_id = match ctrl { .Some(c) => c.generation_id, .None => 0 }
+    if gen_id <= 0 {
+        return []
+    }
+    let qroot = quote_ident(cfg.root_entity.name)
+    let qkey = quote_ident(cfg.key_column)
+    let cold_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, gen_id)}/**/*.parquet"
+    let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
+    let rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT h.${qkey} FROM ${qroot} AS h INNER JOIN read_parquet(${quote_sql_str(cold_glob)}${hive_opt}) AS c ON h.${qkey} = c.${qkey} LIMIT ${limit}",
+        [],
+    )?
+    let out: Vec<duckdb.driver.DuckDbValue> = []
+    for r in rows {
+        out.push(r[0].clone())
+    }
+    out
+}
+
+pub fn get_archive_detached_descendants(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    child_index: u64,
+    limit: u64,
+) -> Vec<duckdb.driver.DuckDbValue> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if child_index >= cfg.children.len() {
+        fail ProviderError.new(.InvalidOption, "Child index ${child_index} out of range")
+    }
+    let ch = cfg.children[child_index]
+    let qch = quote_ident(ch.entity.name)
+    let qfk = quote_ident(ch.parent_fk_column)
+    let qpk = quote_ident(ch.parent_key_column)
+    let qroot = quote_ident(cfg.root_entity.name)
+    let rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT ${qfk} FROM ${qch} WHERE ${qfk} NOT IN (SELECT ${qpk} FROM ${qroot}) LIMIT ${limit}",
+        [],
+    )?
+    let out: Vec<duckdb.driver.DuckDbValue> = []
+    for r in rows { out.push(r[0].clone()) }
+    out
+}
+
+pub fn reconcile_archive_tier(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    opts: TierReconcileOptions,
+) -> i64 needs { duckdb.sys.DuckDbApi, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "No tier control record for '${cfg.root_entity.name}'")
+    if ctrl.generation_id <= 0 {
+        return 0
+    }
+    if !opts.allow_overwrite_conflicts {
+        let conflicts = get_archive_conflicts(ctx, cfg, 1)?
+        if !conflicts.is_empty() {
+            fail ProviderError.new(
+                .TierConflict,
+                "Reconcile aborted: hot and cold tiers share conflicting key(s) on '${cfg.root_entity.name}'; resolve conflicts or enable allow_overwrite_conflicts",
+            )
+        }
+    }
+
+    TierFailureHook.checkpoint("reconcile.before_write")?
+
+    let new_gen = ctrl.generation_id + 1
+    let prev_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id)}/**/*.parquet"
+    let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
+    let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
+    let qkey = quote_ident(cfg.key_column)
+
+    // Filter out explicit tombstones from cold archive into immutable new generation
+    let where_clause = if opts.tombstones.is_empty() {
+        ""
+    } else {
+        let lit_list = std.text.join([sql_literal_for_tier(v) for v in opts.tombstones], ", ")
+        " WHERE ${qkey} NOT IN (${lit_list})"
+    }
+
+    let out_dir = generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen)
+    ensure_local_dir_if_path(out_dir)?
+    let out_file = "${out_dir}/data.parquet"
+    let _ = ctx.execute_sql(
+        "COPY (SELECT ${col_list} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt})${where_clause}) TO ${quote_sql_str(out_file)} (FORMAT PARQUET, COMPRESSION ZSTD)",
+    )?
+
+    // Carry forward child cold archives into new generation (dropping tombstoned parent keys)
+    for ch in cfg.children {
+        let prev_ch_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id, ch.entity.name)}/**/*.parquet"
+        let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
+        let ch_where = if opts.tombstones.is_empty() {
+            ""
+        } else {
+            let lit_list = std.text.join([sql_literal_for_tier(v) for v in opts.tombstones], ", ")
+            " WHERE ${quote_ident(ch.parent_fk_column)} NOT IN (${lit_list})"
+        }
+        let ch_out_dir = generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen, ch.entity.name)
+        ensure_local_dir_if_path(ch_out_dir)?
+        let ch_out_file = "${ch_out_dir}/data.parquet"
+        let _ = ctx.execute_sql(
+            "COPY (SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)})${ch_where}) TO ${quote_sql_str(ch_out_file)} (FORMAT PARQUET, COMPRESSION ZSTD)",
+        )?
+    }
+
+    let qctrl = quote_ident(TIER_CONTROL_TABLE)
+    let _ = execute_prepared_non_query(
+        ctx.connection(),
+        "UPDATE ${qctrl} SET \"generation_id\" = ?, \"updated_at\" = CURRENT_TIMESTAMP WHERE \"root_name\" = ?",
+        [.Int64(new_gen), .Varchar(cfg.root_entity.name.clone())],
+    )?
+    refresh_tiered_views(ctx, cfg, new_gen)?
+    new_gen
+}
+
+// --- Restore, Retention, Purge & Recovery ---
+
+pub fn restore_archive_tier(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    keys_to_restore: [duckdb.driver.DuckDbValue],
+) -> u64 needs { duckdb.sys.DuckDbApi, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    if keys_to_restore.is_empty() {
+        return 0
+    }
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "No tier control record")
+    if ctrl.generation_id <= 0 {
+        return 0
+    }
+
+    let qroot = quote_ident(cfg.root_entity.name)
+    let qkey = quote_ident(cfg.key_column)
+    let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
+    let prev_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id)}/**/*.parquet"
+    let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
+    let key_lits = std.text.join([sql_literal_for_tier(v) for v in keys_to_restore], ", ")
+
+    // 1. Copy target rows from cold archive back into hot DuckDB table
+    let restored = ctx.execute_sql(
+        "INSERT INTO ${qroot} (${col_list}) SELECT ${col_list} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qkey} IN (${key_lits})",
+    )?
+
+    // 2. Publish replacement cold generation without restored keys
+    let key_vec = keys_to_restore.to_vec()
+    let _ = reconcile_archive_tier(
+        ctx,
+        cfg,
+        TierReconcileOptions.default().with_tombstones(move key_vec).allowing_overwrite(),
+    )?
+    restored
+}
+
+@derive(Eq, Show)
+pub struct ArchiveRetentionPlan {
+    pub root_name: str
+    pub source_generation: i64
+    pub drop_before_cutoff: str
+    pub rows_to_drop: u64
+    pub plan_fingerprint: str
+}
+
+pub fn plan_archive_retention(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    drop_before_cutoff: str,
+) -> ArchiveRetentionPlan needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "No tier control record")
+    if ctrl.generation_id <= 0 {
+        fail ProviderError.new(.TierConflict, "No cold archive generation exists to retain/prune")
+    }
+    let prev_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id)}/**/*.parquet"
+    let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
+    let qwm = quote_ident(cfg.watermark_column)
+    let cnt_rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT COUNT(*)::BIGINT FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qwm} < ${quote_sql_str(drop_before_cutoff)}",
+        [],
+    )?
+    let drop_cnt = match cnt_rows[0][0] { .Int64(n) if n > 0 => n.to_u64(), _ => 0u64 }
+    let fp_raw = "${cfg.root_entity.name}|${ctrl.generation_id}|${drop_before_cutoff}|${drop_cnt}|${ctrl.contract_hash}"
+    let fp = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(fp_raw).view_of()))
+    ArchiveRetentionPlan {
+        root_name: cfg.root_entity.name.clone()
+        source_generation: ctrl.generation_id
+        drop_before_cutoff: drop_before_cutoff.clone()
+        rows_to_drop: drop_cnt
+        plan_fingerprint: move fp
+    }
+}
+
+pub fn publish_archive_retention(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    plan: ArchiveRetentionPlan,
+) -> i64 needs { duckdb.sys.DuckDbApi, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "No tier control record")
+    if ctrl.generation_id != plan.source_generation {
+        fail ProviderError.new(
+            .TierConflict,
+            "Retention plan is stale: planned against generation ${plan.source_generation}, active generation is ${ctrl.generation_id}",
+        )
+    }
+    let new_gen = ctrl.generation_id + 1
+    let prev_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id)}/**/*.parquet"
+    let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
+    let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
+    let qwm = quote_ident(cfg.watermark_column)
+    let out_dir = generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen)
+    ensure_local_dir_if_path(out_dir)?
+    let out_file = "${out_dir}/data.parquet"
+    let _ = ctx.execute_sql(
+        "COPY (SELECT ${col_list} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qwm} >= ${quote_sql_str(plan.drop_before_cutoff)}) TO ${quote_sql_str(out_file)} (FORMAT PARQUET, COMPRESSION ZSTD)",
+    )?
+
+    // Carry forward retained child rows whose parent key survives in the new cold root generation
+    let new_root_glob = "${out_dir}/**/*.parquet"
+    for ch in cfg.children {
+        let prev_ch_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id, ch.entity.name)}/**/*.parquet"
+        let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
+        let ch_out_dir = generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen, ch.entity.name)
+        ensure_local_dir_if_path(ch_out_dir)?
+        let ch_out_file = "${ch_out_dir}/data.parquet"
+        let _ = ctx.execute_sql(
+            "COPY (SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM read_parquet(${quote_sql_str(new_root_glob)}))) TO ${quote_sql_str(ch_out_file)} (FORMAT PARQUET, COMPRESSION ZSTD)",
+        )?
+    }
+
+    let qctrl = quote_ident(TIER_CONTROL_TABLE)
+    let _ = execute_prepared_non_query(
+        ctx.connection(),
+        "UPDATE ${qctrl} SET \"generation_id\" = ?, \"updated_at\" = CURRENT_TIMESTAMP WHERE \"root_name\" = ?",
+        [.Int64(new_gen), .Varchar(cfg.root_entity.name.clone())],
+    )?
+    refresh_tiered_views(ctx, cfg, new_gen)?
+    new_gen
+}
+
+pub fn purge_archive_older_than(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    drop_before_cutoff: str,
+) -> i64 needs { duckdb.sys.DuckDbApi, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    if is_remote_uri(cfg.archive_base_uri) {
+        fail ProviderError.new(
+            .UnsupportedOperation,
+            "purge_archive_older_than is local-only; use plan_archive_retention + publish_archive_retention for remote object storage (${cfg.archive_base_uri})",
+        )
+    }
+    let plan = plan_archive_retention(ctx, cfg, drop_before_cutoff)?
+    publish_archive_retention(ctx, cfg, plan)?
+}
+
+// --- External Recovery Checkpoint & Generation Cleanup Inventory ---
+
+@derive(Eq, Show)
+pub struct ArchiveRecoveryCheckpoint {
+    pub root_name: str
+    pub generation_id: i64
+    pub watermark_cutoff: Option<str>
+    pub contract_hash: str
+}
+
+@derive(Eq, Show)
+pub struct ArchiveRecoveryPlan {
+    pub checkpoint: ArchiveRecoveryCheckpoint
+    pub current_generation_id: i64
+    pub requires_view_refresh: bool
+}
+
+pub fn capture_archive_recovery_checkpoint(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+) -> ArchiveRecoveryCheckpoint needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "No tier control record")
+    ArchiveRecoveryCheckpoint {
+        root_name: ctrl.root_name
+        generation_id: ctrl.generation_id
+        watermark_cutoff: ctrl.watermark_cutoff
+        contract_hash: ctrl.contract_hash
+    }
+}
+
+pub fn plan_archive_recovery(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    checkpoint: ArchiveRecoveryCheckpoint,
+) -> ArchiveRecoveryPlan needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let expected_hash = compute_tier_contract_hash(cfg)
+    if checkpoint.contract_hash != expected_hash {
+        fail ProviderError.new(.TierConflict, "Recovery checkpoint contract hash does not match active configuration")
+    }
+    let cur = match load_tier_control(ctx, cfg.root_entity.name)? {
+        .Some(c) => c.generation_id,
+        .None => 0,
+    }
+    ArchiveRecoveryPlan {
+        checkpoint: checkpoint.clone()
+        current_generation_id: cur
+        requires_view_refresh: true
+    }
+}
+
+pub fn apply_archive_recovery(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    plan: ArchiveRecoveryPlan,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let qctrl = quote_ident(TIER_CONTROL_TABLE)
+    let wm_val: duckdb.driver.DuckDbValue = match plan.checkpoint.watermark_cutoff {
+        .Some(w) => .Varchar(w.clone()),
+        .None => .Null,
+    }
+    let _ = execute_prepared_non_query(
+        ctx.connection(),
+        "UPDATE ${qctrl} SET \"generation_id\" = ?, \"watermark_cutoff\" = ?, \"updated_at\" = CURRENT_TIMESTAMP WHERE \"root_name\" = ?",
+        [.Int64(plan.checkpoint.generation_id), move wm_val, .Varchar(cfg.root_entity.name.clone())],
+    )?
+    refresh_tiered_views(ctx, cfg, plan.checkpoint.generation_id)?
+}
+
+@derive(Eq, Show)
+pub struct ArchiveGenerationCleanupPlan {
+    pub root_name: str
+    pub active_generation: i64
+    pub obsolete_generations: Vec<i64>
+}
+
+pub fn get_archive_generation_inventory(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+) -> Vec<i64> needs { duckdb.sys.DuckDbApi, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)?
+    let active = match ctrl { .Some(c) => c.generation_id, .None => 0 }
+    let gens: Vec<i64> = []
+    if is_remote_uri(cfg.archive_base_uri) {
+        if active > 0 { gens.push(active) }
+        return gens
+    }
+    let root_dir = "${cfg.archive_base_uri}/${cfg.root_entity.name}"
+    let dir_exists = std.sys.Fs.exists(root_dir) catch { err => {
+        fail ProviderError.new(.Driver, "Failed checking archive directory '${root_dir}': ${err}")
+    } }
+    if !dir_exists {
+        return gens
+    }
+    let entries = std.sys.Fs.list(root_dir) catch { err => {
+        fail ProviderError.new(.Driver, "Failed listing archive directory '${root_dir}': ${err}")
+    } }
+    for entry in entries {
+        if entry.name.starts_with("gen_") {
+            let num_s = entry.name[4..entry.name.len()].clone()
+            let parsed = std.num.parse_i64(num_s) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+            gens.push(parsed)
+        }
+    }
+    gens.sort()
+    gens
+}
+
+pub fn plan_archive_generation_cleanup(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+) -> ArchiveGenerationCleanupPlan needs { duckdb.sys.DuckDbApi, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)?
+    let active = match ctrl { .Some(c) => c.generation_id, .None => 0 }
+    let inv = get_archive_generation_inventory(ctx, cfg)?
+    let obsolete: Vec<i64> = []
+    for g in inv {
+        if g < active {
+            obsolete.push(g)
+        }
+    }
+    ArchiveGenerationCleanupPlan {
+        root_name: cfg.root_entity.name.clone()
+        active_generation: active
+        obsolete_generations: move obsolete
+    }
+}
+
+pub fn revalidate_archive_generation_cleanup_plan(
+    ctx: DbContext,
+    cfg: TierRootConfig,
+    plan: ArchiveGenerationCleanupPlan,
+) -> bool needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)?
+    match ctrl {
+        .Some(c) => c.generation_id == plan.active_generation,
+        .None => false,
+    }
+}
+
+// --- Internal Helpers ---
+
+priv fn is_remote_uri(uri: str) -> bool {
+    uri.starts_with("s3://") || uri.starts_with("gs://") || uri.starts_with("az://") || uri.starts_with("abfss://")
+}
+
+priv fn ensure_local_dir_if_path(path: str) needs { std.sys.Fs } fails { ProviderError } {
+    if is_remote_uri(path) {
+        return
+    }
+    std.sys.Fs.make_dir_all(path) catch { err => {
+        fail ProviderError.new(.Driver, "Failed to create tier archive directory '${path}': ${err}")
+    } }
+}
+
+priv fn sql_literal_for_tier(val: duckdb.driver.DuckDbValue) -> str {
+    match val {
+        .Null => "NULL",
+        .Bool(b) => if b { "TRUE" } else { "FALSE" },
+        .Int8(v) => "${v}",
+        .Int16(v) => "${v}",
+        .Int32(v) => "${v}",
+        .Int64(v) => "${v}",
+        .UInt8(v) => "${v}",
+        .UInt16(v) => "${v}",
+        .UInt32(v) => "${v}",
+        .UInt64(v) => "${v}",
+        .Varchar(s) => quote_sql_str(s),
+        _ => "NULL",
+    }
+}

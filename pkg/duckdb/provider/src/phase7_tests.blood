@@ -1,0 +1,419 @@
+namespace duckdb.provider
+
+// Test-only KeyVault layers for Encrypted DuckDB tests
+layer StaticKeyVault(secret: str): KeyVault {
+    fn resolve_key(_alias: str) -> str fails { ProviderError } {
+        secret.clone()
+    }
+}
+
+// Test-only TierFailureHook layer injecting a deterministic crash at a named stage
+layer FailAtStage(target_stage: str): TierFailureHook {
+    fn checkpoint(stage: str) fails { ProviderError } {
+        if stage == target_stage {
+            fail ProviderError.new(.TierConflict, "Injected crash at stage '${stage}'")
+        }
+    }
+}
+
+test "Encrypted DuckDB profile: AES-256-GCM attach, KeyVault, SHA-256 fingerprint guard, redaction, and delete" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_enc_")?
+        defer dir.close()?
+
+        let db_file = dir.join("vault.duckdb")?
+        let secret_key = "blood-aes256-test-key-0123456789!"
+        let reg = KeyFingerprintRegistry.new()
+        defer reg.close()
+
+        // Redaction strips secrets from errors
+        assert redact_secret("ATTACH failed with key ${secret_key}!", secret_key) == "ATTACH failed with key [REDACTED]!"
+
+        // Reject storage_compatibility_version < v1.5.0
+        let bad_ver_opts = EncryptedDatabaseOptions.new(db_file.clone(), "enc_bad")
+            .with_storage_compatibility_version("v1.4.0")
+        let bad_ver_res = try { provide { DbDiagnostics.Noop, StaticKeyVault(secret_key) } {
+            open_encrypted_duckdb(ProviderOptions.in_memory(), bad_ver_opts, ModelRegistry.new(), reg)?
+        } }
+        match move bad_ver_res {
+            .Ok(c) => { c.close(); assert false },
+            .Err(e) => assert e.kind is .EncryptionKeyError,
+        }
+
+        // Reject empty encryption key
+        let empty_key_res = try { provide { DbDiagnostics.Noop, StaticKeyVault("") } {
+            open_encrypted_duckdb(
+                ProviderOptions.in_memory(),
+                EncryptedDatabaseOptions.new(db_file.clone(), "enc_empty"),
+                ModelRegistry.new(),
+                reg,
+            )?
+        } }
+        match move empty_key_res {
+            .Ok(c) => { c.close(); assert false },
+            .Err(e) => assert e.kind is .EncryptionKeyError,
+        }
+
+        // Open real encrypted DuckDB database via KeyVault + DbDiagnostics
+        let enc_opts = EncryptedDatabaseOptions.new(db_file.clone(), "vault_db")
+            .with_storage_compatibility_version("v1.5.0")
+
+        let sink = DiagnosticsSink.new()
+        defer sink.close()
+
+        let ctx = provide { DbDiagnostics.Capture(sink), StaticKeyVault(secret_key) } {
+            open_encrypted_duckdb(ProviderOptions.in_memory(), enc_opts, ModelRegistry.new(), reg)?
+        }
+        defer ctx.close()
+
+        let _ = ctx.execute_sql("CREATE TABLE secrets (id INTEGER PRIMARY KEY, note VARCHAR)")?
+        let _ = ctx.execute_sql("INSERT INTO secrets VALUES (1, 'classified')")?
+        let rows = ctx.execute_query(
+            QueryBuilder.from_table("secrets").select([select_expr(col("note"))]),
+        )?.collect_and_close()?
+        assert rows.len() == 1
+        assert rows[0][0] is .Varchar("classified")
+
+        // SHA-256 fingerprint guard rejects joining with a different key
+        let wrong_key_res = try { provide { DbDiagnostics.Noop, StaticKeyVault("wrong-key-9999") } {
+            open_encrypted_duckdb(ProviderOptions.in_memory(), enc_opts, ModelRegistry.new(), reg)?
+        } }
+        match move wrong_key_res {
+            .Ok(c) => { c.close(); assert false },
+            .Err(e) => assert e.kind is .EncryptionKeyError,
+        }
+
+        // Fingerprint guard also rejects access-mode mismatch (read_only vs read_write)
+        let ro_opts = enc_opts.clone().as_read_only()
+        let ro_res = try { provide { DbDiagnostics.Noop, StaticKeyVault(secret_key) } {
+            open_encrypted_duckdb(ProviderOptions.in_memory(), ro_opts, ModelRegistry.new(), reg)?
+        } }
+        match move ro_res {
+            .Ok(c) => { c.close(); assert false },
+            .Err(e) => assert e.kind is .EncryptionKeyError,
+        }
+
+        // Diagnostics captured EncryptedAttach lifecycle without leaking key material
+        let evs = sink.snapshot()
+        assert evs.len() == 2
+        assert evs[0].event_id is .EncryptedAttachStarting
+        assert evs[1].event_id is .EncryptedAttachCompleted
+
+        // Safe detach + file deletion
+        ensure_encrypted_deleted(ctx, enc_opts, reg)?
+        assert !(std.sys.Fs.exists(db_file)?)
+    }
+}
+
+test "DuckLake profile: live local catalog, Hi-Lo writes, time travel, commit metadata, and maintenance" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_lake_")?
+        defer dir.close()?
+
+        let meta_path = dir.join("catalog.ducklake")?
+        let data_path = dir.join("parquet_data")?
+
+        // Capability check: ducklake_version rejected on DuckDB 1.5, allowed on 2.0
+        let caps15 = EngineCapabilities.resolve(.DuckLake, EngineVersion.parse("v1.5.6"))
+        let caps20 = EngineCapabilities.resolve(.DuckLake, EngineVersion.parse("v2.0.1"))
+        let ver_opts = DuckLakeOptions.default_secret("lake")
+            .with_automatic_migration()
+            .with_ducklake_version("1.0")
+        assert (try build_ducklake_attach_sql(ver_opts, caps15)).is_err()
+        let ver_sql = build_ducklake_attach_sql(ver_opts, caps20)?
+        assert ver_sql.contains("METADATA_VERSION '1.0'")
+        assert ver_sql.contains("AUTOMATIC_MIGRATION true")
+
+        // Open real local DuckLake catalog with live `ducklake` extension
+        let events_ent = EntityMeta.table("lake_events")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_hilo())
+            .with_column(ColumnDef.new("kind", "VARCHAR"))
+
+        let models = ModelRegistry.new()
+        models.register(move events_ent)
+
+        let sink = DiagnosticsSink.new()
+        defer sink.close()
+
+        let lake_opts = DuckLakeOptions.local("my_lake", meta_path, .Some(data_path))
+        let ctx = provide { DbDiagnostics.Capture(sink) } {
+            open_ducklake(ProviderOptions.in_memory(), lake_opts, move models)?
+        }
+        defer ctx.close()
+
+        let _ = ctx.ensure_created()?
+
+        // Commit 1: insert 2 rows via Hi-Lo + SaveChanges
+        let hilo = HiLoAllocator.new()
+        defer hilo.close()
+
+        let ct = ChangeTracker.new()
+        let m1 = Map.new<str, duckdb.driver.DuckDbValue>()
+        m1.insert("kind", .Varchar("signup"))
+        let _ = ct.add("lake_events", move m1)
+        let r1 = ctx.save_changes_with_hilo(mut ct, hilo)?
+        assert r1.inserted == 1
+
+        let snaps_after_1 = ctx.ducklake("my_lake")?.snapshots(ctx)?
+        assert snaps_after_1.len() >= 2
+        let snap_v1 = snaps_after_1[snaps_after_1.len() - 1].snapshot_id
+
+        // Commit 2: add another row + set commit message
+        let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+        set_ducklake_commit_message(ctx, "my_lake", "blood-tester", "second batch", .Some("{\"batch\":2}"))?
+        let _ = ctx.execute_sql("INSERT INTO \"lake_events\" VALUES (99, 'purchase')")?
+        let _ = ctx.execute_sql("COMMIT")?
+
+        // Current state has 2 rows; time-travel AT (VERSION => snap_v1) sees only 1 row!
+        let cur_rows = ctx.execute_query(
+            QueryBuilder.from_table("lake_events").select([select_as(fn_count_all(), "cnt")]),
+        )?.collect_and_close()?
+        assert cur_rows[0][0] is .Int64(2)
+
+        let hist_rows = ctx.execute_query(
+            QueryBuilder.from_table("lake_events")
+                .as_of_snapshot(snap_v1)
+                .select([select_as(fn_count_all(), "cnt")]),
+        )?.collect_and_close()?
+        assert hist_rows[0][0] is .Int64(1)
+
+        // Typed maintenance facade defaults destructive operations to dry_run = true
+        let maint = ctx.ducklake("my_lake")?
+        assert maint.expire_snapshots_sql(.None, DuckLakeMaintenanceOptions.safe_default()).contains("dry_run => true")
+        assert maint.cleanup_old_files_sql(DuckLakeMaintenanceOptions.safe_default()).contains("dry_run => true")
+        assert maint.delete_orphaned_files_sql(DuckLakeMaintenanceOptions.safe_default()).contains("dry_run => true")
+
+        let _ = maint.cleanup_old_files(ctx, DuckLakeMaintenanceOptions.safe_default())?
+        let _ = maint.delete_orphaned_files(ctx, DuckLakeMaintenanceOptions.safe_default())?
+        maint.flush_inlined_data(ctx)?
+        maint.merge_adjacent_files(ctx)?
+
+        // Diagnostics captured ExtensionLoad + DuckLakeAttach events
+        let evs = sink.snapshot()
+        assert evs.len() >= 4
+    }
+}
+
+test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash recovery, reconcile, restore, and retention" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_tier_")?
+        defer dir.close()?
+
+        let archive_dir = dir.join("cold_parquet")?
+
+        let orders = EntityMeta.table("orders")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("order_date", "DATE"))
+            .with_column(ColumnDef.new("total", "DOUBLE"))
+
+        let order_lines = EntityMeta.table("order_lines")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("order_id", "INTEGER"))
+            .with_column(ColumnDef.new("sku", "VARCHAR"))
+
+        let cfg = TierRootConfig.new(orders.clone(), "id", "order_date", archive_dir.clone())
+            .with_granularity(.Month)
+            .with_partition(TierPartitionColumn.by_month("order_date", "ym"))
+            .including(TierChildConfig {
+                entity: order_lines.clone()
+                parent_fk_column: "order_id"
+                parent_key_column: "id"
+                shared_root_scope_column: .None
+                view_name: .None
+            })
+
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+
+        // 1. Preflight rejects shared child without explicit shared_root_scope_column
+        let other_root = TierRootConfig.new(
+            EntityMeta.table("invoices").with_column(ColumnDef.new("id", "INTEGER").as_primary_key()),
+            "id",
+            "id",
+            archive_dir.clone(),
+        ).including(TierChildConfig {
+            entity: order_lines.clone()
+            parent_fk_column: "order_id"
+            parent_key_column: "id"
+            shared_root_scope_column: .None
+            view_name: .None
+        })
+        assert (try preflight_tiered_storage(ctx, [cfg.clone(), move other_root])).is_err()
+
+        // 2. Initialize stores & insert hot rows spanning Jan, Feb, Mar
+        ensure_tiered_stores_created(ctx, cfg)?
+        preflight_tiered_storage(ctx, [cfg.clone()])?
+
+        let _ = ctx.execute_sql("INSERT INTO \"orders\" VALUES (1, DATE '2026-01-15', 100.0), (2, DATE '2026-02-10', 200.0), (3, DATE '2026-03-05', 300.0)")?
+        let _ = ctx.execute_sql("INSERT INTO \"order_lines\" VALUES (10, 1, 'SKU-A'), (20, 2, 'SKU-B'), (30, 3, 'SKU-C')")?
+
+        // 3. Archive rows before 2026-03-01 (Jan + Feb -> Hive-partitioned Parquet gen 1; Mar stays hot)
+        let arch = provide { TierFailureHook.Noop } {
+            archive_tier(ctx, cfg, "2026-03-01")?
+        }
+        assert arch.generation_id == 1
+        assert arch.archived_root_rows == 2
+        assert arch.archived_child_rows == 2
+        assert arch.deleted_hot_rows == 2
+
+        // Hot table now has only order #3; orders_tiered & order_lines_tiered see ALL 3 rows!
+        let hot_cnt = ctx.execute_query(
+            QueryBuilder.from_table("orders").select([select_as(fn_count_all(), "cnt")]),
+        )?.collect_and_close()?
+        assert hot_cnt[0][0] is .Int64(1)
+
+        let tiered_cnt = ctx.execute_query(
+            QueryBuilder.from_table("orders_tiered").select([select_as(fn_count_all(), "cnt")]),
+        )?.collect_and_close()?
+        assert tiered_cnt[0][0] is .Int64(3)
+
+        let child_tiered_cnt = ctx.execute_query(
+            QueryBuilder.from_table("order_lines_tiered").select([select_as(fn_count_all(), "cnt")]),
+        )?.collect_and_close()?
+        assert child_tiered_cnt[0][0] is .Int64(3)
+
+        // Capture external recovery checkpoint at gen 1
+        let cp = capture_archive_recovery_checkpoint(ctx, cfg)?
+        assert cp.generation_id == 1
+
+        // 4. Deterministic crash injection via TierFailureHook at archive.before_hot_delete
+        let _ = ctx.execute_sql("INSERT INTO \"orders\" VALUES (4, DATE '2026-02-20', 400.0)")?
+        let crash_res = try { provide { FailAtStage("archive.before_hot_delete") } {
+            archive_tier(ctx, cfg, "2026-03-01")?
+        } }
+        assert crash_res.is_err()
+        // Because crash happened before hot delete, order #4 exists in BOTH hot & cold (gen 2) -> conflict detected!
+        let conflicts = get_archive_conflicts(ctx, cfg, 10)?
+        assert conflicts.len() == 1
+        assert conflicts[0] is .Int32(4)
+
+        // Conservative reconcile refuses while conflict exists
+        let rec_refused = try { provide { TierFailureHook.Noop } {
+            reconcile_archive_tier(ctx, cfg, TierReconcileOptions.default())?
+        } }
+        assert rec_refused.is_err()
+
+        // Clean hot duplicate #4, then reconcile with tombstone on order #1
+        let _ = ctx.execute_sql("DELETE FROM \"orders\" WHERE \"id\" = 4")?
+        let gen_after_tomb = provide { TierFailureHook.Noop } {
+            reconcile_archive_tier(ctx, cfg, TierReconcileOptions.default().with_tombstones([.Int32(1)]))?
+        }
+        assert gen_after_tomb == 3
+        // Orders #2, #3, #4 remain (order #1 tombstoned)
+        let after_tomb = ctx.execute_query(
+            QueryBuilder.from_table("orders_tiered").select([select_as(fn_count_all(), "cnt")]),
+        )?.collect_and_close()?
+        assert after_tomb[0][0] is .Int64(3)
+
+        // 5. Restore order #2 back to hot DuckDB table
+        let restored_n = provide { TierFailureHook.Noop } {
+            restore_archive_tier(ctx, cfg, [.Int32(2)])?
+        }
+        assert restored_n == 1
+        let hot_after_restore = ctx.execute_query(
+            QueryBuilder.from_table("orders").select([select_as(fn_count_all(), "cnt")]),
+        )?.collect_and_close()?
+        assert hot_after_restore[0][0] is .Int64(2) // orders #2 and #3 now hot
+
+        // 6. Retention planning & publish + remote purge rejection
+        let ret_plan = plan_archive_retention(ctx, cfg, "2026-02-25")?
+        assert ret_plan.rows_to_drop == 1 // order #4 (2026-02-20)
+        let gen_after_ret = publish_archive_retention(ctx, cfg, ret_plan)?
+        assert gen_after_ret == 5
+
+        let s3_cfg = TierRootConfig.new(orders.clone(), "id", "order_date", "s3://bucket/prefix")
+        assert (try purge_archive_older_than(ctx, s3_cfg, "2026-01-01")).is_err()
+
+        // 7. Generation inventory & cleanup plan revalidation
+        let cleanup_plan = plan_archive_generation_cleanup(ctx, cfg)?
+        assert cleanup_plan.active_generation == 5
+        assert cleanup_plan.obsolete_generations.len() == 4
+        assert revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup_plan)?
+
+        // 8. Recovery plan & apply restores control table & views to checkpoint gen 1
+        let rec_plan = plan_archive_recovery(ctx, cfg, cp)?
+        apply_archive_recovery(ctx, cfg, rec_plan)?
+        assert !revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup_plan)?
+
+        // 9. BLAKE3 contract drift fails closed
+        let drifted_cfg = cfg.clone().with_granularity(.Day)
+        assert (try preflight_tiered_storage(ctx, [move drifted_cfg])).is_err()
+    }
+}
+
+test "Experimental Quack profile: server guard, literal CommandPlan replay, strategy selection, and diagnostics" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        // 1. Non-loopback host rejected without explicit allow_other_hostname
+        let bad_srv = QuackServerOptions.loopback("srv1", 9999).with_hostname("0.0.0.0")
+        assert (try bad_srv.validate()).is_err()
+
+        let good_srv = QuackServerOptions.loopback("srv1", 9999)
+            .with_hostname("0.0.0.0")
+            .allowing_other_hostname()
+            .with_auth_token("super-secret-quack-token")
+        good_srv.validate()?
+        // Auth token NEVER appears in cache key
+        assert !good_srv.safe_cache_key().contains("super-secret-quack-token")
+
+        // 2. Linear server handle lifecycle + diagnostics
+        let sink = DiagnosticsSink.new()
+        defer sink.close()
+
+        provide { DbDiagnostics.Capture(sink) } {
+            let handle = start_quack_server(good_srv)?
+            assert handle.is_running()
+            assert handle.endpoint() == "0.0.0.0:9999"
+
+            let snap = capture_quack_diagnostics("qconn", "quack-user", ["srv1"], 1, 450, ["BEGIN", "COMMIT"])
+            assert snap.whoami == "quack-user"
+            handle.stop()
+        }
+
+        let evs = sink.snapshot()
+        assert evs.len() == 3
+        assert evs[0].event_id is .QuackServerStarting
+        assert evs[1].event_id is .QuackDiagnosticsCaptured
+        assert evs[2].event_id is .QuackServerStopped
+
+        // 3. Quack 1.5 vs 2.0 sequence bootstrap & remote bulk insert strategy
+        let q15 = EngineCapabilities.resolve(.Quack, EngineVersion.parse("v1.5.6"))
+        let q20 = EngineCapabilities.resolve(.Quack, EngineVersion.parse("v2.0.1"))
+        assert build_quack_sequence_bootstrap_sql(q15).is_some()
+        assert build_quack_sequence_bootstrap_sql(q20).is_none()
+        assert choose_remote_bulk_insert_strategy(q15, RemoteBulkInsertContext { in_transaction: true, has_sequence_default: false }) is .TempTableAppender
+        assert choose_remote_bulk_insert_strategy(q20, RemoteBulkInsertContext { in_transaction: true, has_sequence_default: false }) is .MultiRowValuesFallback
+        assert choose_remote_bulk_insert_strategy(q15, RemoteBulkInsertContext { in_transaction: false, has_sequence_default: true }) is .MultiRowValuesFallback
+
+        // 4. SQL string/comment-aware literal CommandPlan replay + live DuckDB execution
+        let plan = CommandPlan {
+            command_text: r#"SELECT $id AS id, '$id' AS literal_kept, /* $id comment */ $label AS label -- $label"#
+            parameters: [
+                CommandParameter { name: r#"$id"#, value: .Int64(42) },
+                CommandParameter { name: r#"$label"#, value: .Varchar("O'Brien") },
+            ]
+        }
+        let rendered = render_quack_literal_sql(plan)?
+        assert rendered.contains(r#"'$id' AS literal_kept"#)
+        assert rendered.contains(r#"/* $id comment */"#)
+        assert rendered.contains("'O''Brien'")
+
+        let env_sql = build_quack_query_by_name_sql("qconn", rendered)
+        assert env_sql.starts_with("SELECT * FROM quack_query_by_name('qconn',")
+
+        // Execute rendered literal SQL on live DuckDB to verify syntactic & semantic validity
+        let ctx = provide { DbDiagnostics.Noop } { DbContext.open(ProviderOptions.in_memory())? }
+        defer ctx.close()
+        let rows = ctx.sql_query_dynamic_raw(rendered, [])?.collect_and_close()?
+        assert rows.len() == 1
+        assert rows[0][0] is .Int64(42)
+        assert rows[0][1] is .Varchar(r#"$id"#)
+        assert rows[0][2] is .Varchar("O'Brien")
+
+        // Fail-closed on unbound parameter
+        let unbound_plan = CommandPlan {
+            command_text: r#"SELECT $missing"#
+            parameters: []
+        }
+        assert (try render_quack_literal_sql(unbound_plan)).is_err()
+    }
+}

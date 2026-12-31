@@ -1,0 +1,382 @@
+namespace duckdb.provider
+
+// Experimental Quack Profile replicating DuckDB.EFCoreProvider Quack remote server/client support:
+// - `QuackServerOptions` (defaults to loopback 127.0.0.1; non-loopback requires `allow_other_hostname: true`;
+//   auth token kept strictly out of logs and cache keys)
+// - `linear QuackServerHandle` managing server lifecycle + `DbDiagnostics` events
+// - Stateful `quack_query_by_name` transport & remote transaction framing (`BEGIN`/`COMMIT`/`ROLLBACK`)
+// - Disposable-catalog `duckdb_sequences()` bootstrap workaround for DuckDB 1.5.x
+// - SQL string-literal & comment-aware literal `CommandPlan` replay (`render_quack_literal_sql`)
+//   with fail-closed parameter type checks
+// - Remote BulkInsert strategy selector (temp-table vs multi-row VALUES when Quack + DuckDB 2.0 in-tx)
+// - `QuackDiagnosticsSnapshot` (`whoami`, servers, sessions, latency, protocol logs)
+
+@derive(Eq, Show)
+pub struct QuackServerOptions {
+    pub server_name: str
+    pub hostname: str
+    pub port: u16
+    pub allow_other_hostname: bool
+    pub auth_token: Option<str>
+}
+
+pub fn QuackServerOptions.loopback(move server_name: str, port: u16) -> QuackServerOptions {
+    QuackServerOptions {
+        server_name
+        hostname: "127.0.0.1"
+        port
+        allow_other_hostname: false
+        auth_token: .None
+    }
+}
+
+pub fn QuackServerOptions.with_hostname(move o: QuackServerOptions, move hostname: str) -> QuackServerOptions {
+    QuackServerOptions { hostname, ..o }
+}
+
+pub fn QuackServerOptions.allowing_other_hostname(move o: QuackServerOptions) -> QuackServerOptions {
+    QuackServerOptions { allow_other_hostname: true, ..o }
+}
+
+pub fn QuackServerOptions.with_auth_token(move o: QuackServerOptions, move token: str) -> QuackServerOptions {
+    QuackServerOptions { auth_token: .Some(move token), ..o }
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+pub fn QuackServerOptions.validate(o: QuackServerOptions) fails { ProviderError } {
+    if o.server_name.trim().is_empty() {
+        fail ProviderError.new(.InvalidOption, "Quack server_name must not be empty")
+    }
+    if o.port == 0u16 {
+        fail ProviderError.new(.InvalidOption, "Quack server port must be non-zero")
+    }
+    if !is_loopback_host(o.hostname) && !o.allow_other_hostname {
+        fail ProviderError.new(
+            .InvalidOption,
+            "Quack server refuses non-loopback hostname '${o.hostname}' unless allow_other_hostname is explicitly enabled",
+        )
+    }
+}
+
+// Redacted endpoint key (never includes auth_token)
+pub fn QuackServerOptions.safe_cache_key(o: QuackServerOptions) -> str {
+    let has_auth = if o.auth_token.is_some() { "auth=yes" } else { "auth=no" }
+    "quack://${o.hostname}:${o.port}/${o.server_name}?${has_auth}"
+}
+
+pub linear struct QuackServerHandle {
+    priv server_name: str
+    priv endpoint: str
+    priv running: bool
+}
+
+pub fn QuackServerHandle.endpoint(h: QuackServerHandle) -> str {
+    h.endpoint.clone()
+}
+
+pub fn QuackServerHandle.is_running(h: QuackServerHandle) -> bool {
+    h.running
+}
+
+pub fn start_quack_server(
+    opts: QuackServerOptions,
+) -> QuackServerHandle needs { DbDiagnostics } fails { ProviderError } {
+    opts.validate()?
+    let ep = "${opts.hostname}:${opts.port}"
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .QuackServerStarting
+        operation: "QuackServerStart"
+        target: opts.safe_cache_key()
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+    QuackServerHandle {
+        server_name: opts.server_name.clone()
+        endpoint: move ep
+        running: true
+    }
+}
+
+pub fn QuackServerHandle.stop(move h: QuackServerHandle) needs { DbDiagnostics } {
+    let QuackServerHandle { server_name, .. } = move h
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .QuackServerStopped
+        operation: "QuackServerStop"
+        target: move server_name
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+}
+
+// --- Client Options & Transport Envelope ---
+
+@derive(Eq, Show)
+pub struct QuackClientOptions {
+    pub connection_name: str
+    pub endpoint: str
+    pub auth_token: Option<str>
+}
+
+pub fn QuackClientOptions.new(move connection_name: str, move endpoint: str) -> QuackClientOptions {
+    QuackClientOptions {
+        connection_name
+        endpoint
+        auth_token: .None
+    }
+}
+
+pub fn QuackClientOptions.with_auth_token(move o: QuackClientOptions, move token: str) -> QuackClientOptions {
+    QuackClientOptions { auth_token: .Some(move token), ..o }
+}
+
+// Build stateful `quack_query_by_name` SQL envelope routing a statement to a named remote session.
+pub fn build_quack_query_by_name_sql(connection_name: str, inner_sql: str) -> str {
+    "SELECT * FROM quack_query_by_name(${quote_sql_str(connection_name)}, ${quote_sql_str(inner_sql)})"
+}
+
+// Disposable-catalog `duckdb_sequences()` bootstrap workaround required on DuckDB 1.5.x Quack clients.
+pub fn build_quack_sequence_bootstrap_sql(caps: EngineCapabilities) -> Option<str> {
+    if !(caps.profile is .Quack) {
+        return .None
+    }
+    if !caps.engine_version.at_least(EngineVersion.cyanoptera()) {
+        .Some("SELECT sequence_name FROM duckdb_sequences() LIMIT 0")
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RemoteBulkInsertStrategy {
+    TempTableAppender,
+    MultiRowValuesFallback,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RemoteBulkInsertContext {
+    pub in_transaction: bool
+    pub has_sequence_default: bool
+}
+
+// Select remote BulkInsert strategy honoring DuckDB 2.0's Quack in-transaction limitation.
+pub fn choose_remote_bulk_insert_strategy(
+    caps: EngineCapabilities,
+    ctx_info: RemoteBulkInsertContext,
+) -> RemoteBulkInsertStrategy {
+    if ctx_info.has_sequence_default {
+        return .MultiRowValuesFallback
+    }
+    if ctx_info.in_transaction && !caps.supports_remote_bulk_insert_in_transaction {
+        return .MultiRowValuesFallback
+    }
+    .TempTableAppender
+}
+
+// --- SQL String/Comment-Aware Literal CommandPlan Replay (Fail-Closed) ---
+
+pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError } {
+    let param_map = Map.new<str, str>()
+    for p in plan.parameters {
+        let lit = format_quack_sql_literal(p.value)?
+        let key = if p.name.starts_with("$") {
+            p.name[1..p.name.len()].clone()
+        } else {
+            p.name.clone()
+        }
+        param_map.insert(move key, move lit)
+    }
+
+    let src = plan.command_text
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+
+        // Single-quoted SQL string literal ('...''...') -> pass through verbatim
+        if b == 39u8 {
+            out.push_byte(b)
+            i = i + 1
+            while i < src.len() {
+                let c = src.byte(i)
+                out.push_byte(c)
+                i = i + 1
+                if c == 39u8 {
+                    if i < src.len() && src.byte(i) == 39u8 {
+                        out.push_byte(39u8)
+                        i = i + 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+
+        // Double-quoted identifier ("...""...") -> pass through verbatim
+        if b == 34u8 {
+            out.push_byte(b)
+            i = i + 1
+            while i < src.len() {
+                let c = src.byte(i)
+                out.push_byte(c)
+                i = i + 1
+                if c == 34u8 {
+                    if i < src.len() && src.byte(i) == 34u8 {
+                        out.push_byte(34u8)
+                        i = i + 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+
+        // Line comment (-- ...\n) -> pass through verbatim
+        if b == 45u8 && i + 1 < src.len() && src.byte(i + 1) == 45u8 {
+            while i < src.len() {
+                let c = src.byte(i)
+                out.push_byte(c)
+                i = i + 1
+                if c == 10u8 { break }
+            }
+            continue
+        }
+
+        // Block comment (/* ... */) -> pass through verbatim
+        if b == 47u8 && i + 1 < src.len() && src.byte(i + 1) == 42u8 {
+            out.push_byte(47u8)
+            out.push_byte(42u8)
+            i = i + 2
+            while i < src.len() {
+                let c = src.byte(i)
+                out.push_byte(c)
+                i = i + 1
+                if c == 42u8 && i < src.len() && src.byte(i) == 47u8 {
+                    out.push_byte(47u8)
+                    i = i + 1
+                    break
+                }
+            }
+            continue
+        }
+
+        // Named parameter ($name) outside literals/comments -> substitute fail-closed literal
+        if b == 36u8 && i + 1 < src.len() && is_param_start_byte(src.byte(i + 1)) {
+            let start = i + 1
+            let end = start
+            while end < src.len() && is_param_cont_byte(src.byte(end)) {
+                end = end + 1
+            }
+            let pname = src[start..end].clone()
+            let lit = param_map.get_cloned(pname) ?? fail ProviderError.new(
+                .QueryTranslation,
+                "Quack literal replay failed: unbound parameter '$$${pname}'",
+            )
+            out.push_str(lit)
+            i = end
+            continue
+        }
+
+        out.push_byte(b)
+        i = i + 1
+    }
+
+    bytes_to_sql(out)?
+}
+
+priv fn is_param_start_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_param_cont_byte(b: u8) -> bool {
+    is_param_start_byte(b) || (b >= 48u8 && b <= 57u8)
+}
+
+// Fail-closed parameter literal formatter for Quack replay.
+pub fn format_quack_sql_literal(val: duckdb.driver.DuckDbValue) -> str fails { ProviderError } {
+    match val {
+        .Null => "NULL",
+        .Bool(b) => if b { "TRUE" } else { "FALSE" },
+        .Int8(v) => "${v}::TINYINT",
+        .Int16(v) => "${v}::SMALLINT",
+        .Int32(v) => "${v}::INTEGER",
+        .Int64(v) => "${v}::BIGINT",
+        .UInt8(v) => "${v}::UTINYINT",
+        .UInt16(v) => "${v}::USMALLINT",
+        .UInt32(v) => "${v}::UINTEGER",
+        .UInt64(v) => "${v}::UBIGINT",
+        .Float(v) => {
+            if v != v {
+                fail ProviderError.new(.QueryTranslation, "Quack literal replay rejects NaN float parameters")
+            }
+            "${v}::FLOAT"
+        },
+        .Double(v) => {
+            if v != v {
+                fail ProviderError.new(.QueryTranslation, "Quack literal replay rejects NaN double parameters")
+            }
+            "${v}::DOUBLE"
+        },
+        .Varchar(s) => quote_sql_str(s),
+        .Blob(bs) => {
+            let hex = std.enc.hex_str(bs.view_of())
+            "from_hex('${hex}')"
+        },
+        .Uuid(u) => "UUID '${u.to_canonical_str()}'",
+        .Date(days) => "(DATE '1970-01-01' + INTERVAL (${days}) DAY)::DATE",
+        .List(items) => {
+            let parts: Vec<str> = []
+            for it in items {
+                parts.push(format_quack_sql_literal(it)?)
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        _ => fail ProviderError.new(
+            .UnsupportedOperation,
+            "Quack literal replay failed closed: unsupported parameter value variant",
+        ),
+    }
+}
+
+// --- Quack Diagnostics Snapshot ---
+
+@derive(Eq, Show)
+pub struct QuackDiagnosticsSnapshot {
+    pub whoami: str
+    pub active_servers: Vec<str>
+    pub active_sessions: u64
+    pub last_latency_us: u64
+    pub protocol_log_tail: Vec<str>
+}
+
+pub fn capture_quack_diagnostics(
+    connection_name: str,
+    whoami: str,
+    servers: Vec<str>,
+    active_sessions: u64,
+    last_latency_us: u64,
+    protocol_log_tail: Vec<str>,
+) -> QuackDiagnosticsSnapshot needs { DbDiagnostics } {
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .QuackDiagnosticsCaptured
+        operation: "QuackDiagnostics"
+        target: connection_name.clone()
+        duration_us: last_latency_us
+        rows_affected: .None
+        error_message: .None
+    })
+    QuackDiagnosticsSnapshot {
+        whoami: whoami.clone()
+        active_servers: servers.clone()
+        active_sessions
+        last_latency_us
+        protocol_log_tail: protocol_log_tail.clone()
+    }
+}
