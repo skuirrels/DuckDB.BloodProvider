@@ -1,0 +1,321 @@
+namespace duckdb.driver
+
+// Typed & Vector-level Scalar UDF support (mirrors Skuirrels.DuckDB.NET RegisterScalarFunction).
+// Zero heap allocation per registration: passes the user's @c_fn address directly as DuckDB's
+// extra_info pointer and dispatches per-chunk with full NULL validity propagation.
+
+@export("blood_duckdb_scalar_unary_i64")
+pub fn scalar_unary_i64_cb(info: u64, chunk: u64, output: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi } {
+        let fp = duckdb.sys.DuckDbApi.scalar_function_get_extra_info(info)
+        let size = duckdb.sys.DuckDbApi.data_chunk_get_size(chunk)
+        let in_vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(chunk, 0)
+        let in_ptr = std.ffi.Ptr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(in_vec))
+        let in_val = duckdb.sys.DuckDbApi.vector_get_validity(in_vec)
+        let out_ptr = std.ffi.MutPtr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(output))
+        for i in 0..size {
+            if !duckdb.sys.validity_is_valid(in_val, i) {
+                duckdb.sys.DuckDbApi.vector_ensure_validity_writable(output)
+                let out_val = duckdb.sys.DuckDbApi.vector_get_validity(output)
+                duckdb.sys.DuckDbApi.validity_set_row_invalid(out_val, i)
+            } else {
+                let v = in_ptr.read_at(i)
+                out_ptr.write_at(i, duckdb.sys.IndirectApi.call_i64_to_i64(fp, v))
+            }
+        }
+    }
+}
+
+@export("blood_duckdb_scalar_unary_i64_bool")
+pub fn scalar_unary_i64_bool_cb(info: u64, chunk: u64, output: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi } {
+        let fp = duckdb.sys.DuckDbApi.scalar_function_get_extra_info(info)
+        let size = duckdb.sys.DuckDbApi.data_chunk_get_size(chunk)
+        let in_vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(chunk, 0)
+        let in_ptr = std.ffi.Ptr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(in_vec))
+        let in_val = duckdb.sys.DuckDbApi.vector_get_validity(in_vec)
+        let out_ptr = std.ffi.MutPtr.from_raw<bool>(duckdb.sys.DuckDbApi.vector_get_data(output))
+        for i in 0..size {
+            if !duckdb.sys.validity_is_valid(in_val, i) {
+                duckdb.sys.DuckDbApi.vector_ensure_validity_writable(output)
+                let out_val = duckdb.sys.DuckDbApi.vector_get_validity(output)
+                duckdb.sys.DuckDbApi.validity_set_row_invalid(out_val, i)
+            } else {
+                let v = in_ptr.read_at(i)
+                out_ptr.write_at(i, duckdb.sys.IndirectApi.call_i64_to_bool(fp, v))
+            }
+        }
+    }
+}
+
+@export("blood_duckdb_scalar_binary_i64")
+pub fn scalar_binary_i64_cb(info: u64, chunk: u64, output: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi } {
+        let fp = duckdb.sys.DuckDbApi.scalar_function_get_extra_info(info)
+        let size = duckdb.sys.DuckDbApi.data_chunk_get_size(chunk)
+        let v0 = duckdb.sys.DuckDbApi.data_chunk_get_vector(chunk, 0)
+        let v1 = duckdb.sys.DuckDbApi.data_chunk_get_vector(chunk, 1)
+        let p0 = std.ffi.Ptr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(v0))
+        let p1 = std.ffi.Ptr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(v1))
+        let val0 = duckdb.sys.DuckDbApi.vector_get_validity(v0)
+        let val1 = duckdb.sys.DuckDbApi.vector_get_validity(v1)
+        let out_ptr = std.ffi.MutPtr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(output))
+        for i in 0..size {
+            if !duckdb.sys.validity_is_valid(val0, i) || !duckdb.sys.validity_is_valid(val1, i) {
+                duckdb.sys.DuckDbApi.vector_ensure_validity_writable(output)
+                let out_val = duckdb.sys.DuckDbApi.vector_get_validity(output)
+                duckdb.sys.DuckDbApi.validity_set_row_invalid(out_val, i)
+            } else {
+                out_ptr.write_at(i, duckdb.sys.IndirectApi.call_i64_i64_to_i64(fp, p0.read_at(i), p1.read_at(i)))
+            }
+        }
+    }
+}
+
+@export("blood_duckdb_scalar_unary_f64")
+pub fn scalar_unary_f64_cb(info: u64, chunk: u64, output: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi } {
+        let fp = duckdb.sys.DuckDbApi.scalar_function_get_extra_info(info)
+        let size = duckdb.sys.DuckDbApi.data_chunk_get_size(chunk)
+        let in_vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(chunk, 0)
+        let in_ptr = std.ffi.Ptr.from_raw<f64>(duckdb.sys.DuckDbApi.vector_get_data(in_vec))
+        let in_val = duckdb.sys.DuckDbApi.vector_get_validity(in_vec)
+        let out_ptr = std.ffi.MutPtr.from_raw<f64>(duckdb.sys.DuckDbApi.vector_get_data(output))
+        for i in 0..size {
+            if !duckdb.sys.validity_is_valid(in_val, i) {
+                duckdb.sys.DuckDbApi.vector_ensure_validity_writable(output)
+                let out_val = duckdb.sys.DuckDbApi.vector_get_validity(output)
+                duckdb.sys.DuckDbApi.validity_set_row_invalid(out_val, i)
+            } else {
+                out_ptr.write_at(i, duckdb.sys.IndirectApi.call_f64_to_f64(fp, in_ptr.read_at(i)))
+            }
+        }
+    }
+}
+
+@export("blood_duckdb_scalar_unary_str_i64")
+pub fn scalar_unary_str_i64_cb(info: u64, chunk: u64, output: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi } {
+        let fp = duckdb.sys.DuckDbApi.scalar_function_get_extra_info(info)
+        let size = duckdb.sys.DuckDbApi.data_chunk_get_size(chunk)
+        let in_vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(chunk, 0)
+        let in_ptr = std.ffi.Ptr.from_raw<duckdb.sys.DuckDbStringT>(duckdb.sys.DuckDbApi.vector_get_data(in_vec))
+        let in_val = duckdb.sys.DuckDbApi.vector_get_validity(in_vec)
+        let out_ptr = std.ffi.MutPtr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(output))
+        for i in 0..size {
+            if !duckdb.sys.validity_is_valid(in_val, i) {
+                duckdb.sys.DuckDbApi.vector_ensure_validity_writable(output)
+                let out_val = duckdb.sys.DuckDbApi.vector_get_validity(output)
+                duckdb.sys.DuckDbApi.validity_set_row_invalid(out_val, i)
+            } else {
+                let bytes = duckdb.sys.read_string_t_bytes(in_ptr.read_at(i))
+                out_ptr.write_at(i, duckdb.sys.IndirectApi.call_bytes_to_i64(fp, bytes.view_of()))
+            }
+        }
+    }
+}
+
+@export("blood_duckdb_scalar_varargs_i64")
+pub fn scalar_varargs_i64_cb(info: u64, chunk: u64, output: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi } {
+        let fp = duckdb.sys.DuckDbApi.scalar_function_get_extra_info(info)
+        let size = duckdb.sys.DuckDbApi.data_chunk_get_size(chunk)
+        let ncols = duckdb.sys.DuckDbApi.data_chunk_get_column_count(chunk)
+        let out_ptr = std.ffi.MutPtr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(output))
+        let row_args = Vec.with_capacity<i64>(ncols)
+        for row in 0..size {
+            row_args.clear()
+            let has_null = for col in 0..ncols {
+                let v = duckdb.sys.DuckDbApi.data_chunk_get_vector(chunk, col)
+                let val = duckdb.sys.DuckDbApi.vector_get_validity(v)
+                if !duckdb.sys.validity_is_valid(val, row) {
+                    break true
+                }
+                let p = std.ffi.Ptr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(v))
+                row_args.push(p.read_at(row))
+            } else {
+                false
+            }
+            if has_null {
+                duckdb.sys.DuckDbApi.vector_ensure_validity_writable(output)
+                let out_val = duckdb.sys.DuckDbApi.vector_get_validity(output)
+                duckdb.sys.DuckDbApi.validity_set_row_invalid(out_val, row)
+            } else {
+                out_ptr.write_at(row, duckdb.sys.IndirectApi.call_i64_slice_to_i64(fp, row_args.view_of()))
+            }
+        }
+    }
+}
+
+pub fn Connection.register_scalar_i64(
+    conn: Connection,
+    name: str,
+    func: std.ffi.CFn<fn(i64) -> i64>,
+) needs { duckdb.sys.DuckDbApi, UdfSymbols, std.Unsafe } fails { DuckDbError } {
+    register_scalar_raw(
+        conn.raw_handle(),
+        name,
+        [duckdb.sys.TYPE_BIGINT],
+        false,
+        duckdb.sys.TYPE_BIGINT,
+        std.ffi.CFn.raw(func),
+        0,
+        std.ffi.CFn.raw(UdfSymbols.scalar_unary_i64()),
+    )?
+}
+
+pub fn Connection.register_scalar_i64_to_bool(
+    conn: Connection,
+    name: str,
+    func: std.ffi.CFn<fn(i64) -> bool>,
+) needs { duckdb.sys.DuckDbApi, UdfSymbols, std.Unsafe } fails { DuckDbError } {
+    register_scalar_raw(
+        conn.raw_handle(),
+        name,
+        [duckdb.sys.TYPE_BIGINT],
+        false,
+        duckdb.sys.TYPE_BOOLEAN,
+        std.ffi.CFn.raw(func),
+        0,
+        std.ffi.CFn.raw(UdfSymbols.scalar_unary_i64_bool()),
+    )?
+}
+
+pub fn Connection.register_scalar_i64_i64(
+    conn: Connection,
+    name: str,
+    func: std.ffi.CFn<fn(i64, i64) -> i64>,
+) needs { duckdb.sys.DuckDbApi, UdfSymbols, std.Unsafe } fails { DuckDbError } {
+    register_scalar_raw(
+        conn.raw_handle(),
+        name,
+        [duckdb.sys.TYPE_BIGINT, duckdb.sys.TYPE_BIGINT],
+        false,
+        duckdb.sys.TYPE_BIGINT,
+        std.ffi.CFn.raw(func),
+        0,
+        std.ffi.CFn.raw(UdfSymbols.scalar_binary_i64()),
+    )?
+}
+
+pub fn Connection.register_scalar_f64(
+    conn: Connection,
+    name: str,
+    func: std.ffi.CFn<fn(f64) -> f64>,
+) needs { duckdb.sys.DuckDbApi, UdfSymbols, std.Unsafe } fails { DuckDbError } {
+    register_scalar_raw(
+        conn.raw_handle(),
+        name,
+        [duckdb.sys.TYPE_DOUBLE],
+        false,
+        duckdb.sys.TYPE_DOUBLE,
+        std.ffi.CFn.raw(func),
+        0,
+        std.ffi.CFn.raw(UdfSymbols.scalar_unary_f64()),
+    )?
+}
+
+pub fn Connection.register_scalar_str_to_i64(
+    conn: Connection,
+    name: str,
+    func: std.ffi.CFn<fn([u8]) -> i64>,
+) needs { duckdb.sys.DuckDbApi, UdfSymbols, std.Unsafe } fails { DuckDbError } {
+    register_scalar_raw(
+        conn.raw_handle(),
+        name,
+        [duckdb.sys.TYPE_VARCHAR],
+        false,
+        duckdb.sys.TYPE_BIGINT,
+        std.ffi.CFn.raw(func),
+        0,
+        std.ffi.CFn.raw(UdfSymbols.scalar_unary_str_i64()),
+    )?
+}
+
+pub fn Connection.register_scalar_varargs_i64(
+    conn: Connection,
+    name: str,
+    func: std.ffi.CFn<fn([i64]) -> i64>,
+) needs { duckdb.sys.DuckDbApi, UdfSymbols, std.Unsafe } fails { DuckDbError } {
+    register_scalar_raw(
+        conn.raw_handle(),
+        name,
+        [duckdb.sys.TYPE_BIGINT],
+        true,
+        duckdb.sys.TYPE_BIGINT,
+        std.ffi.CFn.raw(func),
+        0,
+        std.ffi.CFn.raw(UdfSymbols.scalar_varargs_i64()),
+    )?
+}
+
+// Low-level vector-callback scalar UDF registration (full DuckDB chunk access).
+pub fn Connection.register_scalar_vector(
+    conn: Connection,
+    name: str,
+    param_types: [LogicalTypeId],
+    return_type: LogicalTypeId,
+    callback: std.ffi.CFn<fn(u64, u64, u64) -> ()>,
+    extra_info: u64,
+    destroy_cb: u64,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let raw_params = Vec.with_capacity<u32>(param_types.len())
+    for pt in param_types {
+        raw_params.push(pt.to_c())
+    }
+    register_scalar_raw(
+        conn.raw_handle(),
+        name,
+        raw_params.view_of(),
+        false,
+        return_type.to_c(),
+        extra_info,
+        destroy_cb,
+        std.ffi.CFn.raw(callback),
+    )?
+}
+
+priv fn register_scalar_raw(
+    conn_raw: u64,
+    name: str,
+    param_types: [u32],
+    is_varargs: bool,
+    return_type: u32,
+    extra_handle: u64,
+    destroy_cb: u64,
+    func_cb: u64,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let sf = duckdb.sys.DuckDbApi.create_scalar_function()
+    defer duckdb.sys.DuckDbApi.destroy_scalar_function(mut sf)
+
+    provide { std.mem.Arena } {
+        let cname = to_cstr(name)?
+        duckdb.sys.DuckDbApi.scalar_function_set_name(sf, cname)
+    }
+
+    if is_varargs {
+        let lt = duckdb.sys.DuckDbApi.create_logical_type(param_types[0])
+        defer duckdb.sys.DuckDbApi.destroy_logical_type(mut lt)
+        duckdb.sys.DuckDbApi.scalar_function_set_varargs(sf, lt)
+    } else {
+        for pt in param_types {
+            let lt = duckdb.sys.DuckDbApi.create_logical_type(pt)
+            defer duckdb.sys.DuckDbApi.destroy_logical_type(mut lt)
+            duckdb.sys.DuckDbApi.scalar_function_add_parameter(sf, lt)
+        }
+    }
+
+    let rt = duckdb.sys.DuckDbApi.create_logical_type(return_type)
+    defer duckdb.sys.DuckDbApi.destroy_logical_type(mut rt)
+    duckdb.sys.DuckDbApi.scalar_function_set_return_type(sf, rt)
+
+    if extra_handle != 0 {
+        duckdb.sys.DuckDbApi.scalar_function_set_extra_info(sf, extra_handle, destroy_cb)
+    }
+    duckdb.sys.DuckDbApi.scalar_function_set_function(sf, func_cb)
+
+    let rc = duckdb.sys.DuckDbApi.register_scalar_function(conn_raw, sf)
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Catalog, "Failed to register scalar function '$name'")
+    }
+}

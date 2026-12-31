@@ -1,0 +1,288 @@
+namespace duckdb.driver
+
+// Linear owned Apache Arrow C Data Interface schema (guarantees C release callback is invoked).
+pub linear struct ArrowSchemaBox {
+    priv raw: duckdb.sys.ArrowSchema
+}
+
+pub fn ArrowSchemaBox.n_children(s: ArrowSchemaBox) -> i64 {
+    s.raw.n_children
+}
+
+pub fn ArrowSchemaBox.format_str(s: ArrowSchemaBox) -> str needs { std.Unsafe } {
+    duckdb.sys.read_cstr_lossy(s.raw.format)
+}
+
+pub fn ArrowSchemaBox.name_str(s: ArrowSchemaBox) -> str needs { std.Unsafe } {
+    duckdb.sys.read_cstr_lossy(s.raw.name)
+}
+
+pub fn ArrowSchemaBox.is_released(s: ArrowSchemaBox) -> bool {
+    s.raw.release == 0
+}
+
+pub fn ArrowSchemaBox.close(move s: ArrowSchemaBox) needs { duckdb.sys.IndirectApi, std.Unsafe } {
+    let ArrowSchemaBox { raw } = move s
+    if raw.release != 0 {
+        let fp = raw.release
+        duckdb.sys.IndirectApi.release_arrow_schema(fp, mut raw)
+    }
+}
+
+// Linear owned Apache Arrow C Data Interface record batch / struct array.
+pub linear struct ArrowArrayBox {
+    priv raw: duckdb.sys.ArrowArray
+}
+
+pub fn ArrowArrayBox.length(a: ArrowArrayBox) -> i64 {
+    a.raw.length
+}
+
+pub fn ArrowArrayBox.null_count(a: ArrowArrayBox) -> i64 {
+    a.raw.null_count
+}
+
+pub fn ArrowArrayBox.offset(a: ArrowArrayBox) -> i64 {
+    a.raw.offset
+}
+
+pub fn ArrowArrayBox.n_buffers(a: ArrowArrayBox) -> i64 {
+    a.raw.n_buffers
+}
+
+pub fn ArrowArrayBox.n_children(a: ArrowArrayBox) -> i64 {
+    a.raw.n_children
+}
+
+pub fn ArrowArrayBox.is_released(a: ArrowArrayBox) -> bool {
+    a.raw.release == 0
+}
+
+pub fn ArrowArrayBox.close(move a: ArrowArrayBox) needs { duckdb.sys.IndirectApi, std.Unsafe } {
+    let ArrowArrayBox { raw } = move a
+    if raw.release != 0 {
+        let fp = raw.release
+        duckdb.sys.IndirectApi.release_arrow_array(fp, mut raw)
+    }
+}
+
+// Zero-copy streaming Apache Arrow batch reader over a DuckDB query result
+// (mirrors Skuirrels.DuckDB.NET ExecuteArrowStream / ExecuteArrowBatches).
+pub linear struct ArrowStream {
+    priv raw_result: duckdb.sys.DuckDbResult
+    priv arrow_options: u64
+    priv is_streaming: bool
+    priv exhausted: bool
+    priv column_count: u64
+}
+
+pub fn Connection.execute_arrow_stream(
+    conn: Connection,
+    sql: str,
+) -> ArrowStream needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let res = raw_query(conn.raw_handle(), sql)?
+    ArrowStream.from_native(conn.raw_handle(), move res)
+}
+
+pub fn PreparedStatement.execute_arrow_stream(
+    mut stmt: PreparedStatement,
+    conn: Connection,
+) -> ArrowStream needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let res = duckdb.sys.DuckDbResult.zero()
+    let rc = duckdb.sys.DuckDbApi.execute_prepared_streaming(stmt.raw_handle(), mut res)
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        let err_ptr = duckdb.sys.DuckDbApi.result_error(mut res)
+        let err_code = duckdb.sys.DuckDbApi.result_error_type(mut res)
+        let msg = if err_ptr != 0 { duckdb.sys.read_cstr_lossy(err_ptr) } else { "Arrow prepared execution failed" }
+        duckdb.sys.DuckDbApi.destroy_result(mut res)
+        fail DuckDbError.from_native(err_code, move msg)
+    }
+    ArrowStream.from_native(conn.raw_handle(), move res)
+}
+
+priv fn ArrowStream.from_native(
+    conn_raw: u64,
+    move res: duckdb.sys.DuckDbResult,
+) -> ArrowStream needs { duckdb.sys.DuckDbApi } {
+    let opts: u64 = 0
+    duckdb.sys.DuckDbApi.connection_get_arrow_options(conn_raw, mut opts)
+    let streaming = duckdb.sys.DuckDbApi.result_is_streaming(move res)
+    let cols = duckdb.sys.DuckDbApi.column_count(mut res)
+    ArrowStream {
+        raw_result: move res
+        arrow_options: opts
+        is_streaming: streaming
+        exhausted: false
+        column_count: cols
+    }
+}
+
+pub fn ArrowStream.column_count(stream: ArrowStream) -> u64 {
+    stream.column_count
+}
+
+// Export the result's Arrow C Data Interface schema (caller owns and must close).
+pub fn ArrowStream.export_schema(mut stream: ArrowStream) -> ArrowSchemaBox needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let n = stream.column_count
+    let types = Vec.with_capacity<u64>(n)
+    let names = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        types.push(duckdb.sys.DuckDbApi.column_logical_type(mut stream.raw_result, i))
+        names.push(duckdb.sys.DuckDbApi.column_name(mut stream.raw_result, i))
+    }
+    defer destroy_native_types(mut types)
+
+    let schema = duckdb.sys.ArrowSchema.zero()
+    let err = duckdb.sys.DuckDbApi.to_arrow_schema(
+        stream.arrow_options,
+        types.view_of(),
+        names.view_of(),
+        n,
+        mut schema,
+    )
+    check_error_data(err)?
+    ArrowSchemaBox { raw: move schema }
+}
+
+// Pull the next DataChunk from DuckDB and convert it to a zero-copy ArrowArray record batch.
+pub fn ArrowStream.next_batch(mut stream: ArrowStream) -> Option<ArrowArrayBox> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    if stream.exhausted {
+        return .None
+    }
+    loop {
+        let chunk = if stream.is_streaming {
+            duckdb.sys.DuckDbApi.stream_fetch_chunk(move stream.raw_result)
+        } else {
+            duckdb.sys.DuckDbApi.fetch_chunk(move stream.raw_result)
+        }
+        if chunk == 0 {
+            stream.exhausted = true
+            return .None
+        }
+        defer duckdb.sys.DuckDbApi.destroy_data_chunk(mut chunk)
+        let sz = duckdb.sys.DuckDbApi.data_chunk_get_size(chunk)
+        if sz == 0 {
+            continue
+        }
+        let arr = duckdb.sys.ArrowArray.zero()
+        let err = duckdb.sys.DuckDbApi.data_chunk_to_arrow(stream.arrow_options, chunk, mut arr)
+        check_error_data(err)?
+        return .Some(ArrowArrayBox { raw: move arr })
+    }
+}
+
+pub fn ArrowStream.close(move stream: ArrowStream) needs { duckdb.sys.DuckDbApi } {
+    let ArrowStream { raw_result, arrow_options, .. } = move stream
+    if arrow_options != 0 {
+        let o = arrow_options
+        duckdb.sys.DuckDbApi.destroy_arrow_options(mut o)
+    }
+    let r = raw_result
+    duckdb.sys.DuckDbApi.destroy_result(mut r)
+}
+
+// Zero-marshaling Apache Arrow Appender (mirrors Skuirrels.DuckDB.NET CreateArrowAppender).
+// Converts incoming ArrowArray record batches directly into DuckDB DataChunks and appends them.
+pub linear struct ArrowAppender {
+    priv conn_raw: u64
+    priv appender: Appender
+    priv converted_schema: u64
+}
+
+pub fn Connection.create_arrow_appender(
+    conn: Connection,
+    table: str,
+    move schema: ArrowSchemaBox,
+) -> ArrowAppender needs { duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi, std.Unsafe } fails { DuckDbError } {
+    Connection.create_arrow_appender_ext(conn, .None, .None, table, move schema)?
+}
+
+pub fn Connection.create_arrow_appender_ext(
+    conn: Connection,
+    catalog: Option<str>,
+    schema_name: Option<str>,
+    table: str,
+    move arrow_schema: ArrowSchemaBox,
+) -> ArrowAppender needs { duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi, std.Unsafe } fails { DuckDbError } {
+    let ArrowSchemaBox { raw: raw_schema } = move arrow_schema
+    let converted: u64 = 0
+    let err = duckdb.sys.DuckDbApi.schema_from_arrow(conn.raw_handle(), mut raw_schema, mut converted)
+    if raw_schema.release != 0 {
+        let fp = raw_schema.release
+        duckdb.sys.IndirectApi.release_arrow_schema(fp, mut raw_schema)
+    }
+    check_error_data(err)?
+
+    let app = Appender.create_ext_raw(conn.raw_handle(), catalog, schema_name, table) catch { e => {
+        if converted != 0 {
+            duckdb.sys.DuckDbApi.destroy_arrow_converted_schema(mut converted)
+        }
+        fail e
+    } }
+    ArrowAppender {
+        conn_raw: conn.raw_handle()
+        appender: move app
+        converted_schema: converted
+    }
+}
+
+// Append one ArrowArray record batch directly into the target table via duckdb_append_data_chunk.
+// Returns the number of rows appended from this batch.
+pub fn ArrowAppender.append_batch(
+    mut aa: ArrowAppender,
+    move batch: ArrowArrayBox,
+) -> u64 needs { duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi, std.Unsafe } fails { DuckDbError } {
+    let ArrowArrayBox { raw: raw_arr } = move batch
+    let rows = if raw_arr.length > 0 { raw_arr.length.to_u64() } else { 0u64 }
+    let chunk: u64 = 0
+    let err = duckdb.sys.DuckDbApi.data_chunk_from_arrow(aa.conn_raw, mut raw_arr, aa.converted_schema, mut chunk)
+    if raw_arr.release != 0 {
+        let fp = raw_arr.release
+        duckdb.sys.IndirectApi.release_arrow_array(fp, mut raw_arr)
+    }
+    check_error_data(err)?
+    if chunk == 0 {
+        return 0
+    }
+    defer duckdb.sys.DuckDbApi.destroy_data_chunk(mut chunk)
+    let rc = duckdb.sys.DuckDbApi.append_data_chunk(aa.appender.raw_handle(), chunk)
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Appender, read_appender_error(aa.appender.raw_handle()))
+    }
+    rows
+}
+
+pub fn ArrowAppender.flush(mut aa: ArrowAppender) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    aa.appender.flush()?
+}
+
+pub fn ArrowAppender.close(move aa: ArrowAppender) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let ArrowAppender { appender, converted_schema, .. } = move aa
+    if converted_schema != 0 {
+        let cs = converted_schema
+        duckdb.sys.DuckDbApi.destroy_arrow_converted_schema(mut cs)
+    }
+    appender.close()?
+}
+
+pub fn ArrowAppender.abort(move aa: ArrowAppender) needs { duckdb.sys.DuckDbApi } {
+    let ArrowAppender { appender, converted_schema, .. } = move aa
+    if converted_schema != 0 {
+        let cs = converted_schema
+        duckdb.sys.DuckDbApi.destroy_arrow_converted_schema(mut cs)
+    }
+    appender.abort()
+}
+
+priv fn check_error_data(err_data: u64) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    if err_data == 0 {
+        return
+    }
+    let ed = err_data
+    defer duckdb.sys.DuckDbApi.destroy_error_data(mut ed)
+    if duckdb.sys.DuckDbApi.error_data_has_error(ed) {
+        let code = duckdb.sys.DuckDbApi.error_data_error_type(ed)
+        let msg = duckdb.sys.read_cstr_lossy(duckdb.sys.DuckDbApi.error_data_message(ed))
+        fail DuckDbError.from_native(code, move msg)
+    }
+}

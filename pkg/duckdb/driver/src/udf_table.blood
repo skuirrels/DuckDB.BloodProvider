@@ -1,0 +1,246 @@
+namespace duckdb.driver
+
+// Table-Valued Functions (mirrors Skuirrels.DuckDB.NET RegisterTableFunction):
+// Supports schema definition, exact cardinality hints, projection pushdown,
+// named & positional parameters, and zero-leak std.hot state lifetimes.
+
+@derive(Show)
+pub struct TableColumnDef {
+    pub name: str
+    pub col_type: LogicalTypeId
+}
+
+@derive(Show)
+pub struct TableDataset {
+    pub columns: Vec<TableColumnDef>
+    pub rows: Vec<Vec<DuckDbValue>>
+}
+
+@derive(Copy)
+struct TableDatasetBindState {
+    dataset_handle: u64
+    limit_rows: Option<u64>
+}
+
+struct TableDatasetInitState {
+    cursor: u64
+    max_rows: u64
+    projected_cols: Vec<u64>
+}
+
+@export("blood_duckdb_drop_table_dataset")
+pub fn drop_table_dataset_cb(handle: u64) {
+    let _ = std.hot.try_box_drop<TableDataset>(handle)
+}
+
+@export("blood_duckdb_drop_table_bind")
+pub fn drop_table_bind_cb(handle: u64) {
+    let _ = std.hot.try_box_drop<TableDatasetBindState>(handle)
+}
+
+@export("blood_duckdb_drop_table_init")
+pub fn drop_table_init_cb(handle: u64) {
+    let _ = std.hot.try_box_drop<TableDatasetInitState>(handle)
+}
+
+@export("blood_duckdb_table_dataset_bind")
+pub fn table_dataset_bind_cb(info: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi, UdfSymbols } {
+        let ds_handle = duckdb.sys.DuckDbApi.bind_get_extra_info(info)
+        let row_count: u64 = 0
+        let _ = std.hot.try_with_box<TableDataset, ()>(ds_handle) { ds =>
+            row_count = ds.rows.len()
+            for col in ds.columns {
+                let lt = duckdb.sys.DuckDbApi.create_logical_type(col.col_type.to_c())
+                defer duckdb.sys.DuckDbApi.destroy_logical_type(mut lt)
+                provide { std.mem.Arena } {
+                    let cname = std.ffi.CStr.from_str(col.name) catch { std.Malformed { .. } => c"col" }
+                    duckdb.sys.DuckDbApi.bind_add_result_column(info, cname, lt)
+                }
+            }
+        }
+
+        // Optional named parameter `max_rows` demonstrates named parameter support
+        let limit_opt: Option<u64> = .None
+        let named = duckdb.sys.DuckDbApi.bind_get_named_parameter(info, c"max_rows")
+        if named != 0 {
+            if !duckdb.sys.DuckDbApi.is_null_value(named) {
+                let lim = duckdb.sys.DuckDbApi.get_int64(named)
+                if lim >= 0 {
+                    let lu = lim.to_u64()
+                    limit_opt = .Some(lu)
+                    if lu < row_count {
+                        row_count = lu
+                    }
+                }
+            }
+            duckdb.sys.DuckDbApi.destroy_value(mut named)
+        }
+
+        duckdb.sys.DuckDbApi.bind_set_cardinality(info, row_count, true)
+        let bstate = TableDatasetBindState {
+            dataset_handle: ds_handle
+            limit_rows: limit_opt
+        }
+        if std.hot.try_box_new_shared(move bstate) is .Ok(bh) {
+            duckdb.sys.DuckDbApi.bind_set_bind_data(info, bh, std.ffi.CFn.raw(UdfSymbols.drop_table_bind()))
+        }
+    }
+}
+
+@export("blood_duckdb_table_dataset_init")
+pub fn table_dataset_init_cb(info: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi, UdfSymbols } {
+        let bind_h = duckdb.sys.DuckDbApi.init_get_bind_data(info)
+        let max_rows: u64 = 0
+        let _ = std.hot.try_with_box<TableDatasetBindState, ()>(bind_h) { bs =>
+            let _ = std.hot.try_with_box<TableDataset, ()>(bs.dataset_handle) { ds =>
+                max_rows = ds.rows.len()
+                if bs.limit_rows is .Some(lim) {
+                    if lim < max_rows {
+                        max_rows = lim
+                    }
+                }
+            }
+        }
+        // Read projection pushdown column mapping from DuckDB
+        let proj_count = duckdb.sys.DuckDbApi.init_get_column_count(info)
+        let projected = Vec.with_capacity<u64>(proj_count)
+        for i in 0..proj_count {
+            projected.push(duckdb.sys.DuckDbApi.init_get_column_index(info, i))
+        }
+        duckdb.sys.DuckDbApi.init_set_max_threads(info, 1)
+        let istate = TableDatasetInitState {
+            cursor: 0
+            max_rows: max_rows
+            projected_cols: move projected
+        }
+        if std.hot.try_box_new_shared(move istate) is .Ok(ih) {
+            duckdb.sys.DuckDbApi.init_set_init_data(info, ih, std.ffi.CFn.raw(UdfSymbols.drop_table_init()))
+        }
+    }
+}
+
+@export("blood_duckdb_table_dataset_scan")
+pub fn table_dataset_scan_cb(info: u64, output: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let bind_h = duckdb.sys.DuckDbApi.function_get_bind_data(info)
+        let init_h = duckdb.sys.DuckDbApi.function_get_init_data(info)
+        let ds_handle: u64 = 0
+        let _ = std.hot.try_with_box<TableDatasetBindState, ()>(bind_h) { bs =>
+            ds_handle = bs.dataset_handle
+        }
+        let chunk_cap = duckdb.sys.DuckDbApi.vector_size()
+        let start_row: u64 = 0
+        let emit_count: u64 = 0
+        let projected: Vec<u64> = []
+
+        let _ = std.hot.try_with_box_mut<TableDatasetInitState, ()>(init_h) { mut st =>
+            if st.cursor < st.max_rows {
+                start_row = st.cursor
+                let rem = st.max_rows - st.cursor
+                emit_count = if rem < chunk_cap { rem } else { chunk_cap }
+                st.cursor = st.cursor + emit_count
+                for c in st.projected_cols {
+                    projected.push(c)
+                }
+            }
+        }
+
+        if emit_count == 0 {
+            duckdb.sys.DuckDbApi.data_chunk_set_size(output, 0)
+            return
+        }
+
+        let _ = std.hot.try_with_box<TableDataset, ()>(ds_handle) { ds =>
+            let out_col_count = projected.len()
+            for out_idx in 0..out_col_count {
+                let src_col = projected[out_idx]
+                // DuckDB uses COLUMN_IDENTIFIER_ROW_ID (u64::MAX) when only COUNT(*) is needed
+                if src_col >= ds.columns.len() {
+                    continue
+                }
+                let vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(output, out_idx)
+                let col_type = ds.columns[src_col].col_type
+                for r in 0..emit_count {
+                    let val = ds.rows[start_row + r][src_col]
+                    write_vector_cell(vec, col_type, r, val)
+                }
+            }
+        }
+        duckdb.sys.DuckDbApi.data_chunk_set_size(output, emit_count)
+    }
+}
+
+priv fn write_vector_cell(vec: u64, col_type: LogicalTypeId, row_idx: u64, val: DuckDbValue) needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    if val is .Null {
+        duckdb.sys.DuckDbApi.vector_ensure_validity_writable(vec)
+        let validity = duckdb.sys.DuckDbApi.vector_get_validity(vec)
+        duckdb.sys.DuckDbApi.validity_set_row_invalid(validity, row_idx)
+        return
+    }
+    let data = duckdb.sys.DuckDbApi.vector_get_data(vec)
+    match (col_type, val) {
+        (.Boolean, .Bool(b)) => std.ffi.MutPtr.from_raw<bool>(data).write_at(row_idx, b),
+        (.TinyInt, .Int8(v)) => std.ffi.MutPtr.from_raw<i8>(data).write_at(row_idx, v),
+        (.SmallInt, .Int16(v)) => std.ffi.MutPtr.from_raw<i16>(data).write_at(row_idx, v),
+        (.Integer, .Int32(v)) => std.ffi.MutPtr.from_raw<i32>(data).write_at(row_idx, v),
+        (.BigInt, .Int64(v)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, v),
+        (.BigInt, .Int32(v)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, v.to_i64()),
+        (.UTinyInt, .UInt8(v)) => std.ffi.MutPtr.from_raw<u8>(data).write_at(row_idx, v),
+        (.USmallInt, .UInt16(v)) => std.ffi.MutPtr.from_raw<u16>(data).write_at(row_idx, v),
+        (.UInteger, .UInt32(v)) => std.ffi.MutPtr.from_raw<u32>(data).write_at(row_idx, v),
+        (.UBigInt, .UInt64(v)) => std.ffi.MutPtr.from_raw<u64>(data).write_at(row_idx, v),
+        (.Float, .Float(v)) => std.ffi.MutPtr.from_raw<f32>(data).write_at(row_idx, v),
+        (.Double, .Double(v)) => std.ffi.MutPtr.from_raw<f64>(data).write_at(row_idx, v),
+        (.Varchar, .Varchar(s)) => {
+            let bytes: [u8] = s
+            duckdb.sys.DuckDbApi.vector_assign_string_element_len(vec, row_idx, bytes, bytes.len())
+        },
+        (.Blob, .Blob(b)) => {
+            duckdb.sys.DuckDbApi.vector_assign_string_element_len(vec, row_idx, b.view_of(), b.len())
+        },
+        (.Date, .Date(d)) => std.ffi.MutPtr.from_raw<i32>(data).write_at(row_idx, d.days),
+        (.Timestamp, .Timestamp(ts)) => std.ffi.MutPtr.from_raw<i64>(data).write_at(row_idx, ts.micros),
+        _ => {
+            duckdb.sys.DuckDbApi.vector_ensure_validity_writable(vec)
+            let validity = duckdb.sys.DuckDbApi.vector_get_validity(vec)
+            duckdb.sys.DuckDbApi.validity_set_row_invalid(validity, row_idx)
+        },
+    }
+}
+
+// Register an in-memory typed dataset as a SQL table-valued function with projection pushdown,
+// exact cardinality hints, and optional `max_rows := N` named parameter.
+pub fn Connection.register_table_dataset(
+    conn: Connection,
+    name: str,
+    move dataset: TableDataset,
+) needs { duckdb.sys.DuckDbApi, UdfSymbols, std.Unsafe } fails { DuckDbError } {
+    let ds_handle = std.hot.try_box_new_shared(move dataset) catch { _ => {
+        fail DuckDbError.new(.Internal, "Failed to allocate table function dataset box")
+    } }
+
+    let tf = duckdb.sys.DuckDbApi.create_table_function()
+    defer duckdb.sys.DuckDbApi.destroy_table_function(mut tf)
+
+    provide { std.mem.Arena } {
+        let cname = to_cstr(name)?
+        duckdb.sys.DuckDbApi.table_function_set_name(tf, cname)
+    }
+
+    let lim_lt = duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_BIGINT)
+    defer duckdb.sys.DuckDbApi.destroy_logical_type(mut lim_lt)
+    duckdb.sys.DuckDbApi.table_function_add_named_parameter(tf, c"max_rows", lim_lt)
+
+    duckdb.sys.DuckDbApi.table_function_supports_projection_pushdown(tf, true)
+    duckdb.sys.DuckDbApi.table_function_set_extra_info(tf, ds_handle, std.ffi.CFn.raw(UdfSymbols.drop_table_dataset()))
+    duckdb.sys.DuckDbApi.table_function_set_bind(tf, std.ffi.CFn.raw(UdfSymbols.table_dataset_bind()))
+    duckdb.sys.DuckDbApi.table_function_set_init(tf, std.ffi.CFn.raw(UdfSymbols.table_dataset_init()))
+    duckdb.sys.DuckDbApi.table_function_set_function(tf, std.ffi.CFn.raw(UdfSymbols.table_dataset_scan()))
+
+    let rc = duckdb.sys.DuckDbApi.register_table_function(conn.raw_handle(), tf)
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Catalog, "Failed to register table function '$name'")
+    }
+}

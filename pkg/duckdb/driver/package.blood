@@ -4,5 +4,7 @@ Package {
     deps: [
         Dep { name: "duckdb.sys", allow_ffi: true }
     ]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["blood_duckdb_*"]
+    }
 }

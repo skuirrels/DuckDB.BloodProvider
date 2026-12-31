@@ -9,7 +9,8 @@ Built with Blood's `linear` resource handles, `extern service` FFI boundaries, z
 | Layer | Package | Purpose | Status |
 |---|---|---|---|
 | **Layer 1** | [`pkg/duckdb/sys`](pkg/duckdb/sys) | Raw `extern service DuckDbApi` C bindings & `@repr(C)` ABI structs for `duckdb.h` + Apache Arrow C Data Interface | Implemented & ABI-verified |
-| **Layer 2** | [`pkg/duckdb/driver`](pkg/duckdb/driver) | Safe idiomatic Blood driver (`Skuirrels.DuckDB.NET` parity): `InstanceCache`, `linear` `Connection`/`Transaction`/`PreparedStatement`/`Appender`, columnar `VectorDataReader`, Arrow C Data Interface, Scalar/Table/Aggregate UDFs, ExtensionKit | Phase 0–2 complete; Phase 3 in progress |
+| **Layer 2** | [`pkg/duckdb/driver`](pkg/duckdb/driver) | Safe idiomatic Blood driver (`Skuirrels.DuckDB.NET` parity): `InstanceCache`, `linear` `Connection`/`Transaction`/`PreparedStatement`/`Appender`, columnar `VectorDataReader`, Apache Arrow C Data Interface (`ArrowStream` + `ArrowAppender`), Scalar/Table/Aggregate UDFs, and `ExtensionKit` (`cdylib`) | Phases 0–3 complete & ASan-verified |
+| **Sample Ext** | [`samples/blood-extension`](samples/blood-extension) | Loadable native DuckDB C-ABI extension (`cdylib`) authored in Blood via `ExtensionKit` | Built & verified |
 | **Layer 3** | `pkg/duckdb/provider` *(upcoming)* | Analytical ORM & enterprise profiles (`DuckDB.EFCoreProvider` parity): typed Query AST + SQL compiler, `ASOF`/`QUALIFY`/`ROLLUP`/`CUBE`/`GROUPING SETS`, `CommandPlan`, `ChangeTracker`, write batching, `BulkInsert`/`Upsert`, DuckLake, Encryption at Rest, Tiered Storage, Migrations, Scaffolding, Spatial, Quack | Planned (Phases 4–7) |
 
 ## Quick Start

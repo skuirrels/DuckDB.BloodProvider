@@ -231,6 +231,12 @@ pub shareable extern service DuckDbApi {
     fn create_map_value(map_type: u64, @ptr keys: [u64], @ptr values: [u64], entry_count: u64) -> u64 = "duckdb_create_map_value"
     fn create_union_value(union_type: u64, tag_index: u64, value: u64) -> u64 = "duckdb_create_union_value"
     fn value_to_string(value: u64) -> u64 = "duckdb_value_to_string"
+    fn get_bool(val: u64) -> bool = "duckdb_get_bool"
+    fn get_int32(val: u64) -> i32 = "duckdb_get_int32"
+    fn get_int64(val: u64) -> i64 = "duckdb_get_int64"
+    fn get_uint64(val: u64) -> u64 = "duckdb_get_uint64"
+    fn get_double(val: u64) -> f64 = "duckdb_get_double"
+    fn get_varchar(val: u64) -> u64 = "duckdb_get_varchar"
 
     // --- Appender (High-Throughput Bulk Load) ---
     fn appender_create(connection: u64, schema: Option<std.ffi.CStr>, table: std.ffi.CStr, mut out_appender: u64) -> i32 = "duckdb_appender_create"
@@ -368,4 +374,40 @@ pub shareable extern service DuckDbApi {
     fn function_get_bind_data(info: u64) -> u64 = "duckdb_function_get_bind_data"
     fn function_get_init_data(info: u64) -> u64 = "duckdb_function_get_init_data"
     fn function_set_error(info: u64, err: std.ffi.CStr) -> () = "duckdb_function_set_error"
+
+    // --- Aggregate UDF Registration ---
+    fn create_aggregate_function() -> u64 = "duckdb_create_aggregate_function"
+    fn destroy_aggregate_function(mut func: u64) -> () = "duckdb_destroy_aggregate_function"
+    fn aggregate_function_set_name(func: u64, name: std.ffi.CStr) -> () = "duckdb_aggregate_function_set_name"
+    fn aggregate_function_add_parameter(func: u64, logical_type: u64) -> () = "duckdb_aggregate_function_add_parameter"
+    fn aggregate_function_set_return_type(func: u64, logical_type: u64) -> () = "duckdb_aggregate_function_set_return_type"
+    fn aggregate_function_set_functions(
+        func: u64,
+        state_size: u64,
+        state_init: u64,
+        update: u64,
+        combine: u64,
+        finalize: u64,
+    ) -> () = "duckdb_aggregate_function_set_functions"
+    fn aggregate_function_set_destructor(func: u64, destroy: u64) -> () = "duckdb_aggregate_function_set_destructor"
+    fn register_aggregate_function(con: u64, func: u64) -> i32 = "duckdb_register_aggregate_function"
+    fn aggregate_function_set_special_handling(func: u64) -> () = "duckdb_aggregate_function_set_special_handling"
+    fn aggregate_function_set_extra_info(func: u64, extra_info: u64, destroy_cb: u64) -> () = "duckdb_aggregate_function_set_extra_info"
+    fn aggregate_function_get_extra_info(info: u64) -> u64 = "duckdb_aggregate_function_get_extra_info"
+    fn aggregate_function_set_error(info: u64, err: std.ffi.CStr) -> () = "duckdb_aggregate_function_set_error"
+}
+
+// Indirect C function-pointer dispatch (used for Arrow C Data release callbacks, UDFs, and DuckDB ExtensionAccess vtable)
+pub shareable extern service IndirectApi {
+    @indirect fn release_arrow_schema(fp: u64, mut schema: ArrowSchema) -> ()
+    @indirect fn release_arrow_array(fp: u64, mut array: ArrowArray) -> ()
+    @indirect fn ext_set_error(fp: u64, info: u64, err: std.ffi.CStr) -> ()
+    @indirect fn ext_get_database(fp: u64, info: u64) -> u64
+    @indirect fn ext_get_api(fp: u64, info: u64, version: std.ffi.CStr) -> u64
+    @indirect fn call_i64_to_i64(fp: u64, a: i64) -> i64
+    @indirect fn call_i64_to_bool(fp: u64, a: i64) -> bool
+    @indirect fn call_i64_i64_to_i64(fp: u64, a: i64, b: i64) -> i64
+    @indirect fn call_f64_to_f64(fp: u64, a: f64) -> f64
+    @indirect fn call_bytes_to_i64(fp: u64, data: [u8]) -> i64
+    @indirect fn call_i64_slice_to_i64(fp: u64, args: [i64]) -> i64
 }

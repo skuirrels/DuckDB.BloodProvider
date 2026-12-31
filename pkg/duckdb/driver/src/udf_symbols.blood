@@ -1,0 +1,47 @@
+namespace duckdb.driver
+
+// Unified link-time symbol table for all built-in DuckDB UDF C-ABI trampolines.
+// Provide via `provide { std.Unsafe, duckdb.driver.DuckDbRuntime } { ... }`.
+pub shareable extern service UdfSymbols {
+    @c_symbol("blood_duckdb_scalar_unary_i64")
+    fn scalar_unary_i64() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("blood_duckdb_scalar_unary_i64_bool")
+    fn scalar_unary_i64_bool() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("blood_duckdb_scalar_binary_i64")
+    fn scalar_binary_i64() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("blood_duckdb_scalar_unary_f64")
+    fn scalar_unary_f64() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("blood_duckdb_scalar_unary_str_i64")
+    fn scalar_unary_str_i64() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("blood_duckdb_scalar_varargs_i64")
+    fn scalar_varargs_i64() -> std.ffi.CFn<fn(u64, u64, u64)>
+
+    @c_symbol("blood_duckdb_drop_table_dataset")
+    fn drop_table_dataset() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("blood_duckdb_drop_table_bind")
+    fn drop_table_bind() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("blood_duckdb_drop_table_init")
+    fn drop_table_init() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("blood_duckdb_table_dataset_bind")
+    fn table_dataset_bind() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("blood_duckdb_table_dataset_init")
+    fn table_dataset_init() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("blood_duckdb_table_dataset_scan")
+    fn table_dataset_scan() -> std.ffi.CFn<fn(u64, u64)>
+
+    @c_symbol("blood_duckdb_drop_agg_i64_cfg")
+    fn drop_agg_i64_cfg() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("blood_duckdb_agg_i64_state_size")
+    fn agg_i64_state_size() -> std.ffi.CFn<fn(u64) -> u64>
+    @c_symbol("blood_duckdb_agg_i64_init")
+    fn agg_i64_init() -> std.ffi.CFn<fn(u64, u64)>
+    @c_symbol("blood_duckdb_agg_i64_update")
+    fn agg_i64_update() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("blood_duckdb_agg_i64_combine")
+    fn agg_i64_combine() -> std.ffi.CFn<fn(u64, u64, u64, u64)>
+    @c_symbol("blood_duckdb_agg_i64_finalize")
+    fn agg_i64_finalize() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64)>
+}
+
+// Convenience composite layer wiring DuckDbApi + IndirectApi + UdfSymbols in one provide.
+pub layer DuckDbRuntime = { duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi, UdfSymbols }

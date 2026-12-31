@@ -39,6 +39,10 @@ pub fn Appender.create_ext_raw(
     Appender { raw: app }
 }
 
+pub fn Appender.raw_handle(app: Appender) -> u64 {
+    app.raw
+}
+
 pub fn Appender.column_count(app: Appender) -> u64 needs { duckdb.sys.DuckDbApi } {
     duckdb.sys.DuckDbApi.appender_column_count(app.raw)
 }

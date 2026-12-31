@@ -1,0 +1,164 @@
+namespace duckdb.driver
+
+// Aggregate User-Defined Functions (UDFs) using DuckDB-managed inline per-group state buffers.
+// Zero per-group heap allocation: DuckDB allocates 16 bytes (I64AggState) per group directly.
+
+@repr(C)
+@derive(Copy)
+struct I64AggState {
+    acc: i64
+    has_value: u64
+}
+
+@derive(Copy)
+struct AggI64Config {
+    initial: i64
+    update_fp: u64
+    combine_fp: u64
+}
+
+@export("blood_duckdb_drop_agg_i64_cfg")
+pub fn drop_agg_i64_cfg_cb(handle: u64) {
+    let _ = std.hot.try_box_drop<AggI64Config>(handle)
+}
+
+@export("blood_duckdb_agg_i64_state_size")
+pub fn agg_i64_state_size_cb(_info: u64) -> u64 {
+    std.mem.size_of<I64AggState>()
+}
+
+@export("blood_duckdb_agg_i64_init")
+pub fn agg_i64_init_cb(info: u64, state_ptr: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let cfg_h = duckdb.sys.DuckDbApi.aggregate_function_get_extra_info(info)
+        let init_val: i64 = 0
+        let _ = std.hot.try_with_box<AggI64Config, ()>(cfg_h) { cfg =>
+            init_val = cfg.initial
+        }
+        let p = std.ffi.MutPtr.from_raw<I64AggState>(state_ptr)
+        p.write(I64AggState { acc: init_val, has_value: 0 })
+    }
+}
+
+@export("blood_duckdb_agg_i64_update")
+pub fn agg_i64_update_cb(info: u64, input: u64, states_ptr: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi } {
+        let cfg_h = duckdb.sys.DuckDbApi.aggregate_function_get_extra_info(info)
+        let update_fp: u64 = 0
+        let _ = std.hot.try_with_box<AggI64Config, ()>(cfg_h) { cfg =>
+            update_fp = cfg.update_fp
+        }
+        let size = duckdb.sys.DuckDbApi.data_chunk_get_size(input)
+        let in_vec = duckdb.sys.DuckDbApi.data_chunk_get_vector(input, 0)
+        let in_ptr = std.ffi.Ptr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(in_vec))
+        let in_val = duckdb.sys.DuckDbApi.vector_get_validity(in_vec)
+        let states = std.ffi.Ptr.from_raw<u64>(states_ptr)
+
+        for i in 0..size {
+            if !duckdb.sys.validity_is_valid(in_val, i) {
+                continue
+            }
+            let st_addr = states.read_at(i)
+            let st_ptr = std.ffi.MutPtr.from_raw<I64AggState>(st_addr)
+            let st = st_ptr.read()
+            let next = duckdb.sys.IndirectApi.call_i64_i64_to_i64(update_fp, st.acc, in_ptr.read_at(i))
+            st_ptr.write(I64AggState { acc: next, has_value: 1 })
+        }
+    }
+}
+
+@export("blood_duckdb_agg_i64_combine")
+pub fn agg_i64_combine_cb(info: u64, source_ptr: u64, target_ptr: u64, count: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi } {
+        let cfg_h = duckdb.sys.DuckDbApi.aggregate_function_get_extra_info(info)
+        let combine_fp: u64 = 0
+        let _ = std.hot.try_with_box<AggI64Config, ()>(cfg_h) { cfg =>
+            combine_fp = cfg.combine_fp
+        }
+        let sources = std.ffi.Ptr.from_raw<u64>(source_ptr)
+        let targets = std.ffi.Ptr.from_raw<u64>(target_ptr)
+
+        for i in 0..count {
+            let src = std.ffi.Ptr.from_raw<I64AggState>(sources.read_at(i)).read()
+            if src.has_value == 0 {
+                continue
+            }
+            let dst_ptr = std.ffi.MutPtr.from_raw<I64AggState>(targets.read_at(i))
+            let dst = dst_ptr.read()
+            if dst.has_value == 0 {
+                dst_ptr.write(src)
+            } else {
+                let merged = duckdb.sys.IndirectApi.call_i64_i64_to_i64(combine_fp, dst.acc, src.acc)
+                dst_ptr.write(I64AggState { acc: merged, has_value: 1 })
+            }
+        }
+    }
+}
+
+@export("blood_duckdb_agg_i64_finalize")
+pub fn agg_i64_finalize_cb(_info: u64, source_ptr: u64, result: u64, count: u64, offset: u64) {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let sources = std.ffi.Ptr.from_raw<u64>(source_ptr)
+        let out_ptr = std.ffi.MutPtr.from_raw<i64>(duckdb.sys.DuckDbApi.vector_get_data(result))
+        for i in 0..count {
+            let st = std.ffi.Ptr.from_raw<I64AggState>(sources.read_at(i)).read()
+            let row = offset + i
+            if st.has_value == 0 {
+                duckdb.sys.DuckDbApi.vector_ensure_validity_writable(result)
+                let val = duckdb.sys.DuckDbApi.vector_get_validity(result)
+                duckdb.sys.DuckDbApi.validity_set_row_invalid(val, row)
+            } else {
+                out_ptr.write_at(row, st.acc)
+            }
+        }
+    }
+}
+
+// Register a custom BIGINT -> BIGINT SQL aggregate function.
+pub fn Connection.register_aggregate_i64(
+    conn: Connection,
+    name: str,
+    initial: i64,
+    update: std.ffi.CFn<fn(i64, i64) -> i64>,
+    combine: std.ffi.CFn<fn(i64, i64) -> i64>,
+) needs { duckdb.sys.DuckDbApi, UdfSymbols, std.Unsafe } fails { DuckDbError } {
+    let cfg = AggI64Config {
+        initial
+        update_fp: std.ffi.CFn.raw(update)
+        combine_fp: std.ffi.CFn.raw(combine)
+    }
+    let cfg_h = std.hot.try_box_new_shared(cfg) catch { _ => {
+        fail DuckDbError.new(.Internal, "Failed to allocate aggregate UDF config")
+    } }
+
+    let af = duckdb.sys.DuckDbApi.create_aggregate_function()
+    defer duckdb.sys.DuckDbApi.destroy_aggregate_function(mut af)
+
+    provide { std.mem.Arena } {
+        let cname = to_cstr(name)?
+        duckdb.sys.DuckDbApi.aggregate_function_set_name(af, cname)
+    }
+
+    let param_lt = duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_BIGINT)
+    defer duckdb.sys.DuckDbApi.destroy_logical_type(mut param_lt)
+    duckdb.sys.DuckDbApi.aggregate_function_add_parameter(af, param_lt)
+
+    let ret_lt = duckdb.sys.DuckDbApi.create_logical_type(duckdb.sys.TYPE_BIGINT)
+    defer duckdb.sys.DuckDbApi.destroy_logical_type(mut ret_lt)
+    duckdb.sys.DuckDbApi.aggregate_function_set_return_type(af, ret_lt)
+
+    duckdb.sys.DuckDbApi.aggregate_function_set_extra_info(af, cfg_h, std.ffi.CFn.raw(UdfSymbols.drop_agg_i64_cfg()))
+    duckdb.sys.DuckDbApi.aggregate_function_set_functions(
+        af,
+        std.ffi.CFn.raw(UdfSymbols.agg_i64_state_size()),
+        std.ffi.CFn.raw(UdfSymbols.agg_i64_init()),
+        std.ffi.CFn.raw(UdfSymbols.agg_i64_update()),
+        std.ffi.CFn.raw(UdfSymbols.agg_i64_combine()),
+        std.ffi.CFn.raw(UdfSymbols.agg_i64_finalize()),
+    )
+
+    let rc = duckdb.sys.DuckDbApi.register_aggregate_function(conn.raw_handle(), af)
+    if rc != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Catalog, "Failed to register aggregate function '$name'")
+    }
+}

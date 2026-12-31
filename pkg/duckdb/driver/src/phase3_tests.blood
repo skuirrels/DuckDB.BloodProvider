@@ -1,0 +1,228 @@
+namespace duckdb.driver
+
+@export("blood_duckdb_test_triple")
+pub fn test_udf_triple(x: i64) -> i64 {
+    x * 3
+}
+
+@export("blood_duckdb_test_is_even")
+pub fn test_udf_is_even(x: i64) -> bool {
+    (x % 2) == 0
+}
+
+@export("blood_duckdb_test_add_mul")
+pub fn test_udf_add_mul(a: i64, b: i64) -> i64 {
+    (a + b) * 2
+}
+
+@export("blood_duckdb_test_half")
+pub fn test_udf_half(x: f64) -> f64 {
+    x * 0.5
+}
+
+@export("blood_duckdb_test_byte_len")
+pub fn test_udf_byte_len(s: [u8]) -> i64 {
+    s.len().to_i64()
+}
+
+@export("blood_duckdb_test_sum_all")
+pub fn test_udf_sum_all(args: [i64]) -> i64 {
+    let total: i64 = 0
+    for x in args {
+        total = total + x
+    }
+    total
+}
+
+@export("blood_duckdb_test_agg_sq_update")
+pub fn test_agg_sq_update(acc: i64, val: i64) -> i64 {
+    acc + (val * val)
+}
+
+@export("blood_duckdb_test_agg_sq_combine")
+pub fn test_agg_sq_combine(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+priv shareable extern service TestUdfSym {
+    @c_symbol("blood_duckdb_test_triple")
+    fn triple() -> std.ffi.CFn<fn(i64) -> i64>
+    @c_symbol("blood_duckdb_test_is_even")
+    fn is_even() -> std.ffi.CFn<fn(i64) -> bool>
+    @c_symbol("blood_duckdb_test_add_mul")
+    fn add_mul() -> std.ffi.CFn<fn(i64, i64) -> i64>
+    @c_symbol("blood_duckdb_test_half")
+    fn half() -> std.ffi.CFn<fn(f64) -> f64>
+    @c_symbol("blood_duckdb_test_byte_len")
+    fn byte_len() -> std.ffi.CFn<fn([u8]) -> i64>
+    @c_symbol("blood_duckdb_test_sum_all")
+    fn sum_all() -> std.ffi.CFn<fn([i64]) -> i64>
+    @c_symbol("blood_duckdb_test_agg_sq_update")
+    fn agg_sq_update() -> std.ffi.CFn<fn(i64, i64) -> i64>
+    @c_symbol("blood_duckdb_test_agg_sq_combine")
+    fn agg_sq_combine() -> std.ffi.CFn<fn(i64, i64) -> i64>
+}
+
+test "Arrow C Data Interface: multi-batch export and zero-marshaling ArrowAppender round-trip" {
+    provide { std.Unsafe, DuckDbRuntime } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        let _ = conn.execute("CREATE TABLE arrow_src AS SELECT i::BIGINT AS id, ('row_' || i::VARCHAR) AS label, (i * 0.25)::DOUBLE AS score FROM range(5000) t(i)")?
+        let _ = conn.execute("CREATE TABLE arrow_dst (id BIGINT, label VARCHAR, score DOUBLE)")?
+
+        let stream = conn.execute_arrow_stream("SELECT id, label, score FROM arrow_src")?
+        defer stream.close()
+        assert stream.column_count() == 3
+
+        let schema = stream.export_schema()?
+        assert schema.n_children() == 3
+
+        let total_rows: u64 = 0
+        let batch_count: u64 = 0
+        {
+            let aa = conn.create_arrow_appender("arrow_dst", move schema)?
+            defer aa.close()?
+            loop {
+                let next = stream.next_batch()?
+                match move next {
+                    .Some(batch) => {
+                        assert batch.n_children() == 3
+                        let appended = aa.append_batch(move batch)?
+                        total_rows = total_rows + appended
+                        batch_count = batch_count + 1
+                    },
+                    .None => break,
+                }
+            }
+        }
+
+        assert total_rows == 5000
+        assert batch_count >= 3
+
+        let qr = conn.query("SELECT COUNT(*), SUM(id)::BIGINT, MAX(score) FROM arrow_dst")?
+        defer qr.close()
+        assert qr.next_row()
+        assert qr.get_i64(0)? == 5000
+        assert qr.get_i64(1)? == 12497500
+        assert qr.get_f64(2)? == 1249.75
+
+        let sample = conn.query_scalar("SELECT label FROM arrow_dst WHERE id = 4242")?
+        assert sample is .Varchar("row_4242")
+    }
+}
+
+test "Scalar UDFs: unary, binary, bool, f64, str, varargs, and NULL propagation" {
+    provide { std.Unsafe, DuckDbRuntime, TestUdfSym } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        conn.register_scalar_i64("blood_triple", TestUdfSym.triple())?
+        conn.register_scalar_i64_to_bool("blood_is_even", TestUdfSym.is_even())?
+        conn.register_scalar_i64_i64("blood_add_mul", TestUdfSym.add_mul())?
+        conn.register_scalar_f64("blood_half", TestUdfSym.half())?
+        conn.register_scalar_str_to_i64("blood_byte_len", TestUdfSym.byte_len())?
+        conn.register_scalar_varargs_i64("blood_sum_all", TestUdfSym.sum_all())?
+
+        let qr = conn.query("SELECT blood_triple(7::BIGINT), blood_triple(NULL::BIGINT), blood_is_even(8::BIGINT), blood_is_even(9::BIGINT), blood_add_mul(3::BIGINT, 4::BIGINT), blood_half(9.0::DOUBLE), blood_byte_len('blood_duckdb'), blood_sum_all(1::BIGINT, 2::BIGINT, 3::BIGINT, 4::BIGINT)")?
+        defer qr.close()
+        assert qr.next_row()
+        assert qr.get_i64(0)? == 21
+        assert qr.is_null(1)?
+        assert qr.get_bool(2)? == true
+        assert qr.get_bool(3)? == false
+        assert qr.get_i64(4)? == 14
+        assert qr.get_f64(5)? == 4.5
+        assert qr.get_i64(6)? == 12
+        assert qr.get_i64(7)? == 10
+
+        // Verify over a multi-row vector
+        let sum_triples = conn.query_scalar("SELECT SUM(blood_triple(i::BIGINT)) FROM range(10) t(i)")?
+        assert sum_triples is .HugeInt(h) && h.to_i64() == .Some(135)
+    }
+}
+
+test "Table Functions: dataset scan, named max_rows parameter, and projection pushdown" {
+    provide { std.Unsafe, DuckDbRuntime } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        let ds = TableDataset {
+            columns: [
+                TableColumnDef { name: "id", col_type: .Integer },
+                TableColumnDef { name: "name", col_type: .Varchar },
+                TableColumnDef { name: "price", col_type: .Double },
+            ]
+            rows: [
+                [.Int32(1), .Varchar("alpha"), .Double(10.0)],
+                [.Int32(2), .Varchar("beta"), .Double(25.5)],
+                [.Int32(3), .Varchar("gamma"), .Null],
+                [.Int32(4), .Varchar("delta"), .Double(40.0)],
+            ]
+        }
+        conn.register_table_dataset("blood_inventory", move ds)?
+
+        // 1. Full scan + NULL handling
+        let qr1 = conn.query("SELECT id, name, price FROM blood_inventory() ORDER BY id")?
+        defer qr1.close()
+        assert qr1.next_row()
+        assert qr1.get_i32(0)? == 1
+        assert qr1.get_str(1)? == "alpha"
+        assert qr1.get_f64(2)? == 10.0
+        assert qr1.next_row()
+        assert qr1.get_i32(0)? == 2
+        assert qr1.next_row()
+        assert qr1.get_i32(0)? == 3
+        assert qr1.is_null(2)?
+        assert qr1.next_row()
+        assert qr1.get_i32(0)? == 4
+        assert !qr1.next_row()
+
+        // 2. Named parameter `max_rows := 2`
+        let cnt_lim = conn.query_scalar("SELECT COUNT(*) FROM blood_inventory(max_rows := 2)")?
+        assert cnt_lim is .Int64(2)
+
+        // 3. Projection pushdown (only `name` & `price`, skipping `id`)
+        let qr2 = conn.query("SELECT name FROM blood_inventory() WHERE price > 20.0 ORDER BY name")?
+        defer qr2.close()
+        assert qr2.next_row()
+        assert qr2.get_str(0)? == "beta"
+        assert qr2.next_row()
+        assert qr2.get_str(0)? == "delta"
+        assert !qr2.next_row()
+    }
+}
+
+test "Aggregate UDFs: custom GROUP BY sum-of-squares with NULL groups" {
+    provide { std.Unsafe, DuckDbRuntime, TestUdfSym } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        conn.register_aggregate_i64(
+            "blood_sum_sq",
+            0,
+            TestUdfSym.agg_sq_update(),
+            TestUdfSym.agg_sq_combine(),
+        )?
+
+        let _ = conn.execute("CREATE TABLE nums (grp VARCHAR, v BIGINT)")?
+        let _ = conn.execute("INSERT INTO nums VALUES ('a', 2), ('a', 3), ('a', NULL), ('b', 4), ('b', 5), ('c', NULL)")?
+
+        let qr = conn.query("SELECT grp, blood_sum_sq(v) FROM nums GROUP BY grp ORDER BY grp")?
+        defer qr.close()
+
+        assert qr.next_row()
+        assert qr.get_str(0)? == "a"
+        assert qr.get_i64(1)? == 13 // 2^2 + 3^2
+
+        assert qr.next_row()
+        assert qr.get_str(0)? == "b"
+        assert qr.get_i64(1)? == 41 // 4^2 + 5^2
+
+        assert qr.next_row()
+        assert qr.get_str(0)? == "c"
+        assert qr.is_null(1)?
+
+        assert !qr.next_row()
+    }
+}

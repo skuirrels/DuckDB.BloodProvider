@@ -199,6 +199,10 @@ pub fn Connection.raw_handle(conn: Connection) -> u64 {
     conn.raw
 }
 
+pub fn Connection.from_raw_borrowed(raw: u64, parent_db: u64) -> Connection {
+    Connection { raw, owned_db: 0, parent_db }
+}
+
 pub fn Connection.interrupt(conn: Connection) needs { duckdb.sys.DuckDbApi } {
     duckdb.sys.DuckDbApi.interrupt(conn.raw)
 }

@@ -25,6 +25,10 @@ pub fn PreparedStatement.prepare_raw(conn_raw: u64, sql: str) -> PreparedStateme
     PreparedStatement { raw: stmt }
 }
 
+pub fn PreparedStatement.raw_handle(stmt: PreparedStatement) -> u64 {
+    stmt.raw
+}
+
 pub fn PreparedStatement.nparams(stmt: PreparedStatement) -> u64 needs { duckdb.sys.DuckDbApi } {
     duckdb.sys.DuckDbApi.nparams(stmt.raw)
 }

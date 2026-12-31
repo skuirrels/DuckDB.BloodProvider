@@ -1,0 +1,66 @@
+namespace duckdb.driver
+
+// Blood ExtensionKit (mirrors Giorgi/DuckDB.ExtensionKit):
+// Enables authoring native loadable DuckDB C-ABI extensions directly in Blood
+// compiled with `blood build <pkg> --emit cdylib -o my_ext.duckdb_extension`.
+//
+// In a DuckDB C extension entrypoint:
+//   @export("my_ext_init_c_api")
+//   pub fn my_ext_init_c_api(info: u64, access: duckdb.sys.DuckDbExtensionAccess) -> bool { ... }
+// `ExtensionContext` wraps `info` + `access` safely for reporting errors, fetching the
+// host `duckdb_database`, and connecting to register Blood Scalar/Table/Aggregate UDFs.
+
+pub const DUCKDB_C_API_VERSION: str = "v1.2.0"
+
+@derive(Copy)
+pub struct ExtensionContext {
+    priv info: u64
+    priv access: duckdb.sys.DuckDbExtensionAccess
+}
+
+pub fn ExtensionContext.new(info: u64, access: duckdb.sys.DuckDbExtensionAccess) -> ExtensionContext {
+    ExtensionContext { info, access }
+}
+
+pub fn ExtensionContext.set_error(ctx: ExtensionContext, msg: str) needs { duckdb.sys.IndirectApi, std.Unsafe } {
+    if ctx.access.set_error == 0 {
+        return
+    }
+    provide { std.mem.Arena } {
+        let cmsg = std.ffi.CStr.from_str(msg) catch { std.Malformed { .. } => c"Blood DuckDB extension error" }
+        duckdb.sys.IndirectApi.ext_set_error(ctx.access.set_error, ctx.info, cmsg)
+    }
+}
+
+pub fn ExtensionContext.get_api_ptr(ctx: ExtensionContext, api_version: str) -> u64 needs { duckdb.sys.IndirectApi, std.Unsafe } {
+    if ctx.access.get_api == 0 {
+        return 0
+    }
+    let api_ptr: u64 = 0
+    provide { std.mem.Arena } {
+        let cver = std.ffi.CStr.from_str(api_version) catch { std.Malformed { .. } => c"v1.2.0" }
+        api_ptr = duckdb.sys.IndirectApi.ext_get_api(ctx.access.get_api, ctx.info, cver)
+    }
+    api_ptr
+}
+
+// Fetch the host duckdb_database handle pointer and open a live non-owning Connection to it
+// so extension initialization can register custom SQL functions/types.
+pub fn ExtensionContext.open_host_connection(ctx: ExtensionContext) -> Connection needs { duckdb.sys.DuckDbApi, duckdb.sys.IndirectApi, std.Unsafe } fails { DuckDbError } {
+    if ctx.access.get_database == 0 {
+        fail DuckDbError.new(.InvalidState, "DuckDbExtensionAccess.get_database is NULL")
+    }
+    let db_ptr_addr = duckdb.sys.IndirectApi.ext_get_database(ctx.access.get_database, ctx.info)
+    if db_ptr_addr == 0 {
+        fail DuckDbError.new(.Connection, "Host duckdb_database* returned NULL")
+    }
+    let db_raw = std.ffi.Ptr.from_raw<u64>(db_ptr_addr).read()
+    if db_raw == 0 {
+        fail DuckDbError.new(.Connection, "Host duckdb_database handle is NULL")
+    }
+    let conn_raw: u64 = 0
+    if duckdb.sys.DuckDbApi.connect(db_raw, mut conn_raw) != duckdb.sys.DUCKDB_SUCCESS {
+        fail DuckDbError.new(.Connection, "Failed to connect to host DuckDB database in extension")
+    }
+    Connection.from_raw_borrowed(conn_raw, db_raw)
+}

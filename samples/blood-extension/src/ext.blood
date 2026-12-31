@@ -1,0 +1,32 @@
+namespace blood_ext
+
+// Sample DuckDB native C-ABI extension authored in Blood (mirrors Giorgi/DuckDB.ExtensionKit).
+// Build with:
+//   blood build blood_ext --emit cdylib -o target/blood_ext.dylib
+
+@export("blood_ext_answer_fn")
+pub fn answer_fn(x: i64) -> i64 {
+    x + 42
+}
+
+priv shareable extern service ExtSym {
+    @c_symbol("blood_ext_answer_fn")
+    fn answer_fn() -> std.ffi.CFn<fn(i64) -> i64>
+}
+
+@export("blood_ext_init_c_api")
+pub fn blood_ext_init_c_api(info: u64, access: duckdb.sys.DuckDbExtensionAccess) -> bool {
+    provide { std.Unsafe, duckdb.driver.DuckDbRuntime, ExtSym } {
+        let ctx = duckdb.driver.ExtensionContext.new(info, access)
+        let conn = ctx.open_host_connection() catch { e => {
+            ctx.set_error("blood_ext: ${e.message}")
+            return false
+        } }
+        defer conn.close()
+        conn.register_scalar_i64("blood_answer", ExtSym.answer_fn()) catch { e => {
+            ctx.set_error("blood_ext: ${e.message}")
+            return false
+        } }
+        true
+    }
+}
