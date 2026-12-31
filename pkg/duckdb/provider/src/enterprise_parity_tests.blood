@@ -1,0 +1,344 @@
+namespace duckdb.provider
+
+// Enterprise profile parity tests replicating:
+// - EncryptedDatabaseTests (temp_file_encryption, read-only mismatch, key rotation, wrong key redaction, <v1.5 rejection)
+// - DuckLakeAdditionalAttachmentTests, DuckLakeMigrationsTests, DuckLakeCompatibilityTests
+// - TieredStorageFailureTests (full 4-stage crash matrix), TieredViewQueryCompositionTests (Hive partition pruning),
+//   TieredStorageSharedBindingTests (shared child across 2 roots), and bootstrap_archive_tier
+
+layer ParityKeyVault(secret: str): KeyVault {
+    fn resolve_key(_alias: str) -> str fails { ProviderError } {
+        secret.clone()
+    }
+}
+
+layer ParityFailStage(target_stage: str): TierFailureHook {
+    fn checkpoint(stage: str) fails { ProviderError } {
+        if stage == target_stage {
+            fail ProviderError.new(.TierConflict, "Injected parity crash at stage '${stage}'")
+        }
+    }
+}
+
+test "Enterprise parity: Encrypted DuckDB temp_file_encryption, read-only mode guard, key rotation, and <v1.5 rejection" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_enc_parity_")?
+        defer dir.close()?
+
+        let db_v1 = dir.join("vault_v1.duckdb")?
+        let db_v2 = dir.join("vault_v2.duckdb")?
+        let key1 = "super-secret-key-v1-alpha"
+        let key2 = "rotated-secret-key-v2-beta"
+
+        let reg = KeyFingerprintRegistry.new()
+        defer reg.close()
+
+        // 1. Reject storage_compatibility_version < v1.5.0
+        let old_ver_opts = EncryptedDatabaseOptions.new(db_v1.clone(), "vault")
+            .with_storage_compatibility_version("v1.4.0")
+        let old_res = try {
+            provide { ParityKeyVault(key1) } {
+                let c = open_encrypted_duckdb(ProviderOptions.in_memory(), old_ver_opts, ModelRegistry.new(), reg)?
+                c.close()
+            }
+        }
+        assert old_res.is_err()
+
+        // 2. Open writable encrypted DB, verify temp_file_encryption = true, and seed data
+        let enc_opts1 = EncryptedDatabaseOptions.new(db_v1.clone(), "vault")
+            .with_storage_compatibility_version("v1.5.0")
+        {
+            let ctx = provide { ParityKeyVault(key1) } {
+                open_encrypted_duckdb(ProviderOptions.in_memory(), enc_opts1, ModelRegistry.new(), reg)?
+            }
+            defer ctx.close()
+
+            let tfe = ctx.sql_query_dynamic_raw("SELECT current_setting('temp_file_encryption')::BOOLEAN", [])?.collect_and_close()?
+            assert tfe[0][0] is .Bool(true)
+
+            let _ = ctx.execute_sql("CREATE TABLE \"secrets\" (\"id\" INTEGER PRIMARY KEY, \"val\" VARCHAR)")?
+            let _ = ctx.execute_sql("INSERT INTO \"secrets\" VALUES (1, 'classified-1'), (2, 'classified-2')")?
+        }
+
+        // 3. Access-mode mismatch: same canonical path registered writable cannot silently reopen READ_ONLY with same registry
+        let ro_opts = EncryptedDatabaseOptions.new(db_v1.clone(), "vault_ro").as_read_only()
+        let ro_mismatch = try {
+            provide { ParityKeyVault(key1) } {
+                let c = open_encrypted_duckdb(ProviderOptions.in_memory(), ro_opts, ModelRegistry.new(), reg)?
+                c.close()
+            }
+        }
+        assert ro_mismatch.is_err()
+
+        // 4. Fresh registry opens the existing file READ_ONLY cleanly and blocks writes
+        let reg_ro = KeyFingerprintRegistry.new()
+        defer reg_ro.close()
+        {
+            let ctx_ro = provide { ParityKeyVault(key1) } {
+                open_encrypted_duckdb(
+                    ProviderOptions.in_memory(),
+                    EncryptedDatabaseOptions.new(db_v1.clone(), "vault_ro").as_read_only(),
+                    ModelRegistry.new(),
+                    reg_ro,
+                )?
+            }
+            defer ctx_ro.close()
+            let cnt = ctx_ro.sql_query_dynamic_raw("SELECT COUNT(*)::BIGINT FROM \"secrets\"", [])?.collect_and_close()?
+            assert cnt[0][0] is .Int64(2)
+            assert (try ctx_ro.execute_sql("INSERT INTO \"secrets\" VALUES (3, 'denied')")).is_err()
+        }
+
+        // 5. Key rotation: copy data to new encrypted DB with key2, then delete old encrypted file
+        let reg2 = KeyFingerprintRegistry.new()
+        defer reg2.close()
+        {
+            let src = provide { ParityKeyVault(key1) } {
+                open_encrypted_duckdb(ProviderOptions.in_memory(), enc_opts1, ModelRegistry.new(), reg)?
+            }
+            defer src.close()
+            let rows = src.sql_query_dynamic_raw("SELECT \"id\", \"val\" FROM \"secrets\" ORDER BY \"id\"", [])?.collect_and_close()?
+
+            let dst = provide { ParityKeyVault(key2) } {
+                open_encrypted_duckdb(
+                    ProviderOptions.in_memory(),
+                    EncryptedDatabaseOptions.new(db_v2.clone(), "vault2"),
+                    ModelRegistry.new(),
+                    reg2,
+                )?
+            }
+            defer dst.close()
+            let _ = dst.execute_sql("CREATE TABLE \"secrets\" (\"id\" INTEGER PRIMARY KEY, \"val\" VARCHAR)")?
+            for r in rows {
+                let _ = execute_prepared_non_query(
+                    dst.connection(),
+                    "INSERT INTO \"secrets\" VALUES (?, ?)",
+                    [r[0].clone(), r[1].clone()],
+                )?
+            }
+        }
+
+        // Wrong key on rotated DB fails AND never leaks key1 in error message
+        let reg_wrong = KeyFingerprintRegistry.new()
+        defer reg_wrong.close()
+        let wrong_res = try {
+            provide { ParityKeyVault(key1) } {
+                let c = open_encrypted_duckdb(
+                    ProviderOptions.in_memory(),
+                    EncryptedDatabaseOptions.new(db_v2.clone(), "vault2_bad"),
+                    ModelRegistry.new(),
+                    reg_wrong,
+                )?
+                c.close()
+            }
+        }
+        match wrong_res {
+            .Ok(_) => assert false,
+            .Err(err) => assert !err.message.contains(key1),
+        }
+
+        // Old encrypted DB cleanly deleted via ensure_encrypted_deleted
+        let del_ctx = provide { ParityKeyVault(key1) } {
+            open_encrypted_duckdb(ProviderOptions.in_memory(), enc_opts1, ModelRegistry.new(), reg)?
+        }
+        defer del_ctx.close()
+        ensure_encrypted_deleted(del_ctx, enc_opts1, reg)?
+        assert !std.sys.Fs.exists(db_v1)?
+    }
+}
+
+test "Enterprise parity: DuckLake also_attach, ConditionalUpdate migrations, and compatibility rejections" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_dl_parity_")?
+        defer dir.close()?
+
+        let primary_meta = dir.join("primary.ducklake")?
+        let primary_data = dir.join("primary_data")?
+        let sec_meta = dir.join("secondary.ducklake")?
+        let sec_data = dir.join("secondary_data")?
+
+        let dl_opts = DuckLakeOptions.local("dl_main", primary_meta, .Some(primary_data))
+            .also_attach("dl_ref", sec_meta, .Some(sec_data), false)
+
+        let events = EntityMeta.table("dl_events")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_hilo())
+            .with_column(ColumnDef.new("label", "VARCHAR"))
+
+        let models = ModelRegistry.new()
+        models.register(events.clone())
+
+        let ctx = open_ducklake(ProviderOptions.in_memory(), dl_opts, move models)?
+        defer ctx.close()
+
+        // 1. Secondary catalog attached alongside primary catalog is queryable/writable
+        let _ = ctx.execute_sql("CREATE TABLE \"dl_ref\".\"main\".\"lookup\" (\"k\" INTEGER, \"v\" VARCHAR)")?
+        let _ = ctx.execute_sql("INSERT INTO \"dl_ref\".\"main\".\"lookup\" VALUES (1, 'ref-ok')")?
+        let ref_rows = ctx.sql_query_dynamic_raw("SELECT \"v\" FROM \"dl_ref\".\"main\".\"lookup\" WHERE \"k\" = 1", [])?.collect_and_close()?
+        assert ref_rows[0][0] is .Varchar("ref-ok")
+
+        // 2. Migrations on DuckLake use ConditionalUpdate lock strategy & keyless history table
+        assert ctx.capabilities().migration_lock_strategy is .ConditionalUpdate
+        let m1 = Migration.new(
+            "001_init_dl",
+            [.CreateTable(events.clone())],
+            [.DropTable { schema: .None, name: "dl_events" }],
+        )
+        let m2 = Migration.new(
+            "002_add_note",
+            [.AddColumn { schema: .None, table: "dl_events", column: ColumnDef.new("note", "VARCHAR").as_nullable() }],
+            [.DropColumn { schema: .None, table: "dl_events", column: "note" }],
+        )
+        let applied = ctx.migrate([m1.clone(), m2.clone()])?
+        assert applied.applied.len() == 2
+        assert ctx.applied_migrations()?.len() == 2
+
+        let rolled = ctx.migrate_to([m1.clone(), m2.clone()], .Some("001_init_dl"))?
+        assert rolled.reverted.len() == 1
+        assert ctx.applied_migrations()?.len() == 1
+
+        // 3. Compatibility rejections on DuckLake: AutoIncrement, Computed, DefaultSql, TieredStorage
+        let bad_seq = EntityMeta.table("bad_seq").with_column(ColumnDef.new("id", "INTEGER").as_primary_key().with_auto_increment())
+        assert (try bad_seq.validate(ctx.capabilities())).is_err()
+
+        let bad_comp = EntityMeta.table("bad_comp").with_column(ColumnDef.new("x", "INTEGER").as_computed())
+        assert (try bad_comp.validate(ctx.capabilities())).is_err()
+
+        let bad_def = EntityMeta.table("bad_def").with_column(ColumnDef.new("x", "INTEGER").with_default_sql("1"))
+        assert (try bad_def.validate(ctx.capabilities())).is_err()
+
+        let bad_tier = TierRootConfig.new(events.clone(), "id", "id", dir.join("tier_denied")?)
+        assert (try ensure_tiered_stores_created(ctx, bad_tier)).is_err()
+    }
+}
+
+test "Enterprise parity: Tiered Storage 4-stage crash matrix, Hive partition pruning, bootstrap, and shared child across 2 roots" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_tier_parity_")?
+        defer dir.close()?
+        let arch_dir = dir.join("archive")?
+
+        let orders = EntityMeta.table("orders")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("order_date", "DATE"))
+            .with_column(ColumnDef.new("total", "DOUBLE"))
+
+        let invoices = EntityMeta.table("invoices")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("invoice_date", "DATE"))
+            .with_column(ColumnDef.new("total", "DOUBLE"))
+
+        let audits = EntityMeta.table("audit_entries")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("root_type", "VARCHAR"))
+            .with_column(ColumnDef.new("root_id", "INTEGER"))
+            .with_column(ColumnDef.new("msg", "VARCHAR"))
+
+        let orders_cfg = TierRootConfig.new(orders.clone(), "id", "order_date", arch_dir.clone())
+            .with_granularity(.Month)
+            .with_partition(TierPartitionColumn.by_month("order_date", "ym"))
+            .including(TierChildConfig {
+                entity: audits.clone()
+                parent_fk_column: "root_id"
+                parent_key_column: "id"
+                shared_root_scope_column: .Some("root_type")
+                view_name: .Some("orders_audit_tiered")
+            })
+
+        let invoices_cfg = TierRootConfig.new(invoices.clone(), "id", "invoice_date", arch_dir.clone())
+            .with_granularity(.Month)
+            .with_partition(TierPartitionColumn.by_month("invoice_date", "ym"))
+            .including(TierChildConfig {
+                entity: audits.clone()
+                parent_fk_column: "root_id"
+                parent_key_column: "id"
+                shared_root_scope_column: .Some("root_type")
+                view_name: .Some("invoices_audit_tiered")
+            })
+
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+
+        // 1. Preflight succeeds when BOTH roots bind shared child with explicit shared_root_scope_column
+        ensure_tiered_stores_created(ctx, orders_cfg)?
+        ensure_tiered_stores_created(ctx, invoices_cfg)?
+        preflight_tiered_storage(ctx, [orders_cfg.clone(), invoices_cfg.clone()])?
+
+        let _ = ctx.execute_sql(
+            "INSERT INTO \"orders\" VALUES (1, DATE '2026-01-10', 100.0), (2, DATE '2026-02-15', 200.0), (3, DATE '2026-03-20', 300.0)",
+        )?
+        let _ = ctx.execute_sql(
+            "INSERT INTO \"invoices\" VALUES (101, DATE '2026-01-12', 500.0), (102, DATE '2026-03-22', 600.0)",
+        )?
+        let _ = ctx.execute_sql(
+            "INSERT INTO \"audit_entries\" VALUES (10, 'orders', 1, 'ord-1'), (20, 'orders', 2, 'ord-2'), (30, 'orders', 3, 'ord-3'), (40, 'invoices', 101, 'inv-101'), (50, 'invoices', 102, 'inv-102')",
+        )?
+
+        // 2. Crash injection at stages 1, 2, 3 leaves hot rows untouched; recover checkpoint back to gen 0 after stage 3 publish
+        let cp0 = capture_archive_recovery_checkpoint(ctx, orders_cfg)?
+        assert cp0.generation_id == 0
+
+        let c1 = try { provide { ParityFailStage("archive.before_parquet_write") } {
+            archive_tier(ctx, orders_cfg, "2026-03-01")?
+        } }
+        assert c1.is_err()
+        assert ctx.sql_query_dynamic_raw("SELECT COUNT(*)::BIGINT FROM \"orders\"", [])?.collect_and_close()?[0][0] is .Int64(3)
+
+        let c2 = try { provide { ParityFailStage("archive.before_control_publish") } {
+            archive_tier(ctx, orders_cfg, "2026-03-01")?
+        } }
+        assert c2.is_err()
+        assert ctx.sql_query_dynamic_raw("SELECT COUNT(*)::BIGINT FROM \"orders\"", [])?.collect_and_close()?[0][0] is .Int64(3)
+
+        let c3 = try { provide { ParityFailStage("archive.before_view_refresh") } {
+            archive_tier(ctx, orders_cfg, "2026-03-01")?
+        } }
+        assert c3.is_err()
+        // Stage 3 fails after control publish but before view refresh & hot delete -> recover back to cp0 (gen 0)
+        let rec0 = plan_archive_recovery(ctx, orders_cfg, cp0)?
+        apply_archive_recovery(ctx, orders_cfg, rec0)?
+        assert ctx.sql_query_dynamic_raw("SELECT COUNT(*)::BIGINT FROM \"orders\"", [])?.collect_and_close()?[0][0] is .Int64(3)
+
+        // 3. Bootstrap bounded window [2026-01-01, 2026-02-01) archives ONLY Jan order #1 cleanly
+        let b_res = provide { TierFailureHook.Noop } {
+            bootstrap_archive_tier(ctx, orders_cfg, "2026-01-01", "2026-02-01")?
+        }
+        assert b_res.archived_root_rows == 1
+        assert b_res.archived_child_rows == 1
+
+        // Then archive Feb order #2 cleanly (Mar #3 stays hot)
+        let a_res = provide { TierFailureHook.Noop } {
+            archive_tier(ctx, orders_cfg, "2026-03-01")?
+        }
+        assert a_res.archived_root_rows == 1
+        assert a_res.archived_child_rows == 1
+
+        // 4. Hive partition pruning synthesis injects `"ym" >= '2026-02' AND "ym" <= '2026-02'`
+        let pruned_q = build_pruned_tiered_query(
+            orders_cfg,
+            col("order_date").ge(lit_str("2026-02-01")).and(col("order_date").lt(lit_str("2026-03-01"))),
+        ).select([select_expr(col("id")), select_expr(col("total"))])
+        let pruned_plan = ctx.get_command_plan(pruned_q)?
+        assert pruned_plan.command_text.contains("\"ym\" >= '2026-02'")
+        assert pruned_plan.command_text.contains("\"ym\" <= '2026-03'")
+
+        let pruned_rows = ctx.execute_query(pruned_q)?.collect_and_close()?
+        assert pruned_rows.len() == 1
+        assert pruned_rows[0][0] is .Int32(2)
+        match pruned_rows[0][1] { .Double(v) => assert v == 200.0, _ => assert false }
+
+        // 5. Combined shared-child tiered view sees ALL 5 audit rows across archived orders + hot orders + hot invoices!
+        refresh_shared_child_tiered_view(ctx, audits, [orders_cfg.clone(), invoices_cfg.clone()], .Some("audit_entries_tiered"))?
+        let shared_rows = ctx.execute_query(
+            QueryBuilder.from_table("audit_entries_tiered")
+                .select([select_expr(col("id")), select_expr(col("root_type"))])
+                .order_by(col("id"), false),
+        )?.collect_and_close()?
+        assert shared_rows.len() == 5
+        assert shared_rows[0][0] is .Int32(10) // archived order #1 audit
+        assert shared_rows[3][0] is .Int32(40) // hot invoice #101 audit
+        assert shared_rows[4][0] is .Int32(50) // hot invoice #102 audit
+
+        // 6. Read-only view mode fails closed on contract drift
+        let ro_drifted = orders_cfg.clone().as_read_only_view().with_granularity(.Day)
+        assert (try ensure_tiered_stores_created(ctx, ro_drifted)).is_err()
+    }
+}

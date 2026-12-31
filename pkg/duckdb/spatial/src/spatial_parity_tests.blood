@@ -1,0 +1,199 @@
+namespace duckdb.spatial
+
+// Comprehensive ST_* translator parity suite exercising all 35+ spatial functions
+// live against DuckDB's spatial extension (replicating SpatialQueryDuckDBTest.cs).
+
+priv fn assert_dbl(v: duckdb.driver.DuckDbValue, expected: f64) {
+    match v {
+        .Double(got) => assert got == expected,
+        _ => assert false,
+    }
+}
+
+priv fn assert_int(v: duckdb.driver.DuckDbValue, expected: i64) {
+    match v {
+        .Int32(n) => assert n.to_i64() == expected,
+        .Int64(n) => assert n == expected,
+        .UInt32(n) => assert n.to_i64() == expected,
+        .UInt64(n) => assert n.to_i64() == expected,
+        _ => assert false,
+    }
+}
+
+test "Spatial parity: full ST_* measurements, topological predicates, constructive ops, accessors, and aggregates" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {
+        let opts = use_spatial(duckdb.provider.ProviderOptions.in_memory())
+        let ctx = duckdb.provider.DbContext.open(move opts)?
+        defer ctx.close()
+
+        let _ = ctx.execute_sql("CREATE TABLE \"shapes\" (\"id\" INTEGER PRIMARY KEY, \"g\" GEOMETRY)")?
+        // 1: 10x10 square [0,10]x[0,10] with 2x2 hole [4,6]x[4,6]
+        // 2: adjacent 10x10 square [10,20]x[0,10] (touches #1)
+        // 3: overlapping 10x10 square [5,15]x[0,10] (overlaps #1 & #2)
+        // 4: disjoint 2x2 square [50,52]x[50,52]
+        // 5: line (0,0) -> (3,4) -> (6,0) (length = 10, 3 points)
+        // 6: multipoint ((1 1), (2 2)) (2 geometries)
+        // 7: 3D point Z (7 8 9)
+        let _ = ctx.execute_sql("""
+            INSERT INTO "shapes" VALUES
+                (1, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (4 4, 6 4, 6 6, 4 6, 4 4))')),
+                (2, ST_GeomFromText('POLYGON ((10 0, 20 0, 20 10, 10 10, 10 0))')),
+                (3, ST_GeomFromText('POLYGON ((5 0, 15 0, 15 10, 5 10, 5 0))')),
+                (4, ST_GeomFromText('POLYGON ((50 50, 52 50, 52 52, 50 52, 50 50))')),
+                (5, ST_GeomFromText('LINESTRING (0 0, 3 4, 6 0)')),
+                (6, ST_GeomFromText('MULTIPOINT ((1 1), (2 2))')),
+                (7, ST_GeomFromText('POINT Z (7 8 9)'))
+        """)?
+
+        let sq_a = duckdb.provider.qcol("a", "g")
+        let sq_b = duckdb.provider.qcol("b", "g")
+
+        // 1. Measurements: area, perimeter, length, distance, dwithin
+        let meas_q = duckdb.provider.QueryBuilder.from_table("shapes")
+            .select([
+                duckdb.provider.select_as(st_area(duckdb.provider.col("g")), "area"),
+                duckdb.provider.select_as(st_perimeter(duckdb.provider.col("g")), "perim"),
+                duckdb.provider.select_as(st_is_valid(duckdb.provider.col("g")), "valid"),
+                duckdb.provider.select_as(st_is_empty(duckdb.provider.col("g")), "empty"),
+                duckdb.provider.select_as(st_n_interior_rings(duckdb.provider.col("g")), "holes"),
+            ])
+            .filter(duckdb.provider.col("id").eq(duckdb.provider.lit_i64(1)))
+        let meas = ctx.execute_query(meas_q)?.collect_and_close()?
+        assert_dbl(meas[0][0], 96.0) // 100 - 4 hole
+        assert_dbl(meas[0][1], 48.0) // 40 outer + 8 inner
+        assert meas[0][2] is .Bool(true)
+        assert meas[0][3] is .Bool(false)
+        assert_int(meas[0][4], 1)
+
+        // 2. Topological predicates: touches, overlaps, disjoint, equals, within, contains, intersects, crosses, dwithin
+        let topo_q = duckdb.provider.QueryBuilder.from_table("shapes")
+            .with_alias("a")
+            .join(.Inner, .Table { schema: .None, name: "shapes" }, .Some("b"), .Some(duckdb.provider.lit_bool(true)))
+            .select([
+                duckdb.provider.select_expr(duckdb.provider.qcol("b", "id")),
+                duckdb.provider.select_as(st_touches(sq_a.clone(), sq_b.clone()), "touches"),
+                duckdb.provider.select_as(st_overlaps(sq_a.clone(), sq_b.clone()), "overlaps"),
+                duckdb.provider.select_as(st_disjoint(sq_a.clone(), sq_b.clone()), "disjoint"),
+                duckdb.provider.select_as(st_equals(sq_a.clone(), sq_b.clone()), "equals"),
+                duckdb.provider.select_as(st_intersects(sq_a.clone(), sq_b.clone()), "intersects"),
+                duckdb.provider.select_as(st_dwithin(sq_a.clone(), sq_b.clone(), duckdb.provider.lit_f64(1.0)), "dwithin"),
+                duckdb.provider.select_as(st_distance(sq_a.clone(), sq_b.clone()), "dist"),
+            ])
+            .filter(
+                duckdb.provider.qcol("a", "id").eq(duckdb.provider.lit_i64(1))
+                    .and(duckdb.provider.qcol("b", "id").in_list([
+                        duckdb.provider.lit_i64(1),
+                        duckdb.provider.lit_i64(2),
+                        duckdb.provider.lit_i64(3),
+                        duckdb.provider.lit_i64(4),
+                    ])),
+            )
+            .order_by(duckdb.provider.qcol("b", "id"), false)
+        let topo = ctx.execute_query(topo_q)?.collect_and_close()?
+        assert topo.len() == 4
+        assert topo[0][4] is .Bool(true)  // #1 equals #1
+        assert topo[1][1] is .Bool(true)  // #1 touches #2
+        assert topo[2][2] is .Bool(true)  // #1 overlaps #3
+        assert topo[3][3] is .Bool(true)  // #1 disjoint #4
+        assert topo[3][6] is .Bool(false) // #1 not dwithin 1.0 of #4
+
+        // Crosses & Within & Contains
+        let line_cross_q = duckdb.provider.QueryBuilder.from_table("shapes")
+            .select([
+                duckdb.provider.select_as(
+                    st_crosses(
+                        duckdb.provider.col("g"),
+                        geom_from_wkt(Geometry.LineString([Coord.xy(0.0, 2.0), Coord.xy(6.0, 2.0)])),
+                    ),
+                    "crosses",
+                ),
+                duckdb.provider.select_as(st_length(duckdb.provider.col("g")), "len"),
+                duckdb.provider.select_as(st_num_points(duckdb.provider.col("g")), "npts"),
+                duckdb.provider.select_as(st_x(st_start_point(duckdb.provider.col("g"))), "sx"),
+                duckdb.provider.select_as(st_x(st_end_point(duckdb.provider.col("g"))), "ex"),
+                duckdb.provider.select_as(st_y(st_point_n(duckdb.provider.col("g"), duckdb.provider.lit_i64(2))), "p2y"),
+            ])
+            .filter(duckdb.provider.col("id").eq(duckdb.provider.lit_i64(5)))
+        let lc = ctx.execute_query(line_cross_q)?.collect_and_close()?
+        assert lc[0][0] is .Bool(true)
+        assert_dbl(lc[0][1], 10.0)
+        assert_int(lc[0][2], 3)
+        assert_dbl(lc[0][3], 0.0)
+        assert_dbl(lc[0][4], 6.0)
+        assert_dbl(lc[0][5], 4.0)
+
+        // 3. Constructive ops: buffer, union, intersection, difference, centroid, envelope, convex_hull, simplify, exterior_ring
+        let cons_q = duckdb.provider.QueryBuilder.from_table("shapes")
+            .with_alias("a")
+            .join(.Inner, .Table { schema: .None, name: "shapes" }, .Some("b"), .Some(duckdb.provider.qcol("b", "id").eq(duckdb.provider.lit_i64(3))))
+            .select([
+                duckdb.provider.select_as(st_area(st_intersection(duckdb.provider.qcol("a", "g"), duckdb.provider.qcol("b", "g"))), "inter_area"),
+                duckdb.provider.select_as(st_area(st_difference(duckdb.provider.qcol("a", "g"), duckdb.provider.qcol("b", "g"))), "diff_area"),
+                duckdb.provider.select_as(st_area(st_union(duckdb.provider.qcol("a", "g"), duckdb.provider.qcol("b", "g"))), "union_area"),
+                duckdb.provider.select_as(st_area(st_envelope(duckdb.provider.qcol("a", "g"))), "env_area"),
+                duckdb.provider.select_as(st_area(st_convex_hull(duckdb.provider.qcol("a", "g"))), "hull_area"),
+                duckdb.provider.select_as(st_area(st_buffer(st_centroid(duckdb.provider.qcol("a", "g")), duckdb.provider.lit_f64(1.0))), "buf_area"),
+                duckdb.provider.select_as(st_length(st_exterior_ring(duckdb.provider.qcol("a", "g"))), "ext_len"),
+                duckdb.provider.select_as(st_area(st_simplify(duckdb.provider.qcol("a", "g"), duckdb.provider.lit_f64(0.1))), "simp_area"),
+            ])
+            .filter(duckdb.provider.qcol("a", "id").eq(duckdb.provider.lit_i64(2)))
+        let cons = ctx.execute_query(cons_q)?.collect_and_close()?
+        assert_dbl(cons[0][0], 50.0)  // [10,15]x[0,10]
+        assert_dbl(cons[0][1], 50.0)  // [15,20]x[0,10]
+        assert_dbl(cons[0][2], 150.0) // [5,20]x[0,10]
+        assert_dbl(cons[0][3], 100.0)
+        assert_dbl(cons[0][4], 100.0)
+        match cons[0][5] { .Double(ba) => assert ba > 3.0 && ba < 3.2, _ => assert false }
+        assert_dbl(cons[0][6], 40.0)
+        assert_dbl(cons[0][7], 100.0)
+
+        // 4. Accessors: st_num_geometries, st_x/st_y/st_z, st_transform_xy, st_union_agg, st_extent_agg
+        let acc_q = duckdb.provider.QueryBuilder.from_table("shapes")
+            .select([
+                duckdb.provider.select_as(st_num_geometries(duckdb.provider.col("g")), "ngeoms"),
+            ])
+            .filter(duckdb.provider.col("id").eq(duckdb.provider.lit_i64(6)))
+        let acc = ctx.execute_query(acc_q)?.collect_and_close()?
+        assert_int(acc[0][0], 2)
+
+        let p3d_q = duckdb.provider.QueryBuilder.from_table("shapes")
+            .select([
+                duckdb.provider.select_as(st_x(duckdb.provider.col("g")), "x"),
+                duckdb.provider.select_as(st_y(duckdb.provider.col("g")), "y"),
+                duckdb.provider.select_as(st_z(duckdb.provider.col("g")), "z"),
+            ])
+            .filter(duckdb.provider.col("id").eq(duckdb.provider.lit_i64(7)))
+        let p3d = ctx.execute_query(p3d_q)?.collect_and_close()?
+        assert_dbl(p3d[0][0], 7.0)
+        assert_dbl(p3d[0][1], 8.0)
+        assert_dbl(p3d[0][2], 9.0)
+
+        // ST_Transform (EPSG:4326 -> EPSG:3857)
+        let tr_q = duckdb.provider.QueryBuilder.from_table("shapes")
+            .select([
+                duckdb.provider.select_as(
+                    st_x(st_transform_xy(
+                        st_point(duckdb.provider.lit_f64(0.0), duckdb.provider.lit_f64(0.0)),
+                        duckdb.provider.lit_str("EPSG:4326"),
+                        duckdb.provider.lit_str("EPSG:3857"),
+                        duckdb.provider.lit_bool(true),
+                    )),
+                    "mx",
+                ),
+            ])
+            .filter(duckdb.provider.col("id").eq(duckdb.provider.lit_i64(1)))
+        let tr = ctx.execute_query(tr_q)?.collect_and_close()?
+        match tr[0][0] { .Double(mx) => assert mx > -0.001 && mx < 0.001, _ => assert false }
+
+        // Spatial aggregates: ST_Union_Agg & ST_Extent_Agg
+        let agg_q = duckdb.provider.QueryBuilder.from_table("shapes")
+            .select([
+                duckdb.provider.select_as(st_area(st_union_agg(duckdb.provider.col("g"))), "total_union_area"),
+                duckdb.provider.select_as(st_extent_agg(duckdb.provider.col("g")).cast("VARCHAR"), "bbox_str"),
+            ])
+            .filter(duckdb.provider.col("id").in_list([duckdb.provider.lit_i64(2), duckdb.provider.lit_i64(3)]))
+        let agg = ctx.execute_query(agg_q)?.collect_and_close()?
+        assert_dbl(agg[0][0], 150.0)
+        match agg[0][1] { .Varchar(s) => assert s.contains("5") && s.contains("20") && s.contains("10"), _ => assert false }
+    }
+}

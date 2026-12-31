@@ -215,7 +215,6 @@ pub shareable extern service DuckDbApi {
     fn create_time_tz_value(move input: DuckDbTimeTz) -> u64 = "duckdb_create_time_tz_value"
     fn create_timestamp(move input: DuckDbTimestamp) -> u64 = "duckdb_create_timestamp"
     fn create_timestamp_tz(move input: DuckDbTimestamp) -> u64 = "duckdb_create_timestamp_tz"
-    fn create_timestamp_tz_ns(move input: DuckDbTimestampNs) -> u64 = "duckdb_create_timestamp_tz_ns"
     fn create_timestamp_s(move input: DuckDbTimestampS) -> u64 = "duckdb_create_timestamp_s"
     fn create_timestamp_ms(move input: DuckDbTimestampMs) -> u64 = "duckdb_create_timestamp_ms"
     fn create_timestamp_ns(move input: DuckDbTimestampNs) -> u64 = "duckdb_create_timestamp_ns"
@@ -395,6 +394,12 @@ pub shareable extern service DuckDbApi {
     fn aggregate_function_set_extra_info(func: u64, extra_info: u64, destroy_cb: u64) -> () = "duckdb_aggregate_function_set_extra_info"
     fn aggregate_function_get_extra_info(info: u64) -> u64 = "duckdb_aggregate_function_get_extra_info"
     fn aggregate_function_set_error(info: u64, err: std.ffi.CStr) -> () = "duckdb_aggregate_function_set_error"
+
+    // --- Runtime symbol resolution for DuckDB 2.0-only C API entry points ---
+    fn dlopen(path: Option<std.ffi.CStr>, mode: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(handle: u64) -> i32 = "dlclose"
+    @indirect fn call_create_timestamp_tz_ns(fp: u64, move input: DuckDbTimestampNs) -> u64
 }
 
 // Indirect C function-pointer dispatch (used for Arrow C Data release callbacks, UDFs, and DuckDB ExtensionAccess vtable)

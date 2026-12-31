@@ -180,6 +180,28 @@ pub fn EntityMeta.with_foreign_key(move e: EntityMeta, move fk: ForeignKeyDef) -
     e
 }
 
+@derive(Eq, Show)
+pub struct StructForeignKeyDef {
+    pub name: str
+    pub struct_column: str
+    pub principal_table: str
+    pub principal_column: str
+}
+
+pub fn EntityMeta.with_struct_foreign_key(
+    move e: EntityMeta,
+    move fk: StructForeignKeyDef,
+) -> EntityMeta {
+    e.foreign_keys.push(ForeignKeyDef {
+        name: move fk.name
+        columns: [move fk.struct_column]
+        principal_table: move fk.principal_table
+        principal_columns: [move fk.principal_column]
+        is_struct_fk: true
+    })
+    e
+}
+
 pub fn EntityMeta.with_index(move e: EntityMeta, move idx: IndexDef) -> EntityMeta {
     e.indexes.push(move idx)
     e

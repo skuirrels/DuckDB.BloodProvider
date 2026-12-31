@@ -2,13 +2,13 @@ Package {
     name: "duckdb.sys"
     version: "0.1.0"
     ffi: Ffi {
-        symbols: ["duckdb_*", "@indirect"]
+        symbols: ["duckdb_*", "dlopen", "dlsym", "dlclose", "@indirect"]
         macos: Link {
             libs: ["duckdb"]
             ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
         }
         linux: Link {
-            libs: ["duckdb"]
+            libs: ["duckdb", "dl"]
         }
     }
 }

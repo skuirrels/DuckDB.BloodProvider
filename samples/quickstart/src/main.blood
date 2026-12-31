@@ -1,0 +1,111 @@
+namespace sample_quickstart
+
+@derive(Eq, Show)
+struct RecordRow {
+    id: i32
+    external_key: str
+    zone: str
+    amount: f64
+}
+
+pub fn run_quickstart() -> u64 needs { std.sys.Host, std.Unsafe, duckdb.sys.DuckDbApi, duckdb.provider.DbDiagnostics } fails { duckdb.provider.ProviderError, duckdb.driver.DuckDbError, std.sys.IoError } {
+    let records = duckdb.provider.EntityMeta.table("records")
+        .with_column(duckdb.provider.ColumnDef.new("id", "INTEGER").as_primary_key().with_auto_increment())
+        .with_column(duckdb.provider.ColumnDef.new("external_key", "VARCHAR"))
+        .with_column(duckdb.provider.ColumnDef.new("region", "VARCHAR"))
+        .with_column(duckdb.provider.ColumnDef.new("amount", "DOUBLE"))
+        .with_index(duckdb.provider.IndexDef { name: "ux_records_key", columns: ["external_key"], is_unique: true })
+
+    let models = duckdb.provider.ModelRegistry.new()
+    models.register(records.clone())
+
+    let opts = duckdb.provider.ProviderOptions.in_memory()
+        .with_bulk_insert_batching()
+
+    let ctx = duckdb.provider.DbContext.open_with_models(move opts, move models)?
+    defer ctx.close()
+    let _ = ctx.ensure_created()?
+
+    // 1. Tracked SaveChanges with AutoIncrement RETURNING
+    let ct = duckdb.provider.ChangeTracker.new()
+    let row = Map.new<str, duckdb.driver.DuckDbValue>()
+    row.insert("external_key", .Varchar("rec-0001"))
+    row.insert("region", .Varchar("north"))
+    row.insert("amount", .Double(150.0))
+    let _ = ct.add("records", move row)
+    let saved = ctx.save_changes(mut ct)?
+
+    // 2. Zero-Map typed BulkInsert with sequence key reservation
+    let bulk_rows: Vec<RecordRow> = []
+    for i in 0..500 {
+        let reg = if i % 2 == 0 { "north" } else { "south" }
+        bulk_rows.push(RecordRow {
+            id: 0
+            external_key: "bulk-${i}"
+            zone: move reg
+            amount: (i + 1).to_f64() * 2.5
+        })
+    }
+    let hilo = duckdb.provider.HiLoAllocator.new()
+    defer hilo.close()
+    let inserted = ctx.bulk_insert_typed_with_keys(
+        records.clone(),
+        mut bulk_rows,
+        hilo,
+        { r => r.id.to_i64() },
+        { mut r, k => r.id = k.to_i32() },
+        { r, mut app =>
+            app.append_i32(r.id)?
+            app.append_str(r.external_key)?
+            app.append_str(r.zone)?
+            app.append_f64(r.amount)?
+        },
+    )?
+
+    // 3. Zero-Map typed Upsert by primary key
+    let updates: Vec<RecordRow> = [
+        RecordRow { id: 1, external_key: "rec-0001", zone: "north", amount: 999.0 },
+        RecordRow { id: 10000, external_key: "rec-new", zone: "west", amount: 500.0 },
+    ]
+    let _ = ctx.upsert_typed(
+        records.clone(),
+        updates.view_of(),
+        duckdb.provider.UpsertOptions.by_primary_key(),
+    ) { r, mut app =>
+        app.append_i32(r.id)?
+        app.append_str(r.external_key)?
+        app.append_str(r.zone)?
+        app.append_f64(r.amount)?
+    }?
+
+    // 4. Analytical GROUP BY ROLLUP query
+    let rollup_q = duckdb.provider.QueryBuilder.from_table("records")
+        .select([
+            duckdb.provider.select_expr(duckdb.provider.col("region")),
+            duckdb.provider.select_as(duckdb.provider.fn_count_all(), "cnt"),
+            duckdb.provider.select_as(duckdb.provider.fn_sum(duckdb.provider.col("amount")), "total"),
+        ])
+        .group_by_rollup([duckdb.provider.col("region")])
+    let rollup_rows = ctx.execute_query(rollup_q)?.collect_and_close()?
+
+    let msg = "Quickstart complete: SaveChanges=${saved.inserted}, BulkInsert=${inserted}, RollupGroups=${rollup_rows.len()}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+    saved.inserted + inserted + 1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {
+        let res: Option<u64> = try run_quickstart()
+        if res.is_some() { 0u8 } else {
+            std.sys.Stdio.eprintln("Quickstart failed")
+            1u8
+        }
+    }
+}
+
+test "Sample quickstart runs end-to-end" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {
+        let total = run_quickstart()?
+        assert total == 502
+    }
+}

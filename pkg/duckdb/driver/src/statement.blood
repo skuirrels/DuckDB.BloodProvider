@@ -307,7 +307,12 @@ priv fn create_native_value(val: DuckDbValue) -> u64 needs { duckdb.sys.DuckDbAp
         .TimestampMs(v) => duckdb.sys.DuckDbApi.create_timestamp_ms(move duckdb.sys.DuckDbTimestampMs { millis: v.millis }),
         .TimestampNs(v) => duckdb.sys.DuckDbApi.create_timestamp_ns(move duckdb.sys.DuckDbTimestampNs { nanos: v.nanos }),
         .TimestampTz(v) => duckdb.sys.DuckDbApi.create_timestamp_tz(move duckdb.sys.DuckDbTimestamp { micros: v.micros }),
-        .TimestampTzNs(v) => duckdb.sys.DuckDbApi.create_timestamp_tz_ns(move duckdb.sys.DuckDbTimestampNs { nanos: v.nanos }),
+        .TimestampTzNs(v) => {
+            match duckdb.sys.try_create_timestamp_tz_ns(move duckdb.sys.DuckDbTimestampNs { nanos: v.nanos }) {
+                .Some(h) => h,
+                .None => fail DuckDbError.new(.NotImplemented, "TIMESTAMPTZ_NS values require DuckDB 2.0 or later"),
+            }
+        },
         .Interval(v) => duckdb.sys.DuckDbApi.create_interval(move duckdb.sys.DuckDbInterval { months: v.months, days: v.days, micros: v.micros }),
         .Uuid(u) => duckdb.sys.DuckDbApi.create_uuid(move u.to_duckdb_uhugeint().to_c()),
         .List(items) => {

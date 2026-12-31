@@ -1,0 +1,56 @@
+namespace sample_tiered_storage
+
+pub fn run_tiered_sample() -> u64 needs { std.sys.Host, std.Unsafe, duckdb.sys.DuckDbApi, duckdb.provider.DbDiagnostics, duckdb.provider.TierFailureHook } fails { duckdb.provider.ProviderError, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("blood_sample_tiered_")?
+    defer dir.close()?
+    let archive_dir = dir.join("cold_parquet")?
+
+    let orders = duckdb.provider.EntityMeta.table("orders")
+        .with_column(duckdb.provider.ColumnDef.new("id", "INTEGER").as_primary_key())
+        .with_column(duckdb.provider.ColumnDef.new("order_date", "DATE"))
+        .with_column(duckdb.provider.ColumnDef.new("amount", "DOUBLE"))
+
+    let cfg = duckdb.provider.TierRootConfig.new(orders.clone(), "id", "order_date", archive_dir)
+        .with_granularity(.Month)
+        .with_partition(duckdb.provider.TierPartitionColumn.by_month("order_date", "ym"))
+
+    let ctx = duckdb.provider.DbContext.open(duckdb.provider.ProviderOptions.in_memory())?
+    defer ctx.close()
+
+    duckdb.provider.ensure_tiered_stores_created(ctx, cfg)?
+    let _ = ctx.execute_sql(
+        "INSERT INTO \"orders\" VALUES (1, DATE '2026-01-15', 120.0), (2, DATE '2026-02-20', 240.0), (3, DATE '2026-03-10', 360.0)",
+    )?
+
+    // Archive Jan & Feb to Hive-partitioned ZSTD Parquet; Mar stays hot
+    let archived = duckdb.provider.archive_tier(ctx, cfg, "2026-03-01")?
+
+    // Query with automatic Hive partition pruning across hot + cold
+    let pruned = duckdb.provider.build_pruned_tiered_query(
+        cfg,
+        duckdb.provider.col("order_date").ge(duckdb.provider.lit_str("2026-02-01")),
+    ).select([duckdb.provider.select_as(duckdb.provider.fn_count_all(), "cnt")])
+    let rows = ctx.execute_query(pruned)?.collect_and_close()?
+    let cnt = match rows[0][0] { .Int64(n) => n.to_u64(), _ => 0u64 }
+
+    let msg = "Tiered storage sample complete: archived=${archived.archived_root_rows}, pruned_feb_mar_rows=${cnt}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+    cnt
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop, duckdb.provider.TierFailureHook.Noop } {
+        let res: Option<u64> = try run_tiered_sample()
+        if res.is_some() { 0u8 } else {
+            std.sys.Stdio.eprintln("Tiered storage sample failed")
+            1u8
+        }
+    }
+}
+
+test "Sample tiered-storage runs end-to-end" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop, duckdb.provider.TierFailureHook.Noop } {
+        let cnt = run_tiered_sample()?
+        assert cnt == 2
+    }
+}

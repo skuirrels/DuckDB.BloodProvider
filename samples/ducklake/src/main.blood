@@ -1,0 +1,81 @@
+namespace sample_ducklake
+
+pub fn run_ducklake_sample() -> u64 needs { std.sys.Host, std.Unsafe, duckdb.sys.DuckDbApi, duckdb.provider.DbDiagnostics } fails { duckdb.provider.ProviderError, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("blood_sample_ducklake_")?
+    defer dir.close()?
+
+    let meta_path = dir.join("analytics.ducklake")?
+    let data_path = dir.join("data")?
+
+    let events = duckdb.provider.EntityMeta.table("events")
+        .with_column(duckdb.provider.ColumnDef.new("id", "BIGINT").as_primary_key().with_hilo())
+        .with_column(duckdb.provider.ColumnDef.new("kind", "VARCHAR"))
+        .with_column(duckdb.provider.ColumnDef.new("value", "DOUBLE"))
+
+    let models = duckdb.provider.ModelRegistry.new()
+    models.register(events.clone())
+
+    let lake_opts = duckdb.provider.DuckLakeOptions.local("analytics", meta_path, .Some(data_path))
+    let ctx = duckdb.provider.open_ducklake(duckdb.provider.ProviderOptions.in_memory(), lake_opts, move models)?
+    defer ctx.close()
+    let _ = ctx.ensure_created()?
+
+    // Snapshot 1: insert initial events using client-side Hi-Lo keys
+    let hilo = duckdb.provider.HiLoAllocator.new()
+    defer hilo.close()
+
+    let ct1 = duckdb.provider.ChangeTracker.new()
+    let e1 = Map.new<str, duckdb.driver.DuckDbValue>()
+    e1.insert("kind", .Varchar("click"))
+    e1.insert("value", .Double(10.0))
+    let _ = ct1.add("events", move e1)
+    let _ = ctx.save_changes_with_hilo(mut ct1, hilo)?
+
+    let maint = ctx.ducklake("analytics")?
+    let snaps_v1 = maint.snapshots(ctx)?
+    let snap_after_first = snaps_v1[snaps_v1.len() - 1].snapshot_id
+
+    // Snapshot 2: add another event
+    let ct2 = duckdb.provider.ChangeTracker.new()
+    let e2 = Map.new<str, duckdb.driver.DuckDbValue>()
+    e2.insert("kind", .Varchar("purchase"))
+    e2.insert("value", .Double(250.0))
+    let _ = ct2.add("events", move e2)
+    let _ = ctx.save_changes_with_hilo(mut ct2, hilo)?
+
+    // Query historical snapshot vs current snapshot
+    let hist = ctx.execute_query(
+        duckdb.provider.QueryBuilder.from_table("events")
+            .as_of_snapshot(snap_after_first)
+            .select([duckdb.provider.select_as(duckdb.provider.fn_count_all(), "cnt")]),
+    )?.collect_and_close()?
+    let curr = ctx.execute_query(
+        duckdb.provider.QueryBuilder.from_table("events")
+            .select([duckdb.provider.select_as(duckdb.provider.fn_count_all(), "cnt")]),
+    )?.collect_and_close()?
+
+    let h_cnt = match hist[0][0] { .Int64(n) => n, _ => 0 }
+    let c_cnt = match curr[0][0] { .Int64(n) => n, _ => 0 }
+    let _ = maint.cleanup_old_files(ctx, duckdb.provider.DuckLakeMaintenanceOptions.safe_default())?
+
+    let msg = "DuckLake sample complete: historical_rows=${h_cnt}, current_rows=${c_cnt}, snapshots=${maint.snapshots(ctx)?.len()}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+    c_cnt.to_u64()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {
+        let res: Option<u64> = try run_ducklake_sample()
+        if res.is_some() { 0u8 } else {
+            std.sys.Stdio.eprintln("DuckLake sample failed")
+            1u8
+        }
+    }
+}
+
+test "Sample ducklake runs end-to-end" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {
+        let count = run_ducklake_sample()?
+        assert count == 2
+    }
+}

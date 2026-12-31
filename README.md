@@ -3,8 +3,8 @@
 **A full-stack DuckDB driver, analytical ORM provider, spatial toolkit, and CLI for the [Blood Programming Language](https://github.com/anomalyco/blood) — with first-class support for [DuckDB](https://duckdb.org) and [DuckLake](https://ducklake.select), built on Blood's `linear` resource handles, `extern service` FFI boundaries, and algebraic effects.**
 
 [![Blood 0.0.28+](https://img.shields.io/badge/Blood-0.0.28%2B-B02A37)](https://github.com/anomalyco/blood)
-[![DuckDB 1.5 | 2.0](https://img.shields.io/badge/DuckDB-1.5%20%7C%202.0%20Cyanoptera-FFF000?logo=duckdb&logoColor=black)](https://duckdb.org)
-[![Tests: 44/44 ASan](https://img.shields.io/badge/Tests-44%2F44%20ASan-2EA043)](#verification--testing)
+[![DuckDB 1.5.6 | 2.0](https://img.shields.io/badge/DuckDB-1.5.6%20%7C%202.0%20Cyanoptera-FFF000?logo=duckdb&logoColor=black)](https://duckdb.org)
+[![Tests: 60/60 ASan](https://img.shields.io/badge/Tests-60%2F60%20ASan-2EA043)](#verification--testing)
 [![Lint: 0 Findings](https://img.shields.io/badge/Lint-0%20findings-2EA043)](#verification--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -19,10 +19,10 @@
 | **Compile-time resource safety** | `linear` handles for `Database`, `Connection`, `Transaction`, `PreparedStatement`, `QueryResult`, `Appender`, `ArrowStream`, `ArrowAppender`, `DbContext`, `MigrationLockGuard`, `SecretBuffer`, and `QuackServerHandle` — impossible to leak or double-close |
 | **Analytical query engine** | Fluent typed `QueryBuilder` & `SqlExpr` compiler: `ASOF JOIN` / `LEFT ASOF JOIN`, `QUALIFY` (`ROW_NUMBER`/`RANK`/`DENSE_RANK`), `GROUP BY ROLLUP`/`CUBE`/`GROUPING SETS`, `STRUCT`/`LIST`/`MAP`/`JSON`, and opt-in case-insensitive `ILIKE` & `COLLATE nocase` rules |
 | **Application persistence** | `EnsureCreated`, explicit `ChangeTracker`, transactional `SaveChanges` (`INSERT ... RETURNING`, optimistic concurrency tokens, Dual-Role FK update planner, opt-in atomic write batching), `ExecuteUpdate`/`ExecuteDelete`, `HiLoAllocator`, and write-conflict retry |
-| **High-throughput ingestion** | Columnar `Appender`-backed `BulkInsert` (8,192-row sequence key reservation), staged `Upsert` (`ON CONFLICT` & `MERGE INTO` `LogicalKeyMerge`, 100k-cell budget, last-wins dedup, generated-key read-back), and typed `ExportToParquet` (ZSTD/Snappy/Gzip, `PARTITION_BY`) |
-| **Open-format analytics** | Direct `FromParquet`, `FromCsv`, and `FromJsonFile` entity sources, lossless streaming `DynamicQueryResult`, non-executing `CommandPlan` extraction & exact named-parameter replay, and `StoreTypeInspector` |
+| **High-throughput ingestion** | Columnar `Appender`-backed `BulkInsert` (`bulk_insert_typed` / `bulk_insert_rows` / `bulk_insert_typed_with_keys` with zero per-row `Map` allocations and 8,192-row sequence reservation), staged `Upsert` (`upsert_typed` & `upsert` with `ON CONFLICT` / `MERGE INTO` `LogicalKeyMerge`, 100k-cell budget, last-wins dedup, generated-key read-back), and typed `ExportToParquet` (ZSTD/Snappy/Gzip, `PARTITION_BY`) |
+| **Open-format analytics** | Direct `FromParquet`, `FromCsv`, and `FromJsonFile` entity sources, `STRUCT` + `HasStructForeignKey` (`join_struct_fk` auto-inferring `INNER` vs `LEFT JOIN`), lossless streaming `DynamicQueryResult`, non-executing `CommandPlan` extraction & exact named-parameter replay, and `StoreTypeInspector` |
 | **Lakehouse persistence (DuckLake)** | First-class `open_ducklake` (local metadata, named/default secrets, `also_attach`, `DUCKLAKE_VERSION`), `HiLoAllocator` keys, `AT (VERSION => ...)` / `AT (TIMESTAMP => ...)` time travel, commit metadata, and typed `DuckLakeMaintenance` (`dry_run => true` defaults) |
-| **Tiered storage (Hot + Cold)** | Hot DuckDB tables + cold Hive-partitioned Parquet (`*_tiered` views, hot-child semijoin crash guard, BLAKE3 contract marker), `archive_tier`, `bootstrap_archive_tier`, `reconcile_archive_tier` (scopes, tombstones, conflict guard), `restore_archive_tier`, retention planning/publish, recovery checkpoints, and `TierFailureHook` crash testing |
+| **Tiered storage (Hot + Cold)** | Hot DuckDB tables + cold Hive-partitioned Parquet (`*_tiered` views, automatic Hive partition pruning via `build_pruned_tiered_query` / `with_tier_partition_pruning`, shared child views across multiple roots via `refresh_shared_child_tiered_view`, hot-child semijoin crash guard, BLAKE3 contract marker), `archive_tier`, `bootstrap_archive_tier`, `reconcile_archive_tier`, `restore_archive_tier`, retention planning/publish, recovery checkpoints, and `TierFailureHook` crash testing |
 | **Encryption at rest** | AES-256-GCM database, WAL, and `temp_file_encryption` via algebraic `KeyVault` service, `std.mem.volatile_zero` secret wiping, error redaction, and process-local SHA-256 key-fingerprint & access-mode guard |
 | **Migrations, scaffolding & CLI** | `__blood_migrations_history`, `KeyedInsert` / `ConditionalUpdate` lock guards with stale-lock recovery SQL, DuckDB 1.5 vs 2.0 capability-gated DDL, opt-in `RebuildTable`, plain SQL scripts, database-first `.blood` codegen, and standalone `blood_duckdb_cli` |
 | **Spatial (`duckdb.spatial`)** | Pure Blood OGC Simple Features `Geometry` ADT (all 7 types + `EMPTY` + Z/M/ZM + SRID), hardened WKT/EWKT & ISO/EWKB codecs, `spatial` extension auto-load, and 35+ DuckDB `ST_*` query & aggregate translators |
@@ -42,7 +42,7 @@
 | **Layer 3** | [`pkg/duckdb/provider`](pkg/duckdb/provider) | Analytical ORM & query engine (`DuckDB.EFCoreProvider` parity): `DbContext`, `EngineCapabilities`, algebraic effects (`DbDiagnostics`, `KeyVault`, `TierFailureHook`), query compiler, writes, bulk/upsert/export, migrations, scaffolding, Encrypted, DuckLake, Tiered Storage, and Quack |
 | **Spatial** | [`pkg/duckdb/spatial`](pkg/duckdb/spatial) | OGC `Geometry` ADT, WKT/EWKT & ISO/EWKB codecs, `use_spatial`, and `ST_*` query/aggregate translators |
 | **CLI** | [`tools/blood_duckdb_cli`](tools/blood_duckdb_cli) | Standalone CLI for read-only schema inspection (`inspect`), database-first `.blood` model generation (`scaffold`), and migration inspection (`migrations status` / `migrations script`) |
-| **Sample Ext** | [`samples/blood-extension`](samples/blood-extension) | Native loadable DuckDB C-ABI extension (`cdylib`) authored in Blood via `ExtensionKit` |
+| **Samples & Bench** | [`samples/`](samples) | Runnable end-to-end apps (`quickstart`, `ducklake`, `tiered-storage`), throughput `benchmarks`, and native loadable DuckDB C-ABI extension (`blood-extension` `cdylib`) |
 
 ---
 
@@ -51,7 +51,18 @@
 ### Prerequisites
 
 - **Blood** `0.0.28+` (`anomalyco/blood`)
-- **`libduckdb`** (`1.5.x` or `2.0.x`, e.g. `brew install duckdb` on macOS)
+- **`libduckdb`** (`1.5.6+` or `2.0.x`, e.g. `brew install duckdb` on macOS). DuckDB 2.0-only C API symbols such as `duckdb_create_timestamp_tz_ns` are resolved dynamically via `dlsym` so compiled binaries run cleanly on both DuckDB 1.5.6 and DuckDB 2.0.x.
+
+### Runnable Samples
+
+Run any bundled sample application directly with `blood run`:
+
+```sh
+blood run sample_quickstart.main        # SaveChanges, zero-map BulkInsertTyped, UpsertTyped, ROLLUP
+blood run sample_ducklake.main          # Local DuckLake catalog, Hi-Lo keys, time travel, maintenance
+blood run sample_tiered_storage.main    # Hot DuckDB + cold Hive-partitioned Parquet + partition pruning
+blood run --release sample_benchmarks.main  # 100,000-row typed ingestion, read, upsert & batching benchmark
+```
 
 ### Quick Start: Model, Persist, and Query
 
@@ -133,18 +144,32 @@ let summary = QueryBuilder.from_table("sales")
     .group_by_rollup([col("region"), col("category")])
 ```
 
-### High-Throughput Ingestion: `BulkInsert`, Staged `Upsert`/`MERGE`, and `ExportToParquet`
+### High-Throughput Ingestion: Zero-Map `BulkInsertTyped`, `UpsertTyped`/`MERGE`, and `ExportToParquet`
 
 ```blood
-// 1. Stream 100k+ rows via DuckDB's columnar Appender with 8,192-row sequence key reservation
-let inserted = ctx.bulk_insert(readings_meta, mut rows)?
-
-// 2. Staged Upsert by alternate unique key with last-wins deduplication & generated-key read-back
-let upserted = ctx.upsert(
-    catalog_meta,
-    mut batch,
-    UpsertOptions.by_columns(["sku"]),
+// 1. Stream 100k+ plain Blood structs directly via DuckDB's columnar Appender (zero per-row Map allocations!)
+let inserted = ctx.bulk_insert_typed_with_keys(
+    readings_meta,
+    mut reading_structs,
+    hilo,
+    { r => r.id.to_i64() },
+    { mut r, k => r.id = k.to_i32() },
+    { r, mut app =>
+        app.append_i32(r.id)?
+        app.append_str(r.sensor)?
+        app.append_f64(r.value)?
+    },
 )?
+
+// 2. Zero-Map staged Upsert by PK or alternate unique key (last-wins dedup, 100k-cell budget)
+let upserted = ctx.upsert_typed(
+    catalog_meta,
+    catalog_structs.view_of(),
+    UpsertOptions.by_columns(["sku"]),
+) { r, mut app =>
+    app.append_str(r.sku)?
+    app.append_f64(r.price)?
+}?
 
 // Or MERGE INTO on a non-unique logical key (with pre-mutation duplicate-target guard)
 let merged = ctx.upsert(
@@ -269,13 +294,15 @@ ensure_tiered_stores_created(ctx, cfg)?
 // `orders_tiered` / `order_lines_tiered` union views, and atomically delete archived hot rows:
 let archived = archive_tier(ctx, cfg, "2026-03-01")?
 
-// Query hot + cold seamlessly through the generated view
-let all_orders = ctx.execute_query(
-    QueryBuilder.from_table("orders_tiered").select([select_as(fn_count_all(), "cnt")]),
-)?.collect_and_close()?
+// Query hot + cold with automatic Hive partition pruning pushdown
+let pruned = build_pruned_tiered_query(
+    cfg.clone(),
+    col("order_date").ge(lit_str("2026-02-01")),
+).select([select_as(fn_count_all(), "cnt")])
+let recent_orders = ctx.execute_query(pruned)?.collect_and_close()?
 
 // Lifecycle operations: restore hot+child rows, reconcile with tombstones, plan/publish retention,
-// capture/plan/apply recovery checkpoints, and inject deterministic failures via `TierFailureHook`!
+// shared child views across multiple roots, recovery checkpoints, and `TierFailureHook` crash testing!
 let restored = restore_archive_tier(ctx, cfg, [.Int32(42)])?
 let ret_plan = plan_archive_retention(ctx, cfg, "2025-01-01")?
 let new_gen = publish_archive_retention(ctx, cfg, ret_plan)?
@@ -377,9 +404,58 @@ blood build blood_ext --emit cdylib -o target/libblood_ext.dylib
 
 ---
 
+## Diagnostics, Transactions & Retries
+
+### Structured Telemetry via `DbDiagnostics`
+
+Capture start/completion/failure telemetry (`BulkInsert`, `Upsert`, `ExportToParquet`, `TieredStorage`, `ExtensionLoad`, `DuckLakeAttach`, `EncryptedAttach`, `QuackServer`) with a composable Blood service layer:
+
+```blood
+let sink = duckdb.provider.DiagnosticsSink.new()
+defer sink.close()
+
+provide { duckdb.provider.DbDiagnostics.Capture(sink) } {
+    let _ = ctx.bulk_insert_typed(ent, rows.view_of()) { r, mut app => ... }?
+}
+let events = sink.snapshot()
+```
+
+### Aborted-Transaction Guard & Write-Conflict Retry
+
+DuckDB aborts the entire active transaction on statement error and silently rolls back a subsequent `COMMIT`. `duckdb.driver.Transaction` tracks aborted state in a `linear` handle so `tx.commit()` fails explicitly with `TransactionAborted` instead of silently discarding work. For concurrent writers on Native DuckDB or DuckLake, enable `.with_retry_on_failure(max_retries, max_delay_ms)` or wrap transactions in `execute_with_retry` to automatically replay genuine write-write conflicts with jittered exponential backoff.
+
+---
+
+## Performance
+
+Measured on Apple M4 Pro (DuckDB 2.0.1, Blood 0.0.28 release build, `blood run --release sample_benchmarks.main`):
+
+| Workload | Time | Notes |
+|---|---|---|
+| Build 100,000 plain Blood structs | **~1.8 ms** | Zero per-row `Map` allocations |
+| `BulkInsertTyped` (100,000 rows) | **~23.3 ms** | ~4.3M rows/s via columnar `Appender` |
+| Columnar Read (100,000 rows) | **~7.2 ms** | Zero-copy `VectorDataReader` chunk decoding |
+| `UpsertTyped` (10,000 into 100,000) | **~5.3 ms** | Temp-table `Appender` staging + `ON CONFLICT` |
+| Batched `SaveChanges` (200 rows) | **~2.4 ms** | Multi-row `INSERT ... VALUES ... RETURNING` |
+
+Prefer `bulk_insert_typed` / `upsert_typed` over the `Map`-based overloads for high-volume ingestion (>1,000 rows) to avoid per-row map allocation overhead.
+
+---
+
+## Compatibility & Limitations
+
+- **DuckDB 1.5.6 vs 2.0.x:** `EngineCapabilities` detects the loaded `libduckdb` version at runtime (`duckdb_library_version()`). DuckDB 2.0-only C API symbols (`duckdb_create_timestamp_tz_ns`) are resolved dynamically via `dlsym`, so binaries link and run cleanly on both DuckDB 1.5.6 and DuckDB 2.0.x.
+- **DuckDB 2.0.0 / 2.0.1 note:** Always close `DbContext` / `Connection` handles cleanly (enforced at compile time by Blood's `linear` handles) — see [duckdb/duckdb#30811](https://github.com/duckdb/duckdb/issues/30811) regarding unclosed process exits on DuckDB 2.0.0–2.0.1.
+- **Single-writer embedded engine:** Multiple read connections can share one in-process database via `InstanceCache` / `Connection.duplicate()`, while write transactions serialize on DuckDB's single writer.
+- **DuckLake profile:** Does not physically enforce PK/FK/UNIQUE/CHECK/INDEX constraints and does not support sequences, `RETURNING`, `ensure_deleted`, or tiered storage; use `HiLoAllocator` for client-side integer keys.
+- **Migrations scripts:** `--idempotent` SQL scripts are explicitly rejected because DuckDB does not provide procedural `IF` blocks; use `ctx.migrate(...)` for idempotent upgrades.
+- **Experimental Quack profile:** Non-loopback bindings require explicit `allow_other_hostname: true`; remote `CommandPlan` replay uses SQL-aware literal rendering and fails closed on unsupported types.
+
+---
+
 ## Verification & Testing
 
-Every package is verified against live `libduckdb` with AddressSanitizer enabled and strict zero-finding lint enforcement:
+Every package, parity suite, CLI command, and runnable sample is verified against live `libduckdb` with AddressSanitizer enabled and strict zero-finding lint enforcement:
 
 ```sh
 blood check --all-errors

@@ -111,3 +111,22 @@ pub fn validity_is_valid(validity_ptr: u64, row_idx: u64) -> bool needs { std.Un
     let bit = 1u64 << (row_idx % 64)
     (word & bit) != 0
 }
+
+// Runtime-resolved DuckDB 2.0+ `duckdb_create_timestamp_tz_ns` so compiled binaries
+// link and run cleanly on DuckDB 1.5.6 as well as DuckDB 2.0.x.
+pub fn try_create_timestamp_tz_ns(move input: DuckDbTimestampNs) -> Option<u64> needs { DuckDbApi, std.Unsafe } {
+    provide { std.mem.Arena } {
+        // RTLD_LAZY = 1 on both macOS and Linux
+        let handle = DuckDbApi.dlopen(.None, 1i32)
+        if handle == 0 {
+            return .None
+        }
+        defer { let _ = DuckDbApi.dlclose(handle) }
+        let sym = std.ffi.CStr.from_str("duckdb_create_timestamp_tz_ns") catch { std.Malformed { .. } => { return .None } }
+        let fp = DuckDbApi.dlsym(handle, sym)
+        if fp == 0 {
+            return .None
+        }
+        .Some(DuckDbApi.call_create_timestamp_tz_ns(fp, move input))
+    }
+}

@@ -1,0 +1,158 @@
+namespace duckdb.driver
+
+test "Driver parity: TimestampTzNs runtime resolution, temporal precisions, and interval edge values" {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        // Verify all temporal precisions round-trip cleanly through prepared statements
+        let stmt = conn.prepare("SELECT ?::TIME_NS, ?::TIMESTAMP_S, ?::TIMESTAMP_MS, ?::TIMESTAMP_NS, ?::INTERVAL")?
+        defer stmt.close()
+        stmt.bind_value(1, .TimeNs(TimeNs { nanos: 45_296_123_456_789i64 }))?
+        stmt.bind_value(2, .TimestampS(TimestampS { seconds: 1_700_000_000i64 }))?
+        stmt.bind_value(3, .TimestampMs(TimestampMs { millis: 1_700_000_000_123i64 }))?
+        stmt.bind_value(4, .TimestampNs(TimestampNs { nanos: 1_700_000_000_123_456_789i64 }))?
+        stmt.bind_value(5, .Interval(Interval { months: -3, days: -12, micros: -500_000i64 }))?
+
+        let qr = stmt.execute()?
+        defer qr.close()
+        assert qr.next_row()
+        assert qr.get_value(0)? is .TimeNs(TimeNs { nanos: 45_296_123_456_789i64 })
+        assert qr.get_value(1)? is .TimestampS(TimestampS { seconds: 1_700_000_000i64 })
+        assert qr.get_value(2)? is .TimestampMs(TimestampMs { millis: 1_700_000_000_123i64 })
+        assert qr.get_value(3)? is .TimestampNs(TimestampNs { nanos: 1_700_000_000_123_456_789i64 })
+        assert qr.get_value(4)? is .Interval(Interval { months: -3, days: -12, micros: -500_000i64 })
+
+        // Verify dynamically resolved duckdb_create_timestamp_tz_ns (works on 2.0+, fails cleanly with NotImplemented on 1.5)
+        let ver = library_version()
+        let tz_stmt = conn.prepare("SELECT ?")?
+        defer tz_stmt.close()
+        let tz_res = try tz_stmt.bind_value(1, .TimestampTzNs(TimestampTzNs { nanos: 1_700_000_000_123_456_789i64 }))
+        if ver.starts_with("v2.") || ver.starts_with("2.") {
+            assert tz_res.is_ok()
+            let tqr = tz_stmt.execute()?
+            defer tqr.close()
+            assert tqr.next_row()
+            assert tqr.get_value(0)? is .TimestampTzNs(TimestampTzNs { nanos: 1_700_000_000_123_456_789i64 })
+        } else {
+            assert tz_res.is_err()
+        }
+    }
+}
+
+test "Driver parity: DECIMAL precision matrix, BIGNUM negative/large, and UUID boundary round-trips" {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let conn = Connection.open_in_memory()?
+        defer conn.close()
+
+        // All 4 physical decimal widths (INT16, INT32, INT64, HUGEINT) including negative and zero
+        let qr = conn.query(
+            "SELECT (-12.34)::DECIMAL(4,2), (0.0000)::DECIMAL(9,4), (-987654321.123456)::DECIMAL(18,6), (12345678901234567890.1234567890)::DECIMAL(38,10)",
+        )?
+        defer qr.close()
+        assert qr.next_row()
+        match qr.get_value(0)? { .Decimal(d) => assert d.to_decimal_str() == "-12.34", _ => assert false }
+        match qr.get_value(1)? { .Decimal(d) => assert d.to_decimal_str() == "0.0000", _ => assert false }
+        match qr.get_value(2)? { .Decimal(d) => assert d.to_decimal_str() == "-987654321.123456", _ => assert false }
+        match qr.get_value(3)? { .Decimal(d) => assert d.to_decimal_str() == "12345678901234567890.1234567890", _ => assert false }
+
+        // BIGNUM (VARINT): zero, positive, negative, and >128-bit magnitude
+        let bqr = conn.query(
+            "SELECT 0::BIGNUM, 123456789012345678901234567890::BIGNUM, (-987654321098765432109876543210)::BIGNUM",
+        )?
+        defer bqr.close()
+        assert bqr.next_row()
+        match bqr.get_value(0)? {
+            .Bignum(b) => {
+                assert !b.is_negative
+            },
+            _ => assert false,
+        }
+        match bqr.get_value(1)? {
+            .Bignum(b) => {
+                assert !b.is_negative
+                assert !b.bytes.is_empty()
+            },
+            _ => assert false,
+        }
+        match bqr.get_value(2)? {
+            .Bignum(b) => {
+                assert b.is_negative
+                assert !b.bytes.is_empty()
+            },
+            _ => assert false,
+        }
+
+        // UUID nil, max, and canonical round-trip preserving exact bytes (MSB flip correctness)
+        let nil_u = Uuid.parse("00000000-0000-0000-0000-000000000000")?
+        let max_u = Uuid.parse("ffffffff-ffff-ffff-ffff-ffffffffffff")?
+        let mid_u = Uuid.parse("80000000-1234-4abc-9def-0123456789ab")?
+        let ustmt = conn.prepare("SELECT ?::UUID, ?::UUID, ?::UUID")?
+        defer ustmt.close()
+        ustmt.bind_value(1, .Uuid(nil_u))?
+        ustmt.bind_value(2, .Uuid(max_u))?
+        ustmt.bind_value(3, .Uuid(mid_u))?
+        let uqr = ustmt.execute()?
+        defer uqr.close()
+        assert uqr.next_row()
+        match uqr.get_value(0)? { .Uuid(g) => assert g.to_canonical_str() == "00000000-0000-0000-0000-000000000000", _ => assert false }
+        match uqr.get_value(1)? { .Uuid(g) => assert g.to_canonical_str() == "ffffffff-ffff-ffff-ffff-ffffffffffff", _ => assert false }
+        match uqr.get_value(2)? { .Uuid(g) => assert g.to_canonical_str() == "80000000-1234-4abc-9def-0123456789ab", _ => assert false }
+    }
+}
+
+test "Driver parity: WAL persistence recovery, READ_ONLY mode enforcement, and TwoDatabases isolation" {
+    provide { std.sys.Host, std.Unsafe, duckdb.sys.DuckDbApi } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_wal_")?
+        defer dir.close()?
+
+        let db1_path = dir.join("wal_primary.duckdb")?
+        let db2_path = dir.join("wal_secondary.duckdb")?
+
+        // 1. Write committed rows + rolled-back rows to db1, then close without explicit CHECKPOINT
+        {
+            let c1 = Connection.open("Data Source=${db1_path}")?
+            let init_res = try c1.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, note VARCHAR)")
+            if init_res.is_err() {
+                c1.close()
+                assert false
+            }
+            let tx1 = c1.begin_transaction()?
+            let ins1 = try tx1.execute("INSERT INTO ledger VALUES (1, 'committed-a'), (2, 'committed-b')")
+            if ins1.is_err() {
+                let c_ab = tx1.rollback()
+                c_ab.close()
+                assert false
+            }
+            let c1b = tx1.commit()?
+
+            let tx2 = c1b.begin_transaction()?
+            let _ = try tx2.execute("INSERT INTO ledger VALUES (3, 'rolled-back')")
+            let c1c = tx2.rollback()
+            c1c.close()
+        }
+
+        // 2. Reopen db1 in READ_ONLY mode: committed rows survive WAL recovery, writes rejected
+        {
+            let ro = Connection.open("Data Source=${db1_path};Access Mode=READ_ONLY")?
+            defer ro.close()
+            let cnt = ro.query_scalar("SELECT COUNT(*) FROM ledger")?
+            assert cnt is .Int64(2)
+            assert (try ro.execute("INSERT INTO ledger VALUES (99, 'denied')")).is_err()
+        }
+
+        // 3. TwoDatabases isolation: db2 is completely independent from db1
+        {
+            let c1 = Connection.open("Data Source=${db1_path}")?
+            defer c1.close()
+            let c2 = Connection.open("Data Source=${db2_path}")?
+            defer c2.close()
+
+            let _ = c2.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, note VARCHAR)")?
+            let _ = c2.execute("INSERT INTO ledger VALUES (10, 'only-in-db2')")?
+
+            assert c1.query_scalar("SELECT COUNT(*) FROM ledger")? is .Int64(2)
+            assert c2.query_scalar("SELECT COUNT(*) FROM ledger")? is .Int64(1)
+        }
+    }
+}

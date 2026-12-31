@@ -300,7 +300,9 @@ priv fn generation_child_parquet(base_uri: str, root_name: str, gen_id: i64, chi
     "${generation_dir(base_uri, root_name, gen_id)}/child_${child_name}"
 }
 
-// Build `*_tiered` hot+cold UNION ALL views with embedded BLAKE3 contract marker and optional hot-child semijoin crash guard.
+// Build `*_tiered` hot+cold UNION ALL views with embedded BLAKE3 contract marker,
+// derived Hive partition columns (enabling DuckDB Hive partition pruning pushdown),
+// and optional hot-child semijoin crash guard.
 pub fn refresh_tiered_views(
     ctx: DbContext,
     cfg: TierRootConfig,
@@ -311,12 +313,43 @@ pub fn refresh_tiered_views(
     let qview = quote_ident(cfg.resolved_view_name())
     let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
 
+    // Project derived Hive partition aliases alongside entity columns so WHERE predicates
+    // on partition aliases push straight down into DuckDB's read_parquet Hive filter.
+    let base_col_set = Set.new<str>()
+    for c in cfg.root_entity.columns {
+        let _ = base_col_set.insert(c.name.clone())
+    }
+    let hot_part_extras: Vec<str> = []
+    let cold_part_extras: Vec<str> = []
+    for p in cfg.partitions {
+        if !base_col_set.contains(p.alias) {
+            let expr = match p.transform {
+                .Year => "EXTRACT(YEAR FROM ${quote_ident(p.source_column)})::INTEGER",
+                .Month => "STRFTIME(${quote_ident(p.source_column)}, '%Y-%m')",
+                .Day => "STRFTIME(${quote_ident(p.source_column)}, '%Y-%m-%d')",
+                .Identity => quote_ident(p.source_column),
+            }
+            hot_part_extras.push("${expr} AS ${quote_ident(p.alias)}")
+            cold_part_extras.push(quote_ident(p.alias))
+        }
+    }
+    let hot_proj = if hot_part_extras.is_empty() {
+        col_list.clone()
+    } else {
+        "${col_list}, ${std.text.join(hot_part_extras, ", ")}"
+    }
+    let cold_proj = if cold_part_extras.is_empty() {
+        col_list.clone()
+    } else {
+        "${col_list}, ${std.text.join(cold_part_extras, ", ")}"
+    }
+
     let root_view_sql = if gen_id <= 0 {
-        "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_contract:${hash} */ SELECT ${col_list} FROM ${qroot}"
+        "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_contract:${hash} */ SELECT ${hot_proj} FROM ${qroot}"
     } else {
         let cold_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, gen_id)}/**/*.parquet"
         let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
-        "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_contract:${hash} */ SELECT ${col_list} FROM ${qroot} UNION ALL SELECT ${col_list} FROM read_parquet(${quote_sql_str(cold_glob)}${hive_opt})"
+        "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_contract:${hash} */ SELECT ${hot_proj} FROM ${qroot} UNION ALL SELECT ${cold_proj} FROM read_parquet(${quote_sql_str(cold_glob)}${hive_opt})"
     }
     let _ = ctx.execute_sql(root_view_sql)?
 
@@ -328,9 +361,16 @@ pub fn refresh_tiered_views(
         let qch = quote_ident(ch.entity.name)
         let qchv = quote_ident(ch_view_name)
         let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
+        let scope_pred = match ch.shared_root_scope_column {
+            .Some(sc) => " AND ${quote_ident(sc)} = ${quote_sql_str(cfg.root_entity.name)}",
+            .None => "",
+        }
         let hot_select = if cfg.include_hot_child_filter {
             // Semijoin crash guard prevents surfacing orphan hot children whose root was already archived
-            "SELECT ${ch_cols} FROM ${qch} WHERE ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot})"
+            "SELECT ${ch_cols} FROM ${qch} WHERE ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot})${scope_pred}"
+        } else if !scope_pred.is_empty() {
+            let sc_name = ch.shared_root_scope_column ?? ""
+            "SELECT ${ch_cols} FROM ${qch} WHERE ${quote_ident(sc_name)} = ${quote_sql_str(cfg.root_entity.name)}"
         } else {
             "SELECT ${ch_cols} FROM ${qch}"
         }
@@ -344,12 +384,213 @@ pub fn refresh_tiered_views(
     }
 }
 
-// Build a Hive-partition-pruned query against the tiered view.
+// Refresh a combined `*_tiered` view for a shared child table bound by multiple independent tiered roots.
+// Validates explicit `shared_root_scope_column` bindings via preflight and unions every participating
+// root's hot semijoin arm and active cold Parquet generation.
+pub fn refresh_shared_child_tiered_view(
+    ctx: DbContext,
+    child_entity: EntityMeta,
+    roots: [TierRootConfig],
+    view_name: Option<str>,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    preflight_tiered_storage(ctx, roots)?
+
+    let matched_roots: Vec<TierRootConfig> = []
+    let matched_children: Vec<TierChildConfig> = []
+    for r in roots {
+        for ch in r.children {
+            if ch.entity.name == child_entity.name {
+                matched_roots.push(r.clone())
+                matched_children.push(ch.clone())
+            }
+        }
+    }
+    if matched_roots.is_empty() {
+        fail ProviderError.new(.ModelValidation, "Shared child '${child_entity.name}' is not bound by any provided TierRootConfig")
+    }
+    if matched_roots.len() > 1 {
+        for i in 0..matched_children.len() {
+            if matched_children[i].shared_root_scope_column.is_none() {
+                fail ProviderError.new(
+                    .ModelValidation,
+                    "Shared child '${child_entity.name}' requires shared_root_scope_column on root '${matched_roots[i].root_entity.name}'",
+                )
+            }
+        }
+    }
+
+    let hash_buf = std.bytes.Bytes.with_capacity(128)
+    for r in matched_roots {
+        hash_buf.push_str(compute_tier_contract_hash(r))
+        hash_buf.push_str("|")
+    }
+    let combined_hash = std.enc.hex_32(std.hash.blake3(hash_buf.view_of()))
+
+    let qch = quote_ident(child_entity.name)
+    let ch_cols = std.text.join([quote_ident(c.name) for c in child_entity.columns], ", ")
+    let resolved_view = view_name ?? "${child_entity.name}_tiered"
+    let qview = quote_ident(resolved_view)
+
+    let hot_guards: Vec<str> = []
+    let arms: Vec<str> = []
+    for i in 0..matched_roots.len() {
+        let r = matched_roots[i]
+        let ch = matched_children[i]
+        let qroot = quote_ident(r.root_entity.name)
+        let guard = match ch.shared_root_scope_column {
+            .Some(sc) => {
+                if r.include_hot_child_filter {
+                    "(${quote_ident(sc)} = ${quote_sql_str(r.root_entity.name)} AND ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot}))"
+                } else {
+                    "(${quote_ident(sc)} = ${quote_sql_str(r.root_entity.name)})"
+                }
+            },
+            .None => {
+                if r.include_hot_child_filter {
+                    "(${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot}))"
+                } else {
+                    "(TRUE)"
+                }
+            },
+        }
+        hot_guards.push(move guard)
+
+        if load_tier_control(ctx, r.root_entity.name)? is .Some(rec) && rec.generation_id > 0 {
+            let cold_glob = "${generation_child_parquet(r.archive_base_uri, r.root_entity.name, rec.generation_id, child_entity.name)}/**/*.parquet"
+            arms.push("SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(cold_glob)})")
+        }
+    }
+
+    let hot_arm = "SELECT ${ch_cols} FROM ${qch} WHERE ${std.text.join(hot_guards, " OR ")}"
+    let all_arms: Vec<str> = [move hot_arm]
+    for a in arms {
+        all_arms.push(a.clone())
+    }
+    let view_sql = "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_shared_contract:${combined_hash} */ ${std.text.join(all_arms, " UNION ALL ")}"
+    let _ = ctx.execute_sql(view_sql)?
+}
+
+// Inspect a QueryBuilder's WHERE predicates and automatically synthesize sound Hive partition
+// pruning predicates for every configured TierPartitionColumn (`Identity`, `Year`, `Month`, `Day`).
+pub fn QueryBuilder.with_tier_partition_pruning(
+    move q: QueryBuilder,
+    cfg: TierRootConfig,
+) -> QueryBuilder {
+    let extra_preds: Vec<SqlExpr> = []
+    for w in q.where_clauses {
+        collect_partition_pruning_preds(w, cfg.partitions.view_of(), mut extra_preds)
+    }
+    let out = move q
+    for ep in extra_preds {
+        out = out.filter(ep.clone())
+    }
+    out
+}
+
+// Build a Hive-partition-pruned query against the tiered view, automatically injecting
+// derived partition pruning predicates from `watermark_pred`.
 pub fn build_pruned_tiered_query(
     cfg: TierRootConfig,
     move watermark_pred: SqlExpr,
 ) -> QueryBuilder {
-    QueryBuilder.from_table(cfg.resolved_view_name()).filter(move watermark_pred)
+    QueryBuilder.from_table(cfg.resolved_view_name())
+        .filter(move watermark_pred)
+        .with_tier_partition_pruning(cfg)
+}
+
+priv fn collect_partition_pruning_preds(
+    expr: SqlExpr,
+    partitions: [TierPartitionColumn],
+    mut out: Vec<SqlExpr>,
+) {
+    match expr {
+        .Binary { left, op, right } => {
+            if op is .And {
+                collect_partition_pruning_preds(left.view(), partitions, mut out)
+                collect_partition_pruning_preds(right.view(), partitions, mut out)
+                return
+            }
+            if !(op is .Eq | .Gt | .GtEq | .Lt | .LtEq) {
+                return
+            }
+            if left.view() is .Column { name: col_name, .. } {
+                if extract_date_str_bound(right.view()) is .Some(bound_str) {
+                    for p in partitions {
+                        if p.source_column == col_name && !(p.transform is .Identity && p.alias == p.source_column) {
+                            if synthesize_partition_bound(p, op, bound_str) is .Some(pred) {
+                                out.push(move pred)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn extract_date_str_bound(expr: SqlExpr) -> Option<str> {
+    match expr {
+        .Literal(.Str(s)) => .Some(s.clone()),
+        .Param { value: .Varchar(s), .. } => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn synthesize_partition_bound(
+    part: TierPartitionColumn,
+    op: BinaryOp,
+    bound: str,
+) -> Option<SqlExpr> {
+    // Sound monotonic bound projection: strict `<` / `>` relax to `<=` / `>=` on coarser buckets
+    let relaxed_op = match op {
+        .Eq => BinaryOp.Eq,
+        .Gt | .GtEq => BinaryOp.GtEq,
+        .Lt | .LtEq => BinaryOp.LtEq,
+        _ => return .None,
+    }
+    match part.transform {
+        .Identity => .Some(SqlExpr.Binary {
+            left: Box.new(col(part.alias.clone()))
+            op
+            right: Box.new(lit_str(bound.clone()))
+        }),
+        .Year => {
+            if bound.len() < 4 {
+                return .None
+            }
+            let yr = std.num.parse_i64(bound[0..4]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None,
+            }
+            .Some(SqlExpr.Binary {
+                left: Box.new(col(part.alias.clone()))
+                op: relaxed_op
+                right: Box.new(lit_i64(yr))
+            })
+        },
+        .Month => {
+            if bound.len() < 7 {
+                return .None
+            }
+            let ym = bound[0..7].clone()
+            .Some(SqlExpr.Binary {
+                left: Box.new(col(part.alias.clone()))
+                op: relaxed_op
+                right: Box.new(lit_str(move ym))
+            })
+        },
+        .Day => {
+            if bound.len() < 10 {
+                return .None
+            }
+            let ymd = bound[0..10].clone()
+            .Some(SqlExpr.Binary {
+                left: Box.new(col(part.alias.clone()))
+                op: relaxed_op
+                right: Box.new(lit_str(move ymd))
+            })
+        },
+    }
 }
 
 // --- Archive & Bootstrap Operations ---

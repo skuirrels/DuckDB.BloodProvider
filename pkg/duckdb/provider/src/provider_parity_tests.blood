@@ -1,0 +1,348 @@
+namespace duckdb.provider
+
+// Deep provider parity tests replicating missing DuckDB.EFCoreProvider functional suites:
+// - Zero-Map typed BulkInsert / AppenderRow / KeyReservation / Upsert
+// - Composite keys, optimistic concurrency, batched concurrency rollback, StoreGenerated
+// - Map & nested List, JSON paths, Decimal & Temporal arithmetic, Nullable params
+// - STRUCT round-trip, StructParquet, and HasStructForeignKey INNER/LEFT join inference
+// - Connection initialization (memory_limit, threads, checkpoint_threshold, file_search_path) & Diagnostics
+
+@derive(Eq, Show)
+struct BenchMetricRow {
+    id: i32
+    code: str
+    amount: f64
+}
+
+impl duckdb.driver.AppenderRow for BenchMetricRow {
+    fn encode_row(row: BenchMetricRow, mut out: Vec<duckdb.driver.DuckDbValue>) {
+        out.push(.Int32(row.id))
+        out.push(.Varchar(row.code.clone()))
+        out.push(.Double(row.amount))
+    }
+}
+
+test "Provider parity: zero-map typed BulkInsert, AppenderRow, key reservation, and UpsertTyped" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        let diag_events: Vec<OperationEventData> = []
+        let sink = DiagnosticsSink.new()
+        defer sink.close()
+
+        provide { DbDiagnostics.Capture(sink) } {
+            let metrics = EntityMeta.table("typed_metrics")
+                .with_column(ColumnDef.new("id", "INTEGER").as_primary_key().with_auto_increment())
+                .with_column(ColumnDef.new("code", "VARCHAR"))
+                .with_column(ColumnDef.new("amount", "DOUBLE"))
+                .with_index(IndexDef { name: "ux_typed_metrics_code", columns: ["code"], is_unique: true })
+
+            let models = ModelRegistry.new()
+            models.register(metrics.clone())
+
+            let ctx = DbContext.open_with_models(ProviderOptions.in_memory(), move models)?
+            defer ctx.close()
+            let _ = ctx.ensure_created()?
+
+            // 1. bulk_insert_typed_with_keys: reserves AutoIncrement keys in 8,192-row chunks with zero Map allocations
+            let rows: Vec<BenchMetricRow> = []
+            for i in 0..2500 {
+                rows.push(BenchMetricRow { id: 0, code: "k-${i}", amount: i.to_f64() * 1.5 })
+            }
+            let hilo = HiLoAllocator.new()
+            defer hilo.close()
+            let n1 = ctx.bulk_insert_typed_with_keys(
+                metrics.clone(),
+                mut rows,
+                hilo,
+                { r => r.id.to_i64() },
+                { mut r, k => r.id = k.to_i32() },
+                { r, mut app =>
+                    app.append_i32(r.id)?
+                    app.append_str(r.code)?
+                    app.append_f64(r.amount)?
+                },
+            )?
+            assert n1 == 2500
+            assert rows[0].id == 1
+            assert rows[2499].id == 2500
+
+            // 2. bulk_insert_rows via AppenderRow trait (explicit keys)
+            let extra: Vec<BenchMetricRow> = [
+                BenchMetricRow { id: 9001, code: "trait-a", amount: 11.25 },
+                BenchMetricRow { id: 9002, code: "trait-b", amount: 22.50 },
+            ]
+            let n2 = ctx.bulk_insert_rows(metrics.clone(), extra.view_of())?
+            assert n2 == 2
+
+            // 3. upsert_typed by PK with last-wins deduplication and update + insert mix
+            let upsert_batch: Vec<BenchMetricRow> = [
+                BenchMetricRow { id: 1, code: "k-0", amount: 999.0 },
+                BenchMetricRow { id: 1, code: "k-0", amount: 1234.5 }, // duplicate in same batch -> last wins
+                BenchMetricRow { id: 9003, code: "upsert-new", amount: 77.0 },
+            ]
+            let n3 = ctx.upsert_typed(
+                metrics.clone(),
+                upsert_batch.view_of(),
+                UpsertOptions.by_primary_key(),
+            ) { r, mut app =>
+                app.append_i32(r.id)?
+                app.append_str(r.code)?
+                app.append_f64(r.amount)?
+            }?
+            assert n3 == 3
+
+            let check_rows = ctx.execute_query(
+                QueryBuilder.from_table("typed_metrics")
+                    .select([select_expr(col("id")), select_expr(col("amount"))])
+                    .filter(col("id").in_list([lit_i64(1), lit_i64(9003)]))
+                    .order_by(col("id"), false),
+            )?.collect_and_close()?
+            assert check_rows.len() == 2
+            match check_rows[0][1] { .Double(v) => assert v == 1234.5, _ => assert false }
+            match check_rows[1][1] { .Double(v) => assert v == 77.0, _ => assert false }
+
+            // 4. upsert_typed rejects NULL conflict keys fail-closed
+            let null_check: Option<u64> = try ctx.upsert_typed(
+                metrics.clone(),
+                [BenchMetricRow { id: 0, code: "", amount: 1.0 }],
+                UpsertOptions.by_primary_key(),
+            ) { _r, mut app =>
+                app.append_null()?
+                app.append_str("bad")?
+                app.append_f64(1.0)?
+            }
+            assert null_check.is_none()
+
+            // Verify DbDiagnostics captured typed bulk & upsert events
+            diag_events = sink.snapshot()
+            let saw_bulk = false
+            let saw_upsert = false
+            for ev in diag_events {
+                if ev.event_id is .BulkInsertCompleted { saw_bulk = true }
+                if ev.event_id is .UpsertCompleted { saw_upsert = true }
+            }
+            assert saw_bulk
+            assert saw_upsert
+        }
+    }
+}
+
+test "Provider parity: CompositeKey end-to-end, batched concurrency rollback, and StoreGenerated" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let allocations = EntityMeta.table("allocations")
+            .with_column(ColumnDef.new("tenant_id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("slot_id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("weight", "DOUBLE"))
+            .with_column(ColumnDef.new("etag", "VARCHAR").as_concurrency_token())
+            .with_column(ColumnDef.new("created_tag", "VARCHAR").with_default_sql("'auto-tag'"))
+
+        let models = ModelRegistry.new()
+        models.register(allocations.clone())
+
+        let opts = ProviderOptions.in_memory()
+            .with_bulk_insert_batching()
+            .with_bulk_update_batching()
+            .with_bulk_delete_batching()
+        let ctx = DbContext.open_with_models(move opts, move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+
+        // 1. Insert composite-key entities and verify DefaultSql column read-back via RETURNING
+        let ct = ChangeTracker.new()
+        let r1 = Map.new<str, duckdb.driver.DuckDbValue>()
+        r1.insert("tenant_id", .Int32(1))
+        r1.insert("slot_id", .Int32(10))
+        r1.insert("weight", .Double(1.5))
+        r1.insert("etag", .Varchar("v1"))
+        let i1 = ct.add("allocations", move r1)
+
+        let r2 = Map.new<str, duckdb.driver.DuckDbValue>()
+        r2.insert("tenant_id", .Int32(1))
+        r2.insert("slot_id", .Int32(20))
+        r2.insert("weight", .Double(2.5))
+        r2.insert("etag", .Varchar("v1"))
+        let i2 = ct.add("allocations", move r2)
+
+        assert ctx.save_changes(mut ct)?.inserted == 2
+        assert ct.entries[i1].current.get_cloned("created_tag") is .Some(.Varchar("auto-tag"))
+        assert ct.entries[i2].current.get_cloned("created_tag") is .Some(.Varchar("auto-tag"))
+
+        // 2. External concurrent modification invalidates etag on (1, 20); saving both updates MUST roll back atomically!
+        let _ = ctx.execute_sql("UPDATE \"allocations\" SET \"etag\" = 'v2-external' WHERE \"tenant_id\" = 1 AND \"slot_id\" = 20")?
+
+        ct.set_value(i1, "weight", .Double(9.5))?
+        ct.set_value(i1, "etag", .Varchar("v2"))?
+        ct.set_value(i2, "weight", .Double(8.5))?
+        ct.set_value(i2, "etag", .Varchar("v2"))?
+
+        let conflict_res = try ctx.save_changes(mut ct)
+        assert conflict_res.is_err()
+
+        // Verify rollback: (1, 10) still has weight 1.5 (NOT 9.5) and etag 'v1'
+        let verify_rows = ctx.execute_query(
+            QueryBuilder.from_table("allocations")
+                .select([select_expr(col("weight")), select_expr(col("etag"))])
+                .filter(col("tenant_id").eq(lit_i64(1)).and(col("slot_id").eq(lit_i64(10)))),
+        )?.collect_and_close()?
+        match verify_rows[0][0] { .Double(v) => assert v == 1.5, _ => assert false }
+        assert verify_rows[0][1] is .Varchar("v1")
+
+        // 3. Delete composite-key row via ChangeTracker
+        let ct2 = ChangeTracker.new()
+        let orig = Map.new<str, duckdb.driver.DuckDbValue>()
+        orig.insert("tenant_id", .Int32(1))
+        orig.insert("slot_id", .Int32(10))
+        orig.insert("weight", .Double(1.5))
+        orig.insert("etag", .Varchar("v1"))
+        orig.insert("created_tag", .Varchar("auto-tag"))
+        let di = ct2.attach_unchanged("allocations", move orig)
+        ct2.mark_deleted(di)?
+        assert ctx.save_changes(mut ct2)?.deleted == 1
+
+        let rem = ctx.execute_query(
+            QueryBuilder.from_table("allocations").select([select_as(fn_count_all(), "cnt")]),
+        )?.collect_and_close()?
+        assert rem[0][0] is .Int64(1)
+    }
+}
+
+test "Provider parity: STRUCT Parquet queries and HasStructForeignKey INNER/LEFT join inference" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_struct_fk_")?
+        defer dir.close()?
+        let pq_path = dir.join("events.parquet")?
+
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+
+        // Create principal customers table + Parquet file with nested STRUCT column (one row has NULL customer.id)
+        let _ = ctx.execute_sql("CREATE TABLE \"customers\" (\"id\" INTEGER PRIMARY KEY, \"name\" VARCHAR NOT NULL)")?
+        let _ = ctx.execute_sql("INSERT INTO \"customers\" VALUES (10, 'Acme'), (20, 'Globex')")?
+        let _ = ctx.execute_sql(
+            "COPY (SELECT 1 AS event_id, {'id': 10, 'tier': 'gold'} AS customer UNION ALL SELECT 2 AS event_id, {'id': NULL::INTEGER, 'tier': 'guest'} AS customer) TO '${pq_path}' (FORMAT PARQUET)",
+        )?
+
+        // 1. Non-null STRUCT leaf FK auto-infers INNER JOIN (returns only matching row #1)
+        let inner_ent = EntityMeta.from_parquet("EventSnapshotInner", pq_path.clone())
+            .with_column(ColumnDef.new("event_id", "INTEGER"))
+            .with_column(ColumnDef.new("customer_id", "INTEGER").with_struct_path(["customer", "id"]))
+            .with_struct_foreign_key(StructForeignKeyDef {
+                name: "fk_event_customer"
+                struct_column: "customer_id"
+                principal_table: "customers"
+                principal_column: "id"
+            })
+
+        let q_inner = QueryBuilder.from_entity(inner_ent)
+            .with_alias("e")
+            .join_struct_fk(inner_ent, "fk_event_customer", "c")?
+            .select([
+                select_expr(qcol("e", "event_id")),
+                select_expr(qcol("c", "name")),
+                select_as(qcol("e", "customer").field("tier"), "tier"),
+            ])
+            .order_by(qcol("e", "event_id"), false)
+
+        let plan_inner = ctx.get_command_plan(q_inner)?
+        assert plan_inner.command_text.contains("INNER JOIN \"customers\" AS \"c\" ON ((\"e\".\"customer\").\"id\" = \"c\".\"id\")")
+        let inner_rows = ctx.execute_query(q_inner)?.collect_and_close()?
+        assert inner_rows.len() == 1
+        assert inner_rows[0][1] is .Varchar("Acme")
+        assert inner_rows[0][2] is .Varchar("gold")
+
+        // 2. Nullable STRUCT leaf FK auto-infers LEFT JOIN (returns BOTH rows, second with NULL customer name)
+        let left_ent = EntityMeta.from_parquet("EventSnapshotLeft", pq_path.clone())
+            .with_column(ColumnDef.new("event_id", "INTEGER"))
+            .with_column(ColumnDef.new("customer_id", "INTEGER").as_nullable().with_struct_path(["customer", "id"]))
+            .with_struct_foreign_key(StructForeignKeyDef {
+                name: "fk_event_customer"
+                struct_column: "customer_id"
+                principal_table: "customers"
+                principal_column: "id"
+            })
+
+        let q_left = QueryBuilder.from_entity(left_ent)
+            .with_alias("e")
+            .join_struct_fk(left_ent, "fk_event_customer", "c")?
+            .select([
+                select_expr(qcol("e", "event_id")),
+                select_expr(qcol("c", "name")),
+            ])
+            .order_by(qcol("e", "event_id"), false)
+
+        let plan_left = ctx.get_command_plan(q_left)?
+        assert plan_left.command_text.contains("LEFT JOIN \"customers\" AS \"c\" ON ((\"e\".\"customer\").\"id\" = \"c\".\"id\")")
+        let left_rows = ctx.execute_query(q_left)?.collect_and_close()?
+        assert left_rows.len() == 2
+        assert left_rows[0][1] is .Varchar("Acme")
+        assert left_rows[1][1] is .Null
+
+        // 3. Non-file-backed entity rejects STRUCT foreign key join fail-closed
+        let phys_ent = EntityMeta.table("orders")
+            .with_column(ColumnDef.new("customer_id", "INTEGER").with_struct_path(["customer", "id"]))
+            .with_struct_foreign_key(StructForeignKeyDef {
+                name: "fk_bad"
+                struct_column: "customer_id"
+                principal_table: "customers"
+                principal_column: "id"
+            })
+        let bad_join = try QueryBuilder.from_entity(phys_ent).join_struct_fk(phys_ent, "fk_bad", "c")
+        assert bad_join.is_err()
+    }
+}
+
+test "Provider parity: Connection initialization settings, MAP/LIST/JSON/Temporal translations, and NULL params" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_cfg_")?
+        defer dir.close()?
+
+        let opts = ProviderOptions.in_memory()
+            .with_memory_limit("512MB")
+            .with_threads(2)
+            .with_checkpoint_threshold("64MB")
+            .with_file_search_path(dir.path().clone())
+
+        let ctx = DbContext.open(move opts)?
+        defer ctx.close()
+
+        // Verify PRAGMAs/settings were applied on connection open
+        let th_rows = ctx.sql_query_dynamic_raw("SELECT current_setting('threads')::BIGINT, current_setting('file_search_path')::VARCHAR", [])?.collect_and_close()?
+        assert th_rows[0][0] is .Int64(2)
+        match th_rows[0][1] {
+            .Varchar(s) => assert s.contains(dir.path()),
+            _ => assert false,
+        }
+
+        // Verify MAP, nested LIST, JSON path, decimal & temporal arithmetic, and nullable raw SQL parameters
+        let _ = ctx.execute_sql(
+            "CREATE TABLE \"rich_docs\" (\"id\" INTEGER, \"dt\" DATE, \"amt\" DECIMAL(10,2), \"tags\" VARCHAR[], \"props\" MAP(VARCHAR, INTEGER), \"payload\" VARCHAR)",
+        )?
+        let _ = ctx.execute_sql(
+            "INSERT INTO \"rich_docs\" VALUES (1, DATE '2026-01-10', 12.50, ['alpha', 'beta'], MAP {'x': 7, 'y': 9}, '{\"nested\":{\"score\":42}}'), (2, DATE '2026-01-25', 25.00, ['gamma'], MAP {'x': 3}, NULL)",
+        )?
+
+        let q = QueryBuilder.from_table("rich_docs")
+            .select([
+                select_expr(col("id")),
+                select_as(col("tags").list_at(0), "first_tag"),
+                select_as(col("props").map_get(lit_str("x")), "x_val"),
+                select_as(col("props").map_count(), "prop_cnt"),
+                select_as(col("payload").json_extract_str("$.nested.score"), "score"),
+                select_as(fn_call("date_diff", [lit_str("day"), lit_str("2026-01-01").cast("DATE"), col("dt")]), "days_since_jan1"),
+            ])
+            .filter(col("tags").list_contains(lit_str("alpha")).and(col("props").map_contains_key(lit_str("y"))))
+        let rows = ctx.execute_query(q)?.collect_and_close()?
+        assert rows.len() == 1
+        assert rows[0][1] is .Varchar("alpha")
+        assert rows[0][2] is .Int32(7)
+        assert rows[0][3] is .UInt64(2)
+        assert rows[0][4] is .Varchar("42")
+        assert rows[0][5] is .Int64(9)
+
+        // Nullable raw SQL parameter binding
+        let null_dyn = ctx.sql_query_dynamic_command("SELECT $$a IS NULL, COALESCE($$a, 'fallback')", [
+            CommandParameter { name: "a", value: .Null },
+        ])?.collect_and_close()?
+        assert null_dyn[0][0] is .Bool(true)
+        assert null_dyn[0][1] is .Varchar("fallback")
+    }
+}

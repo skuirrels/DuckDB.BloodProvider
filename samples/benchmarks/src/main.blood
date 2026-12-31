@@ -1,0 +1,118 @@
+namespace sample_benchmarks
+
+@derive(Eq, Show)
+struct BenchRow {
+    id: i32
+    label: str
+    value: f64
+}
+
+pub fn run_benchmarks(row_count: u64) needs { std.sys.Host, std.Unsafe, duckdb.sys.DuckDbApi, duckdb.provider.DbDiagnostics } fails { duckdb.provider.ProviderError, duckdb.driver.DuckDbError, std.sys.IoError } {
+    let ent = duckdb.provider.EntityMeta.table("bench_items")
+        .with_column(duckdb.provider.ColumnDef.new("id", "INTEGER").as_primary_key())
+        .with_column(duckdb.provider.ColumnDef.new("label", "VARCHAR"))
+        .with_column(duckdb.provider.ColumnDef.new("value", "DOUBLE"))
+
+    let models = duckdb.provider.ModelRegistry.new()
+    models.register(ent.clone())
+
+    let opts = duckdb.provider.ProviderOptions.in_memory()
+        .with_bulk_insert_batching()
+        .with_bulk_update_batching()
+
+    let ctx = duckdb.provider.DbContext.open_with_models(move opts, move models)?
+    defer ctx.close()
+    let _ = ctx.ensure_created()?
+
+    // 1. Build plain Blood structs (zero per-row Maps)
+    let t_build0 = std.perf.now_ns()
+    let structs = Vec.with_capacity<BenchRow>(row_count)
+    for i in 0..row_count {
+        structs.push(BenchRow {
+            id: (i + 1).to_i32()
+            label: "item-${i}"
+            value: i.to_f64() * 0.25
+        })
+    }
+    let build_us = (std.perf.now_ns() - t_build0) / 1000u64
+
+    // 2. Zero-Map BulkInsertTyped
+    let t_bulk0 = std.perf.now_ns()
+    let n_ins = ctx.bulk_insert_typed(ent.clone(), structs.view_of()) { r, mut app =>
+        app.append_i32(r.id)?
+        app.append_str(r.label)?
+        app.append_f64(r.value)?
+    }?
+    let bulk_us = (std.perf.now_ns() - t_bulk0) / 1000u64
+    assert n_ins == row_count
+
+    // 3. Columnar read of all rows via VectorDataReader
+    let t_read0 = std.perf.now_ns()
+    let read_rows = ctx.execute_query(
+        duckdb.provider.QueryBuilder.from_table("bench_items")
+            .select([
+                duckdb.provider.select_expr(duckdb.provider.col("id")),
+                duckdb.provider.select_expr(duckdb.provider.col("label")),
+                duckdb.provider.select_expr(duckdb.provider.col("value")),
+            ]),
+    )?.collect_and_close()?
+    let read_us = (std.perf.now_ns() - t_read0) / 1000u64
+    assert read_rows.len() == row_count
+
+    // 4. Zero-Map UpsertTyped (10% of rows)
+    let up_count = if row_count >= 10 { row_count / 10 } else { row_count }
+    let t_up0 = std.perf.now_ns()
+    let n_up = ctx.upsert_typed(
+        ent.clone(),
+        structs.view_of()[0..up_count],
+        duckdb.provider.UpsertOptions.by_primary_key().with_input_mode(.DistinctConflictTargets),
+    ) { r, mut app =>
+        app.append_i32(r.id)?
+        app.append_str(r.label)?
+        app.append_f64(r.value + 1.0)?
+    }?
+    let up_us = (std.perf.now_ns() - t_up0) / 1000u64
+    assert n_up == up_count
+
+    // 5. Batched SaveChanges (200 rows into a fresh table)
+    let _ = ctx.execute_sql("DELETE FROM \"bench_items\"")?
+    let batch_n = if row_count < 200 { row_count } else { 200u64 }
+    let ct = duckdb.provider.ChangeTracker.new()
+    for i in 0..batch_n {
+        let m = Map.new<str, duckdb.driver.DuckDbValue>()
+        m.insert("id", .Int32((i + 1).to_i32()))
+        m.insert("label", .Varchar("batched-${i}"))
+        m.insert("value", .Double(i.to_f64()))
+        let _ = ct.add("bench_items", move m)
+    }
+    let t_sc0 = std.perf.now_ns()
+    let sc_res = ctx.save_changes(mut ct)?
+    let sc_us = (std.perf.now_ns() - t_sc0) / 1000u64
+    assert sc_res.inserted == batch_n
+
+    let report = """
+    DuckDB.BloodProvider Benchmark (${row_count} rows):
+      Build structs (${row_count}):         ${build_us} us
+      BulkInsertTyped (${row_count}):       ${bulk_us} us
+      Columnar Read (${row_count}):         ${read_us} us
+      UpsertTyped (${up_count}):            ${up_us} us
+      Batched SaveChanges (${batch_n}):     ${sc_us} us
+    """
+    std.sys.Stdio.write_out(std.bytes.of_str(report).view_of())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {
+        let res: Option<()> = try run_benchmarks(100000)
+        if res.is_some() { 0u8 } else {
+            std.sys.Stdio.eprintln("Benchmark failed")
+            1u8
+        }
+    }
+}
+
+test "Sample benchmarks smoke test runs cleanly" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {
+        run_benchmarks(2000)?
+    }
+}

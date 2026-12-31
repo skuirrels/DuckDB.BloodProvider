@@ -653,3 +653,68 @@ pub fn QueryBuilder.union_all(move q: QueryBuilder, move other: QueryBuilder) ->
 pub fn QueryBuilder.as_split_query(move q: QueryBuilder) -> QueryBuilder {
     QueryBuilder { is_split_query: true, ..q }
 }
+
+// Join a file-backed entity's STRUCT leaf foreign key to its principal table, mirroring
+// DuckDB.EFCoreProvider's `HasStructForeignKey`: auto-infers LEFT vs INNER JOIN from
+// leaf column nullability and rewrites the ON condition into nested StructField traversal.
+pub fn QueryBuilder.join_struct_fk(
+    move q: QueryBuilder,
+    source_entity: EntityMeta,
+    fk_name: str,
+    move target_alias: str,
+) -> QueryBuilder fails { ProviderError } {
+    if !source_entity.is_file_backed() {
+        fail ProviderError.new(
+            .ModelValidation,
+            "STRUCT foreign key join '${fk_name}' on '${source_entity.name}' is only supported on file-backed entities",
+        )
+    }
+    let found_fk: Option<ForeignKeyDef> = .None
+    for fk in source_entity.foreign_keys {
+        if fk.name == fk_name && fk.is_struct_fk {
+            found_fk = .Some(fk.clone())
+            break
+        }
+    }
+    let .Some(fk) = found_fk else {
+        fail ProviderError.new(.ModelValidation, "STRUCT foreign key '${fk_name}' not found on entity '${source_entity.name}'")
+    }
+    if fk.columns.len() != 1 || fk.principal_columns.len() != 1 {
+        fail ProviderError.new(.ModelValidation, "STRUCT foreign key '${fk_name}' must map a single leaf column to a single principal column")
+    }
+    let leaf_name = fk.columns[0].clone()
+    let found_col: Option<ColumnDef> = .None
+    for c in source_entity.columns {
+        if c.name == leaf_name {
+            found_col = .Some(c.clone())
+            break
+        }
+    }
+    let .Some(leaf_col) = found_col else {
+        fail ProviderError.new(.ModelValidation, "STRUCT foreign key column '${leaf_name}' not defined on entity '${source_entity.name}'")
+    }
+    let path: Vec<str> = if !leaf_col.struct_path.is_empty() {
+        leaf_col.struct_path.clone()
+    } else {
+        leaf_col.name.split(".")
+    }
+    if path.len() < 2 {
+        fail ProviderError.new(.ModelValidation, "STRUCT foreign key column '${leaf_name}' requires a struct_path of at least 2 segments (e.g. [\"customer\", \"id\"])")
+    }
+
+    let lhs: SqlExpr = match q.alias {
+        .Some(a) => qcol(a.clone(), path[0].clone()),
+        .None => col(path[0].clone()),
+    }
+    for seg_i in 1..path.len() {
+        lhs = lhs.field(path[seg_i].clone())
+    }
+    let rhs = qcol(target_alias.clone(), fk.principal_columns[0].clone())
+    let kind = if leaf_col.nullable { JoinKind.Left } else { JoinKind.Inner }
+    q.join(
+        kind,
+        QuerySource.Table { schema: .None, name: fk.principal_table.clone() },
+        .Some(move target_alias),
+        .Some(lhs.eq(move rhs)),
+    )
+}

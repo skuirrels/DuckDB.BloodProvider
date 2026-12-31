@@ -135,23 +135,7 @@ priv fn bulk_insert_attempt(
     }
 
     // Validate column compatibility for Appender BulkInsert (skip Computed; reject STRUCT / nested LIST / RawReaderOnly)
-    let append_cols: Vec<ColumnDef> = []
-    for col in ent.columns {
-        if col.value_gen is .Computed {
-            continue
-        }
-        if !col.struct_path.is_empty() {
-            fail ProviderError.new(.UnsupportedOperation, "BulkInsert does not support STRUCT-mapped column '${col.name}'")
-        }
-        let info = inspect_store_type(col.store_type)
-        if info.support is .ComplexProperty | .RawReaderOnly | .Unsupported {
-            fail ProviderError.new(.UnsupportedOperation, "BulkInsert does not support column '${col.name}' of store type '${col.store_type}'")
-        }
-        if info.store_type.ends_with("[][]") {
-            fail ProviderError.new(.UnsupportedOperation, "BulkInsert does not support nested LIST column '${col.name}' (${col.store_type})")
-        }
-        append_cols.push(col.clone())
-    }
+    let append_cols = validate_bulk_columns(ent)?
 
     // Reserve AutoIncrement (in 8,192-row chunks) or Hi-Lo keys and write them back onto rows
     reserve_bulk_keys(ctx, ent, schema, table, mut rows, hilo, caps)?
@@ -420,14 +404,8 @@ priv fn upsert_attempt(
         stage_col_defs.push("${quote_ident(c.name)} ${c.store_type}")
     }
     let _ = ctx.execute_sql("CREATE TEMP TABLE ${quote_ident(stage_name)} (${std.text.join(stage_col_defs, ", ")})")?
-    defer {
-        match try ctx.execute_sql("DROP TABLE IF EXISTS ${qstage}") {
-            .Ok(_) => (),
-            .Err(drop_err) => {
-                let _ = drop_err.kind
-            },
-        }
-    }
+    let drop_stage_sql = "DROP TABLE IF EXISTS ${qstage}"
+    defer drop_table_best_effort(ctx, drop_stage_sql)
 
     // Wrap multi-chunk upserts or retryable upserts in a provider-owned transaction for atomicity
     let wrap_tx = ctx.options().enable_retry_on_failure || rows.len() > chunk_size
@@ -659,6 +637,15 @@ pub fn DbContext.export_to_parquet(
     }
 }
 
+priv fn drop_table_best_effort(ctx: DbContext, sql: str) needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    match try ctx.execute_sql(sql) {
+        .Ok(_) => (),
+        .Err(drop_err) => {
+            let _ = drop_err.kind
+        },
+    }
+}
+
 priv fn same_str_list(a: Vec<str>, b: Vec<str>) -> bool {
     if a.len() != b.len() {
         return false
@@ -669,4 +656,440 @@ priv fn same_str_list(a: Vec<str>, b: Vec<str>) -> bool {
         }
     }
     true
+}
+
+priv fn validate_bulk_columns(ent: EntityMeta) -> Vec<ColumnDef> fails { ProviderError } {
+    let append_cols: Vec<ColumnDef> = []
+    for col in ent.columns {
+        if col.value_gen is .Computed {
+            continue
+        }
+        if !col.struct_path.is_empty() {
+            fail ProviderError.new(.UnsupportedOperation, "BulkInsert does not support STRUCT-mapped column '${col.name}'")
+        }
+        let info = inspect_store_type(col.store_type)
+        if info.support is .ComplexProperty | .RawReaderOnly | .Unsupported {
+            fail ProviderError.new(.UnsupportedOperation, "BulkInsert does not support column '${col.name}' of store type '${col.store_type}'")
+        }
+        if info.store_type.ends_with("[][]") {
+            fail ProviderError.new(.UnsupportedOperation, "BulkInsert does not support nested LIST column '${col.name}' (${col.store_type})")
+        }
+        append_cols.push(col.clone())
+    }
+    append_cols
+}
+
+// --- 4. Zero-Map Typed Columnar BulkInsert & Upsert (Eliminates Per-Row Map Allocations) ---
+
+// Stream plain Blood structs directly into DuckDB's columnar Appender via a zero-boxing writer closure.
+pub fn DbContext.bulk_insert_typed<T>(
+    ctx: DbContext,
+    ent: EntityMeta,
+    rows: [T],
+    write_row: (T, mut duckdb.driver.Appender) -> () fails E,
+) -> u64 needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError, E } {
+    let start_ns = std.perf.now_ns()
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .BulkInsertStarting
+        operation: "BulkInsertTyped"
+        target: ent.name.clone()
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+
+    let succeeded = false
+    defer {
+        if !succeeded {
+            let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .BulkInsertFailed
+                operation: "BulkInsertTyped"
+                target: ent.name.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .Some("BulkInsertTyped failed")
+            })
+        }
+    }
+
+    let count = bulk_insert_typed_attempt(ctx, ent, rows, write_row)?
+    succeeded = true
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .BulkInsertCompleted
+        operation: "BulkInsertTyped"
+        target: ent.name.clone()
+        duration_us: elapsed_us
+        rows_affected: .Some(count.to_i64())
+        error_message: .None
+    })
+    count
+}
+
+priv fn bulk_insert_typed_attempt<T>(
+    ctx: DbContext,
+    ent: EntityMeta,
+    rows: [T],
+    write_row: (T, mut duckdb.driver.Appender) -> () fails E,
+) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError, E } {
+    let caps = ctx.capabilities()
+    ent.validate(caps)?
+    if rows.is_empty() {
+        return 0
+    }
+    let (schema, table) = match ent.source {
+        .Physical { schema, table } => (schema.clone(), table.clone()),
+        _ => fail ProviderError.new(.UnsupportedOperation, "BulkInsert requires a physical table entity"),
+    }
+    let _ = validate_bulk_columns(ent)?
+
+    let wrap_tx = ctx.options().enable_retry_on_failure
+    if wrap_tx {
+        let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    }
+    let committed = false
+    defer {
+        if wrap_tx && !committed {
+            rollback_best_effort(ctx)
+        }
+    }
+
+    let count: u64 = 0
+    {
+        let app = ctx.connection().create_appender_ext(.None, schema, table) catch { e => fail ProviderError.from_driver(e) }
+        let ok = false
+        defer {
+            if ok {
+                app.close() catch { e => fail ProviderError.from_driver(e) }
+            } else {
+                app.abort()
+            }
+        }
+        for row in rows {
+            app.begin_row() catch { e => fail ProviderError.from_driver(e) }
+            write_row(row, mut app)?
+            app.end_row() catch { e => fail ProviderError.from_driver(e) }
+            count = count + 1
+        }
+        ok = true
+    }
+
+    if wrap_tx {
+        let _ = ctx.execute_sql("COMMIT")?
+        committed = true
+    }
+    count
+}
+
+// Stream any struct implementing `duckdb.driver.AppenderRow` without per-row Map allocations.
+pub fn DbContext.bulk_insert_rows<T: duckdb.driver.AppenderRow>(
+    ctx: DbContext,
+    ent: EntityMeta,
+    rows: [T],
+) -> u64 needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    let buf: Vec<duckdb.driver.DuckDbValue> = []
+    ctx.bulk_insert_typed(ent, rows) { row, mut app =>
+        buf.clear()
+        duckdb.driver.AppenderRow.encode_row(row, mut buf)
+        for v in buf {
+            app.append_value(v) catch { e => fail ProviderError.from_driver(e) }
+        }
+    }?
+}
+
+// Reserve AutoIncrement (8,192-row chunks) or Hi-Lo keys for typed structs where `get_key(row) == 0`,
+// write keys back via `set_key`, and stream directly via DuckDB's columnar Appender.
+pub fn DbContext.bulk_insert_typed_with_keys<T>(
+    ctx: DbContext,
+    ent: EntityMeta,
+    mut rows: Vec<T>,
+    hilo: HiLoAllocator,
+    get_key: (T) -> i64,
+    set_key: (mut T, i64) -> (),
+    write_row: (T, mut duckdb.driver.Appender) -> () fails E,
+) -> u64 needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError, E } {
+    let caps = ctx.capabilities()
+    ent.validate(caps)?
+    if rows.is_empty() {
+        return 0
+    }
+    let (schema, table) = match ent.source {
+        .Physical { schema, table } => (schema.clone(), table.clone()),
+        _ => fail ProviderError.new(.UnsupportedOperation, "BulkInsert requires a physical table entity"),
+    }
+    let _ = validate_bulk_columns(ent)?
+
+    // Reserve AutoIncrement or Hi-Lo keys on the first generated key column
+    for col in ent.columns {
+        if col.value_gen is .AutoIncrement {
+            let missing_indices: Vec<u64> = []
+            for ri in 0..rows.len() {
+                if get_key(rows[ri]) == 0 {
+                    missing_indices.push(ri)
+                }
+            }
+            if !missing_indices.is_empty() {
+                if !caps.supports_bulk_insert_key_reservation || !caps.supports_sequences {
+                    fail ProviderError.new(
+                        .UnsupportedOperation,
+                        "BulkInsert key reservation for AutoIncrement column '${col.name}' is not supported on ${caps.profile}",
+                    )
+                }
+                let seq = sequence_name_for(table, col.name)
+                let qseq = quote_ident(seq)
+                let offset: u64 = 0
+                while offset < missing_indices.len() {
+                    let rem = missing_indices.len() - offset
+                    let chunk = if rem < KEY_RESERVE_CHUNK_SIZE { rem } else { KEY_RESERVE_CHUNK_SIZE }
+                    let sql = "SELECT nextval(${quote_sql_str(qseq)})::BIGINT FROM range(${chunk})"
+                    let key_rows = execute_prepared_rows(ctx.connection(), sql, [])?
+                    for ki in 0..chunk {
+                        let target_idx = missing_indices[offset + ki]
+                        let k = match key_rows[ki][0] { .Int64(v) => v, _ => 0 }
+                        set_key(mut rows[target_idx], k)
+                    }
+                    offset = offset + chunk
+                }
+            }
+            break
+        } else if col.value_gen is .HiLo {
+            for ri in 0..rows.len() {
+                if get_key(rows[ri]) == 0 {
+                    let k = hilo.next_key_in_schema(ctx, DEFAULT_HILO_TABLE, schema, table, col.name, DEFAULT_HILO_BLOCK_SIZE)?
+                    set_key(mut rows[ri], k)
+                }
+            }
+            break
+        }
+    }
+
+    ctx.bulk_insert_typed(ent, rows.view_of(), write_row)?
+}
+
+// Zero-Map staged Upsert / MERGE for plain Blood structs.
+// `write_row` must append all stageable entity columns in `ent.columns` order (excluding Computed columns,
+// and for alternate-target upserts excluding AutoIncrement/DefaultSql primary key columns).
+pub fn DbContext.upsert_typed<T>(
+    ctx: DbContext,
+    ent: EntityMeta,
+    rows: [T],
+    upsert_opts: UpsertOptions,
+    write_row: (T, mut duckdb.driver.Appender) -> () fails E,
+) -> u64 needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError, E } {
+    let start_ns = std.perf.now_ns()
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .UpsertStarting
+        operation: "UpsertTyped"
+        target: ent.name.clone()
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+
+    let succeeded = false
+    defer {
+        if !succeeded {
+            let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .UpsertFailed
+                operation: "UpsertTyped"
+                target: ent.name.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .Some("UpsertTyped failed")
+            })
+        }
+    }
+
+    let count = upsert_typed_attempt(ctx, ent, rows, upsert_opts, write_row)?
+    succeeded = true
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .UpsertCompleted
+        operation: "UpsertTyped"
+        target: ent.name.clone()
+        duration_us: elapsed_us
+        rows_affected: .Some(count.to_i64())
+        error_message: .None
+    })
+    count
+}
+
+priv fn upsert_typed_attempt<T>(
+    ctx: DbContext,
+    ent: EntityMeta,
+    rows: [T],
+    upsert_opts: UpsertOptions,
+    write_row: (T, mut duckdb.driver.Appender) -> () fails E,
+) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError, E } {
+    if upsert_opts.batch_size is .Some(0) {
+        fail ProviderError.new(.InvalidOption, "Upsert batch_size must be greater than 0")
+    }
+    if rows.is_empty() {
+        return 0
+    }
+    let caps = ctx.capabilities()
+    ent.validate(caps)?
+    let (schema, table) = match ent.source {
+        .Physical { schema, table } => (schema.clone(), table.clone()),
+        _ => fail ProviderError.new(.UnsupportedOperation, "Upsert requires a physical table entity"),
+    }
+    let qtbl = qualified_table_name(schema, table)
+    let pk_cols = ent.primary_key_columns()
+    let conflict_cols = if upsert_opts.conflict_columns.is_empty() {
+        pk_cols.clone()
+    } else {
+        upsert_opts.conflict_columns.clone()
+    }
+    if conflict_cols.is_empty() {
+        fail ProviderError.new(.ModelValidation, "Upsert requires a primary key or explicit conflict_columns")
+    }
+
+    let valid_col_set = Set.new<str>()
+    for col in ent.columns {
+        if !(col.value_gen is .Computed) {
+            let _ = valid_col_set.insert(col.name.clone())
+        }
+    }
+    for cc in conflict_cols {
+        if !valid_col_set.contains(cc) {
+            fail ProviderError.new(.ModelValidation, "Upsert conflict column '${cc}' does not exist or is computed on '${ent.name}'")
+        }
+    }
+
+    let is_alt_target = !same_str_list(conflict_cols, pk_cols)
+    let conflict_set = Set.new<str>()
+    for c in conflict_cols { let _ = conflict_set.insert(c.clone()) }
+    let pk_set = Set.new<str>()
+    for c in pk_cols { let _ = pk_set.insert(c.clone()) }
+
+    let staged_cols: Vec<ColumnDef> = []
+    let update_cols: Vec<str> = []
+    for col in ent.columns {
+        if col.value_gen is .Computed {
+            continue
+        }
+        let omit_for_alt_gen = is_alt_target && col.is_primary_key && (col.value_gen is .AutoIncrement | .DefaultSql)
+        if omit_for_alt_gen {
+            continue
+        }
+        staged_cols.push(col.clone())
+        if !conflict_set.contains(col.name) && !pk_set.contains(col.name) {
+            update_cols.push(col.name.clone())
+        }
+    }
+    if staged_cols.is_empty() {
+        fail ProviderError.new(.ModelValidation, "Upsert on '${ent.name}' has no stageable columns")
+    }
+
+    let ncols = staged_cols.len()
+    let budget_rows = UPSERT_DEFAULT_CELL_BUDGET / ncols
+    let chunk_size = match upsert_opts.batch_size {
+        .Some(bs) => bs,
+        .None => if budget_rows > 0 { budget_rows } else { 1u64 },
+    }
+    let use_merge = (upsert_opts.match_mode is .LogicalKeyMerge) || (caps.upsert_strategy is .Merge)
+    let needs_dedup = !(upsert_opts.input_mode is .DistinctConflictTargets)
+
+    let stage_id = std.sync.next_unique_id()
+    let stage_name = "__blood_upsert_stage_${stage_id}"
+    let qstage = "\"temp\".\"main\".${quote_ident(stage_name)}"
+    let ord_col = "\"__blood_upsert_ord\""
+
+    let stage_col_defs: Vec<str> = ["${ord_col} BIGINT"]
+    for c in staged_cols {
+        stage_col_defs.push("${quote_ident(c.name)} ${c.store_type}")
+    }
+    let _ = ctx.execute_sql("CREATE TEMP TABLE ${quote_ident(stage_name)} (${std.text.join(stage_col_defs, ", ")})")?
+    let drop_stage_sql = "DROP TABLE IF EXISTS ${qstage}"
+    defer drop_table_best_effort(ctx, drop_stage_sql)
+
+    let wrap_tx = ctx.options().enable_retry_on_failure || rows.len() > chunk_size
+    if wrap_tx {
+        let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    }
+    let committed = false
+    defer {
+        if wrap_tx && !committed {
+            rollback_best_effort(ctx)
+        }
+    }
+
+    let null_checks = std.text.join(["${quote_ident(c)} IS NULL" for c in conflict_cols], " OR ")
+
+    let offset: u64 = 0
+    while offset < rows.len() {
+        let rem = rows.len() - offset
+        let count = if rem < chunk_size { rem } else { chunk_size }
+
+        let _ = ctx.execute_sql("DELETE FROM ${qstage}")?
+        {
+            let app = ctx.connection().create_appender_ext(.Some("temp"), .Some("main"), stage_name) catch { e => fail ProviderError.from_driver(e) }
+            let app_ok = false
+            defer {
+                if app_ok {
+                    app.close() catch { e => fail ProviderError.from_driver(e) }
+                } else {
+                    app.abort()
+                }
+            }
+            for bi in 0..count {
+                app.begin_row() catch { e => fail ProviderError.from_driver(e) }
+                app.append_i64((offset + bi).to_i64()) catch { e => fail ProviderError.from_driver(e) }
+                write_row(rows[offset + bi], mut app)?
+                app.end_row() catch { e => fail ProviderError.from_driver(e) }
+            }
+            app_ok = true
+        }
+
+        // Reject NULL conflict keys fail-closed
+        let null_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qstage} WHERE ${null_checks}", [])?
+        if null_rows[0][0] is .Int64(null_cnt) && null_cnt > 0 {
+            fail ProviderError.new(.ModelValidation, "Upsert batch contains $null_cnt row(s) with NULL conflict key")
+        }
+
+        let col_list = std.text.join([quote_ident(c.name) for c in staged_cols], ", ")
+        let conflict_list = std.text.join([quote_ident(c) for c in conflict_cols], ", ")
+        let dedup_order = if update_cols.is_empty() { "ASC" } else { "DESC" }
+        let src_select = if needs_dedup {
+            "SELECT ${col_list} FROM ${qstage} QUALIFY ROW_NUMBER() OVER (PARTITION BY ${conflict_list} ORDER BY ${ord_col} ${dedup_order}) = 1"
+        } else {
+            "SELECT ${col_list} FROM ${qstage}"
+        }
+
+        if use_merge {
+            let join_cond = std.text.join(["\"__t\".${quote_ident(c)} = \"__s\".${quote_ident(c)}" for c in conflict_cols], " AND ")
+            let guard_sql = "SELECT COUNT(*)::BIGINT FROM (SELECT 1 FROM (${src_select}) AS \"__s\" INNER JOIN ${qtbl} AS \"__t\" ON ${join_cond} GROUP BY ${std.text.join(["\"__s\".${quote_ident(c)}" for c in conflict_cols], ", ")} HAVING COUNT(*) > 1) AS \"__dup\""
+            let guard_rows = execute_prepared_rows(ctx.connection(), guard_sql, [])?
+            if guard_rows[0][0] is .Int64(dups) && dups > 0 {
+                fail ProviderError.new(.ConcurrencyConflict, "Upsert MERGE aborted: $dups staged conflict key(s) matched multiple existing target rows")
+            }
+
+            let merge_sql = if update_cols.is_empty() {
+                "MERGE INTO ${qtbl} AS \"__t\" USING (${src_select}) AS \"__s\" ON ${join_cond} WHEN NOT MATCHED THEN INSERT (${col_list}) VALUES (${std.text.join(["\"__s\".${quote_ident(c.name)}" for c in staged_cols], ", ")})"
+            } else {
+                let sets = std.text.join(["${quote_ident(c)} = \"__s\".${quote_ident(c)}" for c in update_cols], ", ")
+                "MERGE INTO ${qtbl} AS \"__t\" USING (${src_select}) AS \"__s\" ON ${join_cond} WHEN MATCHED THEN UPDATE SET ${sets} WHEN NOT MATCHED THEN INSERT (${col_list}) VALUES (${std.text.join(["\"__s\".${quote_ident(c.name)}" for c in staged_cols], ", ")})"
+            }
+            let _ = ctx.execute_sql(merge_sql)?
+        } else {
+            let conflict_action = if update_cols.is_empty() {
+                "DO NOTHING"
+            } else {
+                let sets = std.text.join(["${quote_ident(c)} = EXCLUDED.${quote_ident(c)}" for c in update_cols], ", ")
+                "DO UPDATE SET ${sets}"
+            }
+            let upsert_sql = "INSERT INTO ${qtbl} (${col_list}) ${src_select} ON CONFLICT (${conflict_list}) ${conflict_action}"
+            let _ = ctx.execute_sql(upsert_sql)?
+        }
+
+        offset = offset + count
+    }
+
+    if wrap_tx {
+        let _ = ctx.execute_sql("COMMIT")?
+        committed = true
+    }
+    rows.len()
 }

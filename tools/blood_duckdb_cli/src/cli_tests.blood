@@ -1,0 +1,54 @@
+namespace blood_duckdb_cli
+
+test "CLI parity: inspect, scaffold to file, migrations status/script, and strict flag validation" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_cli_test_")?
+        defer dir.close()?
+
+        let db_path = dir.join("sample.duckdb")?
+        let out_blood = dir.join("generated_models.blood")?
+
+        // Create a real database with schema + applied migration
+        {
+            let ctx = duckdb.provider.DbContext.open(duckdb.provider.ProviderOptions.file(db_path.clone(), false))?
+            defer ctx.close()
+
+            let users = duckdb.provider.EntityMeta.table("users")
+                .with_column(duckdb.provider.ColumnDef.new("id", "BIGINT").as_primary_key().with_auto_increment())
+                .with_column(duckdb.provider.ColumnDef.new("email", "VARCHAR"))
+            let m1 = duckdb.provider.Migration.new("001_create_users", [.CreateTable(users)], [])
+            let _ = ctx.migrate([m1])?
+        }
+
+        // 1. Namespace validator accepts dotted identifiers and rejects injections
+        assert is_valid_namespace("app.models")
+        assert is_valid_namespace("my_pkg.v2.entities")
+        assert !is_valid_namespace("")
+        assert !is_valid_namespace("1bad.ns")
+        assert !is_valid_namespace("app; DROP TABLE")
+
+        // 2. inspect succeeds on existing file (READ_ONLY) and rejects unknown flags
+        assert run_inspect(["inspect", db_path.clone()]) == 0u8
+        assert run_inspect(["inspect", "--bad-flag"]) == 1u8
+        assert run_inspect(["inspect", db_path.clone(), "--unknown"]) == 1u8
+
+        // 3. scaffold writes valid Blood module to disk and rejects invalid namespaces
+        assert run_scaffold(["scaffold", db_path.clone(), "--namespace", "demo.schema", "--output", out_blood.clone()]) == 0u8
+        assert std.sys.Fs.exists(out_blood)?
+        let generated = std.sys.Fs.read_text(out_blood)?
+        assert generated.contains("namespace demo.schema")
+        assert generated.contains("struct Users")
+        assert generated.contains("email")
+
+        assert run_scaffold(["scaffold", db_path.clone(), "--namespace", "bad;ns"]) == 1u8
+        assert run_scaffold(["scaffold", db_path.clone(), "--unknown"]) == 1u8
+
+        // 4. migrations status & migrations script (1.5/2.0, native/ducklake, --idempotent rejected)
+        assert run_migrations(["migrations", "status", db_path.clone()]) == 0u8
+        assert run_migrations(["migrations", "script", "--profile", "native", "--version", "1.5"]) == 0u8
+        assert run_migrations(["migrations", "script", "--profile", "ducklake", "--version", "2.0"]) == 0u8
+        assert run_migrations(["migrations", "script", "--idempotent"]) == 1u8
+        assert run_migrations(["migrations", "script", "--profile", "bogus"]) == 1u8
+        assert run_migrations(["migrations", "script", "--version", "9.9"]) == 1u8
+    }
+}
