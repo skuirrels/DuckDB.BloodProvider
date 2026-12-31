@@ -1,0 +1,753 @@
+namespace duckdb.provider
+
+// Migrations Engine replicating DuckDB.EFCoreProvider/Migrations/:
+// - History table (`__blood_migrations_history`, keyless on DuckLake)
+// - Distributed/process lock (`__blood_migrations_lock`, KeyedInsert on Native vs ConditionalUpdate on DuckLake)
+//   with configurable timeout (default 5 min) + explicit stale-lock recovery guidance
+// - Capability-gated DDL for DuckDB 1.5 vs 2.0 (ADD COLUMN constraints, ADD UNIQUE, setval)
+// - Opt-in atomic table rebuilds (`enable_migration_table_rebuilds`) with mixed-change & inbound-FK guards
+// - Plain SQL script generation (explicitly rejecting `--idempotent`)
+
+pub const MIGRATIONS_HISTORY_TABLE: str = "__blood_migrations_history"
+pub const MIGRATIONS_LOCK_TABLE: str = "__blood_migrations_lock"
+pub const MIGRATIONS_PRODUCT_VERSION: str = "duckdb-blood-provider-0.1.0"
+
+@derive(Eq, Show)
+pub enum MigrationOp {
+    CreateSchema(str),
+    DropSchema { name: str, cascade: bool },
+    CreateTable(EntityMeta),
+    DropTable { schema: Option<str>, name: str },
+    RenameTable { schema: Option<str>, old_name: str, new_name: str },
+    TransferTableSchema { old_schema: Option<str>, table: str, new_schema: str },
+    AddColumn { schema: Option<str>, table: str, column: ColumnDef },
+    DropColumn { schema: Option<str>, table: str, column: str },
+    RenameColumn { schema: Option<str>, table: str, old_name: str, new_name: str },
+    AlterColumnType { schema: Option<str>, table: str, column: str, new_store_type: str },
+    AlterColumnNullability { schema: Option<str>, table: str, column: str, nullable: bool },
+    AlterColumnDefault { schema: Option<str>, table: str, column: str, default_sql: Option<str> },
+    CreateIndex { schema: Option<str>, table: str, index: IndexDef },
+    DropIndex { schema: Option<str>, name: str },
+    CreateSequence { name: str, start: i64, increment: i64 },
+    DropSequence(str),
+    RestartSequence { name: str, restart_with: i64 },
+    AddUniqueConstraint { schema: Option<str>, table: str, name: str, columns: Vec<str> },
+    AddPrimaryKey { schema: Option<str>, table: str, columns: Vec<str> },
+    DropPrimaryKey { schema: Option<str>, table: str },
+    AddForeignKey { schema: Option<str>, table: str, fk: ForeignKeyDef },
+    DropForeignKey { schema: Option<str>, table: str, name: str },
+    RebuildTable {
+        target: EntityMeta
+        copy_columns: Vec<str>
+        has_column_changes: bool
+        has_constraint_changes: bool
+    },
+    RawSql(str),
+}
+
+@derive(Eq, Show)
+pub struct Migration {
+    pub id: str
+    pub up: Vec<MigrationOp>
+    pub down: Vec<MigrationOp>
+}
+
+pub fn Migration.new(move id: str, move up: Vec<MigrationOp>, move down: Vec<MigrationOp>) -> Migration {
+    Migration { id, up, down }
+}
+
+@derive(Eq, Show)
+pub struct MigrationScriptOptions {
+    pub from_migration: Option<str>
+    pub to_migration: Option<str>
+    pub idempotent: bool
+}
+
+pub fn MigrationScriptOptions.all() -> MigrationScriptOptions {
+    MigrationScriptOptions {
+        from_migration: .None
+        to_migration: .None
+        idempotent: false
+    }
+}
+
+pub fn MigrationScriptOptions.with_range(move from_id: Option<str>, move to_id: Option<str>) -> MigrationScriptOptions {
+    MigrationScriptOptions {
+        from_migration: move from_id
+        to_migration: move to_id
+        idempotent: false
+    }
+}
+
+pub fn MigrationScriptOptions.with_idempotent(move o: MigrationScriptOptions) -> MigrationScriptOptions {
+    MigrationScriptOptions { idempotent: true, ..o }
+}
+
+@derive(Eq, Show)
+pub struct MigrationReport {
+    pub applied: Vec<str>
+    pub reverted: Vec<str>
+    pub statements_executed: u64
+}
+
+// --- Linear Migration Lock Guard ---
+
+pub linear struct MigrationLockGuard {
+    priv owner: str
+    priv strategy: MigrationLockStrategy
+}
+
+pub fn MigrationLockGuard.owner(g: MigrationLockGuard) -> str {
+    g.owner.clone()
+}
+
+pub fn DbContext.acquire_migration_lock(
+    ctx: DbContext,
+) -> MigrationLockGuard needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let caps = ctx.capabilities()
+    if !caps.supports_migrations {
+        fail ProviderError.new(.UnsupportedOperation, "Migrations are not supported on profile ${caps.profile}")
+    }
+    let timeout_ms = ctx.options().migration_lock_timeout_ms
+    let owner = "blood-migrator-${std.sync.next_unique_id()}"
+    let qtbl = quote_ident(MIGRATIONS_LOCK_TABLE)
+
+    match caps.migration_lock_strategy {
+        .KeyedInsert => {
+            let _ = ctx.execute_sql(
+                "CREATE TABLE IF NOT EXISTS ${qtbl} (\"id\" INTEGER PRIMARY KEY, \"owner\" VARCHAR NOT NULL, \"acquired_at\" TIMESTAMP NOT NULL)",
+            )?
+            let deadline_ns = std.perf.now_ns() + (timeout_ms * 1000000u64)
+            loop {
+                let ins = try ctx.execute_sql(
+                    "INSERT INTO ${qtbl} (\"id\", \"owner\", \"acquired_at\") VALUES (1, ${quote_sql_str(owner)}, CURRENT_TIMESTAMP)",
+                )
+                match ins {
+                    .Ok(_) => return MigrationLockGuard { owner: move owner, strategy: .KeyedInsert },
+                    .Err(_) => {
+                        if std.perf.now_ns() >= deadline_ns {
+                            fail ProviderError.new(
+                                .MigrationLockTimeout,
+                                "Timed out after ${timeout_ms}ms waiting for migration lock '${MIGRATIONS_LOCK_TABLE}'. If a previous process crashed, clear the stale lock with: DELETE FROM ${qtbl} WHERE \"id\" = 1;",
+                            )
+                        }
+                        migration_wait_ms(15)
+                    },
+                }
+            }
+        },
+        .ConditionalUpdate => {
+            let _ = ctx.execute_sql(
+                "CREATE TABLE IF NOT EXISTS ${qtbl} (\"id\" INTEGER, \"owner\" VARCHAR, \"acquired_at\" TIMESTAMP)",
+            )?
+            let cnt_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qtbl} WHERE \"id\" = 1", [])?
+            if cnt_rows[0][0] is .Int64(0) {
+                let _ = ctx.execute_sql(
+                    "INSERT INTO ${qtbl} (\"id\", \"owner\", \"acquired_at\") VALUES (1, '', TIMESTAMP '1970-01-01 00:00:00')",
+                )?
+            }
+            let deadline_ns = std.perf.now_ns() + (timeout_ms * 1000000u64)
+            loop {
+                let upd = try ctx.execute_sql(
+                    "UPDATE ${qtbl} SET \"owner\" = ${quote_sql_str(owner)}, \"acquired_at\" = CURRENT_TIMESTAMP WHERE \"id\" = 1 AND \"owner\" = ''",
+                )
+                match upd {
+                    .Ok(changed) if changed >= 1 => {
+                        return MigrationLockGuard { owner: move owner, strategy: .ConditionalUpdate }
+                    },
+                    _ => {
+                        if std.perf.now_ns() >= deadline_ns {
+                            fail ProviderError.new(
+                                .MigrationLockTimeout,
+                                "Timed out after ${timeout_ms}ms waiting for DuckLake migration lock '${MIGRATIONS_LOCK_TABLE}'. If a previous process crashed, clear the stale lock with: UPDATE ${qtbl} SET \"owner\" = '' WHERE \"id\" = 1;",
+                            )
+                        }
+                        migration_wait_ms(15)
+                    },
+                }
+            }
+        },
+    }
+}
+
+pub fn MigrationLockGuard.release(
+    move guard: MigrationLockGuard,
+    ctx: DbContext,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    let MigrationLockGuard { owner, strategy } = move guard
+    let qtbl = quote_ident(MIGRATIONS_LOCK_TABLE)
+    let sql = match strategy {
+        .KeyedInsert => "DELETE FROM ${qtbl} WHERE \"id\" = 1 AND \"owner\" = ${quote_sql_str(owner)}",
+        .ConditionalUpdate => "UPDATE ${qtbl} SET \"owner\" = '' WHERE \"id\" = 1 AND \"owner\" = ${quote_sql_str(owner)}",
+    }
+    match try ctx.execute_sql(sql) {
+        .Ok(_) => (),
+        .Err(err) => {
+            let _ = err.kind
+        },
+    }
+}
+
+priv fn migration_wait_ms(ms: u64) {
+    let target = std.perf.now_ns() + (ms * 1000000u64)
+    while std.perf.now_ns() < target {}
+}
+
+// --- History Table Helpers ---
+
+pub fn ensure_migrations_history_sql(caps: EngineCapabilities) -> str {
+    let qtbl = quote_ident(MIGRATIONS_HISTORY_TABLE)
+    if caps.supports_schema_constraints {
+        "CREATE TABLE IF NOT EXISTS ${qtbl} (\"migration_id\" VARCHAR PRIMARY KEY, \"product_version\" VARCHAR NOT NULL, \"applied_at\" TIMESTAMP NOT NULL)"
+    } else {
+        // DuckLake: keyless history table
+        "CREATE TABLE IF NOT EXISTS ${qtbl} (\"migration_id\" VARCHAR, \"product_version\" VARCHAR, \"applied_at\" TIMESTAMP)"
+    }
+}
+
+pub fn DbContext.ensure_migrations_history_table(
+    ctx: DbContext,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let _ = ctx.execute_sql(ensure_migrations_history_sql(ctx.capabilities()))?
+}
+
+pub fn DbContext.applied_migrations(
+    ctx: DbContext,
+) -> Vec<str> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let qtbl = quote_ident(MIGRATIONS_HISTORY_TABLE)
+    let exists_rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT COUNT(*)::BIGINT FROM duckdb_tables() WHERE table_name = ?",
+        [.Varchar(MIGRATIONS_HISTORY_TABLE)],
+    )?
+    if exists_rows[0][0] is .Int64(0) {
+        return []
+    }
+    let rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT \"migration_id\" FROM ${qtbl} ORDER BY \"migration_id\" ASC",
+        [],
+    )?
+    let out: Vec<str> = []
+    for r in rows {
+        if r[0] is .Varchar(mid) {
+            out.push(mid.clone())
+        }
+    }
+    out
+}
+
+pub fn DbContext.pending_migrations(
+    ctx: DbContext,
+    migrations: [Migration],
+) -> Vec<str> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let applied = ctx.applied_migrations()?
+    let applied_set = Set.new<str>()
+    for id in applied {
+        let _ = applied_set.insert(id.clone())
+    }
+    let pending: Vec<str> = []
+    for m in migrations {
+        if !applied_set.contains(m.id) {
+            pending.push(m.id.clone())
+        }
+    }
+    pending
+}
+
+// --- Capability-Gated Migration SQL Generator ---
+
+pub fn generate_migration_op_sql(
+    op: MigrationOp,
+    caps: EngineCapabilities,
+    opts: ProviderOptions,
+    models: ModelRegistry,
+) -> Vec<str> fails { ProviderError } {
+    match op {
+        .CreateSchema(name) => ["CREATE SCHEMA IF NOT EXISTS ${quote_ident(name)}"],
+        .DropSchema { name, cascade } => {
+            let suffix = if cascade { " CASCADE" } else { "" }
+            ["DROP SCHEMA IF EXISTS ${quote_ident(name)}${suffix}"]
+        },
+        .CreateTable(ent) => generate_create_table_sql(ent, caps)?,
+        .DropTable { schema, name } => {
+            ["DROP TABLE IF EXISTS ${qualified_table_name(schema, name)}"]
+        },
+        .RenameTable { schema, old_name, new_name } => {
+            ["ALTER TABLE ${qualified_table_name(schema, old_name)} RENAME TO ${quote_ident(new_name)}"]
+        },
+        .TransferTableSchema { old_schema, table, new_schema } => {
+            if !caps.supports_table_schema_transfer {
+                fail ProviderError.new(.UnsupportedOperation, "Transferring table schema is not supported on profile ${caps.profile}")
+            }
+            let src = qualified_table_name(old_schema, table)
+            let dst = qualified_table_name(.Some(new_schema.clone()), table)
+            [
+                "CREATE SCHEMA IF NOT EXISTS ${quote_ident(new_schema)}",
+                "CREATE TABLE ${dst} AS SELECT * FROM ${src}",
+                "DROP TABLE ${src}",
+            ]
+        },
+        .AddColumn { schema, table, column } => {
+            let qtbl = qualified_table_name(schema, table)
+            let has_inline_constraint = (!column.nullable && caps.supports_schema_constraints)
+                || column.is_primary_key
+            if has_inline_constraint && !caps.supports_add_column_constraints {
+                fail ProviderError.new(
+                    .UnsupportedOperation,
+                    "ADD COLUMN with inline constraints on '${table}.${column.name}' requires DuckDB 2.0+ or an explicit table rebuild (enable_migration_table_rebuilds)",
+                )
+            }
+            let def = std.bytes.Bytes.with_capacity(64)
+            def.push_str("ALTER TABLE ")
+            def.push_str(qtbl)
+            def.push_str(" ADD COLUMN ")
+            def.push_str(quote_ident(column.name))
+            def.push_str(" ")
+            def.push_str(column.store_type)
+            if !column.nullable && caps.supports_schema_constraints && caps.supports_add_column_constraints {
+                def.push_str(" NOT NULL")
+            }
+            if column.default_sql is .Some(dsql) && caps.supports_sql_default_expressions {
+                def.push_str(" DEFAULT ")
+                def.push_str(dsql)
+            }
+            [bytes_to_sql(def)?]
+        },
+        .DropColumn { schema, table, column } => {
+            ["ALTER TABLE ${qualified_table_name(schema, table)} DROP COLUMN ${quote_ident(column)}"]
+        },
+        .RenameColumn { schema, table, old_name, new_name } => {
+            ["ALTER TABLE ${qualified_table_name(schema, table)} RENAME COLUMN ${quote_ident(old_name)} TO ${quote_ident(new_name)}"]
+        },
+        .AlterColumnType { schema, table, column, new_store_type } => {
+            if !caps.supports_column_type_conversions {
+                fail ProviderError.new(
+                    .UnsupportedOperation,
+                    "In-place column type conversion for '${table}.${column}' is not supported on ${caps.profile}",
+                )
+            }
+            ["ALTER TABLE ${qualified_table_name(schema, table)} ALTER COLUMN ${quote_ident(column)} SET DATA TYPE ${new_store_type}"]
+        },
+        .AlterColumnNullability { schema, table, column, nullable } => {
+            if !caps.supports_schema_constraints {
+                return []
+            }
+            let qtbl = qualified_table_name(schema, table)
+            let qcol = quote_ident(column)
+            if nullable {
+                ["ALTER TABLE ${qtbl} ALTER COLUMN ${qcol} DROP NOT NULL"]
+            } else {
+                ["ALTER TABLE ${qtbl} ALTER COLUMN ${qcol} SET NOT NULL"]
+            }
+        },
+        .AlterColumnDefault { schema, table, column, default_sql } => {
+            if !caps.supports_sql_default_expressions {
+                fail ProviderError.new(
+                    .UnsupportedOperation,
+                    "SQL DEFAULT expressions are not supported on ${caps.profile}",
+                )
+            }
+            let qtbl = qualified_table_name(schema, table)
+            let qcol = quote_ident(column)
+            match default_sql {
+                .Some(expr) => ["ALTER TABLE ${qtbl} ALTER COLUMN ${qcol} SET DEFAULT ${expr}"],
+                .None => ["ALTER TABLE ${qtbl} ALTER COLUMN ${qcol} DROP DEFAULT"],
+            }
+        },
+        .CreateIndex { schema, table, index } => {
+            if !caps.supports_indexes {
+                return []
+            }
+            let unique_kw = if index.is_unique { "UNIQUE " } else { "" }
+            let cols = std.text.join([quote_ident(c) for c in index.columns], ", ")
+            ["CREATE ${unique_kw}INDEX IF NOT EXISTS ${quote_ident(index.name)} ON ${qualified_table_name(schema, table)} (${cols})"]
+        },
+        .DropIndex { schema, name } => {
+            if !caps.supports_indexes {
+                return []
+            }
+            ["DROP INDEX IF EXISTS ${qualified_table_name(schema, name)}"]
+        },
+        .CreateSequence { name, start, increment } => {
+            if !caps.supports_sequences {
+                fail ProviderError.new(.UnsupportedOperation, "Sequences are not supported on ${caps.profile}")
+            }
+            ["CREATE SEQUENCE IF NOT EXISTS ${quote_ident(name)} START ${start} INCREMENT ${increment}"]
+        },
+        .DropSequence(name) => {
+            if !caps.supports_sequences {
+                return []
+            }
+            ["DROP SEQUENCE IF EXISTS ${quote_ident(name)}"]
+        },
+        .RestartSequence { name, restart_with } => {
+            if !caps.supports_sequences {
+                fail ProviderError.new(.UnsupportedOperation, "Sequences are not supported on ${caps.profile}")
+            }
+            if !caps.supports_sequence_set_value {
+                fail ProviderError.new(
+                    .UnsupportedOperation,
+                    "Restarting sequence '${name}' via setval(..., false) requires DuckDB 2.0+",
+                )
+            }
+            ["SELECT setval(${quote_sql_str(name)}, ${restart_with}, false)"]
+        },
+        .AddUniqueConstraint { schema, table, name, columns } => {
+            if !caps.supports_schema_constraints {
+                return []
+            }
+            if !caps.supports_add_unique_constraint {
+                fail ProviderError.new(
+                    .UnsupportedOperation,
+                    "Adding UNIQUE constraint '${name}' in place on '${table}' requires DuckDB 2.0+ or an explicit table rebuild",
+                )
+            }
+            let cols = std.text.join([quote_ident(c) for c in columns], ", ")
+            ["ALTER TABLE ${qualified_table_name(schema, table)} ADD CONSTRAINT ${quote_ident(name)} UNIQUE (${cols})"]
+        },
+        .AddPrimaryKey { table, .. } => {
+            fail ProviderError.new(
+                .UnsupportedOperation,
+                "DuckDB does not support ALTER TABLE ADD PRIMARY KEY on '${table}'; use RebuildTable with enable_migration_table_rebuilds()",
+            )
+        },
+        .DropPrimaryKey { table, .. } => {
+            fail ProviderError.new(
+                .UnsupportedOperation,
+                "DuckDB does not support ALTER TABLE DROP PRIMARY KEY on '${table}'; use RebuildTable with enable_migration_table_rebuilds()",
+            )
+        },
+        .AddForeignKey { table, .. } => {
+            fail ProviderError.new(
+                .UnsupportedOperation,
+                "DuckDB does not support ALTER TABLE ADD FOREIGN KEY on '${table}'; use RebuildTable with enable_migration_table_rebuilds()",
+            )
+        },
+        .DropForeignKey { table, .. } => {
+            fail ProviderError.new(
+                .UnsupportedOperation,
+                "DuckDB does not support ALTER TABLE DROP FOREIGN KEY on '${table}'; use RebuildTable with enable_migration_table_rebuilds()",
+            )
+        },
+        .RebuildTable { target, copy_columns, has_column_changes, has_constraint_changes } => {
+            generate_rebuild_table_sql(target, copy_columns, has_column_changes, has_constraint_changes, caps, opts, models)?
+        },
+        .RawSql(sql) => [sql.clone()],
+    }
+}
+
+priv fn generate_rebuild_table_sql(
+    target: EntityMeta,
+    copy_columns: Vec<str>,
+    has_column_changes: bool,
+    has_constraint_changes: bool,
+    caps: EngineCapabilities,
+    opts: ProviderOptions,
+    models: ModelRegistry,
+) -> Vec<str> fails { ProviderError } {
+    if !opts.enable_migration_table_rebuilds {
+        fail ProviderError.new(
+            .UnsupportedOperation,
+            "Table rebuild for '${target.name}' is disabled by default; opt in with ProviderOptions.with_migration_table_rebuilds()",
+        )
+    }
+    if has_column_changes && has_constraint_changes {
+        fail ProviderError.new(
+            .UnsupportedOperation,
+            "RebuildTable on '${target.name}' cannot combine column changes and constraint changes in one rebuild; split into separate migrations",
+        )
+    }
+    let (schema, table) = match target.source {
+        .Physical { schema, table } => (schema.clone(), table.clone()),
+        _ => fail ProviderError.new(.UnsupportedOperation, "RebuildTable requires a physical table entity"),
+    }
+
+    // Reject rebuilding any table that is referenced by an inbound foreign key in the model
+    let referenced = build_referenced_table_set(models)
+    if referenced.contains(table) {
+        fail ProviderError.new(
+            .UnsupportedOperation,
+            "Cannot rebuild table '${table}' because it is referenced by an inbound foreign key",
+        )
+    }
+
+    let backup_name = "__blood_rebuild_bak_${table}"
+    let qsrc = qualified_table_name(schema, table)
+    let qbak = qualified_table_name(schema, backup_name)
+
+    let stmts: Vec<str> = []
+    // 1. Rename existing table to backup
+    stmts.push("ALTER TABLE ${qsrc} RENAME TO ${quote_ident(backup_name)}")
+
+    // 2. Recreate target table (sequences + CREATE TABLE + indexes)
+    let create_stmts = generate_create_table_sql(target, caps)?
+    // Emit table & sequence DDL before copying data, indexes after copying data
+    let index_stmts: Vec<str> = []
+    for s in create_stmts {
+        if s.starts_with("CREATE INDEX") || s.starts_with("CREATE UNIQUE INDEX") {
+            index_stmts.push(s.clone())
+        } else {
+            stmts.push(s.clone())
+        }
+    }
+
+    // 3. Copy compatible non-computed columns from backup into recreated table
+    let copy_cols: Vec<str> = []
+    if copy_columns.is_empty() {
+        for c in target.columns {
+            if !(c.value_gen is .Computed) {
+                copy_cols.push(c.name.clone())
+            }
+        }
+    } else {
+        for c in copy_columns {
+            copy_cols.push(c.clone())
+        }
+    }
+    if !copy_cols.is_empty() {
+        let joined = std.text.join([quote_ident(c) for c in copy_cols], ", ")
+        stmts.push("INSERT INTO ${qsrc} (${joined}) SELECT ${joined} FROM ${qbak}")
+    }
+
+    // 4. Drop backup table
+    stmts.push("DROP TABLE ${qbak}")
+
+    // 5. Recreate indexes
+    for isql in index_stmts {
+        stmts.push(isql.clone())
+    }
+
+    stmts
+}
+
+// --- Migration Execution (Upgrade & Downgrade) ---
+
+pub fn DbContext.migrate(
+    ctx: DbContext,
+    migrations: [Migration],
+) -> MigrationReport needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    ctx.migrate_to(migrations, .None)?
+}
+
+pub fn DbContext.migrate_to(
+    ctx: DbContext,
+    migrations: [Migration],
+    target_id: Option<str>,
+) -> MigrationReport needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let caps = ctx.capabilities()
+    if !caps.supports_migrations {
+        fail ProviderError.new(.UnsupportedOperation, "Migrations are not supported on profile ${caps.profile}")
+    }
+
+    let lock = ctx.acquire_migration_lock()?
+    defer lock.release(ctx)
+
+    ctx.ensure_migrations_history_table()?
+    let applied_list = ctx.applied_migrations()?
+    let applied_set = Set.new<str>()
+    for a in applied_list {
+        let _ = applied_set.insert(a.clone())
+    }
+
+    let report = MigrationReport { applied: [], reverted: [], statements_executed: 0 }
+    let qhist = quote_ident(MIGRATIONS_HISTORY_TABLE)
+
+    // Determine target position in migrations slice
+    let target_idx: i64 = match target_id {
+        .None => migrations.len().to_i64() - 1,
+        .Some(tid) if tid == "0" || tid.is_empty() => -1,
+        .Some(tid) => {
+            let found: i64 = -2
+            for i in 0..migrations.len() {
+                if migrations[i].id == tid {
+                    found = i.to_i64()
+                    break
+                }
+            }
+            if found == -2 {
+                fail ProviderError.new(.InvalidOption, "Target migration '${tid}' was not found")
+            }
+            found
+        },
+    }
+
+    // Apply pending migrations up to target_idx
+    if target_idx >= 0 {
+        for i in 0..(target_idx.to_u64() + 1) {
+            let m = migrations[i]
+            if applied_set.contains(m.id) {
+                continue
+            }
+            let stmts = compile_ops_for_context(ctx, m.up.view_of())?
+            let executed = run_migration_in_tx(
+                ctx,
+                stmts.view_of(),
+                "INSERT INTO ${qhist} (\"migration_id\", \"product_version\", \"applied_at\") VALUES (${quote_sql_str(m.id)}, ${quote_sql_str(MIGRATIONS_PRODUCT_VERSION)}, CURRENT_TIMESTAMP)",
+            )?
+            report.applied.push(m.id.clone())
+            report.statements_executed = report.statements_executed + executed
+        }
+    }
+
+    // Revert applied migrations after target_idx in reverse order
+    let rev_start = migrations.len().to_i64() - 1
+    let idx = rev_start
+    while idx > target_idx {
+        let m = migrations[idx.to_u64()]
+        if applied_set.contains(m.id) {
+            let stmts = compile_ops_for_context(ctx, m.down.view_of())?
+            let executed = run_migration_in_tx(
+                ctx,
+                stmts.view_of(),
+                "DELETE FROM ${qhist} WHERE \"migration_id\" = ${quote_sql_str(m.id)}",
+            )?
+            report.reverted.push(m.id.clone())
+            report.statements_executed = report.statements_executed + executed
+        }
+        idx = idx - 1
+    }
+
+    report
+}
+
+priv fn compile_ops_for_context(
+    ctx: DbContext,
+    ops: [MigrationOp],
+) -> Vec<str> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let all: Vec<str> = []
+    for op in ops {
+        // Live DB check for RebuildTable inbound FK safety in addition to ModelRegistry check
+        if op is .RebuildTable { target, .. } {
+            if target.source is .Physical { table, .. } {
+                let fk_rows = execute_prepared_rows(
+                    ctx.connection(),
+                    "SELECT COUNT(*)::BIGINT FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY' AND constraint_text LIKE ?",
+                    [.Varchar("%REFERENCES ${table}(%")],
+                )?
+                if fk_rows[0][0] is .Int64(n) && n > 0 {
+                    fail ProviderError.new(
+                        .UnsupportedOperation,
+                        "Cannot rebuild table '${table}' because live database constraints reference it via foreign key",
+                    )
+                }
+            }
+        }
+        let stmts = generate_migration_op_sql(op, ctx.capabilities(), ctx.options(), ctx.models())?
+        for s in move stmts {
+            all.push(move s)
+        }
+    }
+    all
+}
+
+priv fn run_migration_in_tx(
+    ctx: DbContext,
+    stmts: [str],
+    history_sql: str,
+) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    let res = try {
+        let count: u64 = 0
+        for s in stmts {
+            let _ = ctx.execute_sql(s)?
+            count = count + 1
+        }
+        let _ = ctx.execute_sql(history_sql)?
+        count + 1
+    }
+    match res {
+        .Ok(n) => {
+            let _ = ctx.execute_sql("COMMIT") catch { e => {
+                rollback_best_effort(ctx)
+                fail e
+            } }
+            n
+        },
+        .Err(err) => {
+            rollback_best_effort(ctx)
+            fail err
+        },
+    }
+}
+
+// --- Plain SQL Script Generation (explicitly rejects --idempotent) ---
+
+pub fn generate_migration_script(
+    migrations: [Migration],
+    caps: EngineCapabilities,
+    opts: ProviderOptions,
+    models: ModelRegistry,
+    script_opts: MigrationScriptOptions,
+) -> str fails { ProviderError } {
+    if script_opts.idempotent {
+        fail ProviderError.new(
+            .UnsupportedOperation,
+            "Idempotent migration SQL scripts (--idempotent) are not supported on DuckDB because DuckDB does not provide procedural IF blocks; use plain migration scripts or apply migrations via DbContext.migrate()",
+        )
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(512)
+    buf.push_str("-- Generated by DuckDB.BloodProvider (${MIGRATIONS_PRODUCT_VERSION})\n")
+    buf.push_str(ensure_migrations_history_sql(caps))
+    buf.push_str(";\n\n")
+
+    let start_idx: u64 = match script_opts.from_migration {
+        .None => 0,
+        .Some(fid) if fid == "0" || fid.is_empty() => 0,
+        .Some(fid) => {
+            let found: Option<u64> = .None
+            for i in 0..migrations.len() {
+                if migrations[i].id == fid {
+                    found = .Some(i + 1)
+                    break
+                }
+            }
+            match found {
+                .Some(idx) => idx,
+                .None => fail ProviderError.new(.InvalidOption, "from_migration '${fid}' not found"),
+            }
+        },
+    }
+
+    let end_excl: u64 = match script_opts.to_migration {
+        .None => migrations.len(),
+        .Some(tid) => {
+            let found: Option<u64> = .None
+            for i in 0..migrations.len() {
+                if migrations[i].id == tid {
+                    found = .Some(i + 1)
+                    break
+                }
+            }
+            match found {
+                .Some(idx) => idx,
+                .None => fail ProviderError.new(.InvalidOption, "to_migration '${tid}' not found"),
+            }
+        },
+    }
+
+    let qhist = quote_ident(MIGRATIONS_HISTORY_TABLE)
+    for i in start_idx..end_excl {
+        let m = migrations[i]
+        buf.push_str("-- Migration: ")
+        buf.push_str(m.id)
+        buf.push_str("\nBEGIN TRANSACTION;\n")
+        for op in m.up {
+            let stmts = generate_migration_op_sql(op, caps, opts, models)?
+            for s in stmts {
+                buf.push_str(s)
+                buf.push_str(";\n")
+            }
+        }
+        buf.push_str("INSERT INTO ")
+        buf.push_str(qhist)
+        buf.push_str(" (\"migration_id\", \"product_version\", \"applied_at\") VALUES (")
+        buf.push_str(quote_sql_str(m.id))
+        buf.push_str(", ")
+        buf.push_str(quote_sql_str(MIGRATIONS_PRODUCT_VERSION))
+        buf.push_str(", CURRENT_TIMESTAMP);\nCOMMIT;\n\n")
+    }
+
+    bytes_to_sql(buf)?
+}

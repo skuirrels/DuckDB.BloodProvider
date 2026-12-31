@@ -1,0 +1,199 @@
+namespace duckdb.spatial
+
+test "OGC Geometry WKT/EWKT and ISO/EWKB codecs round-trip all 7 geometry types and dimensions" {
+    // 1. Point 2D, Z, ZM, EMPTY, and EWKT SRID
+    let p2 = Geometry.Point(Coord.xy(10.5, -20.25))
+    assert parse_wkt(p2.to_wkt())?.equals(p2)
+    assert parse_wkb(p2.to_wkb().view_of())?.equals(p2)
+
+    let pz = Geometry.Point(Coord.xyz(1.0, 2.0, 3.5))
+    assert parse_wkt(pz.to_wkt())?.equals(pz)
+    assert parse_wkb(pz.to_wkb().view_of())?.equals(pz)
+
+    let pzm = Geometry.Point(Coord.xyzm(1.0, 2.0, 3.0, 4.0))
+    assert parse_wkt(pzm.to_wkt())?.equals(pzm)
+    assert parse_wkb(pzm.to_wkb().view_of())?.equals(pzm)
+
+    let ewkt = p2.clone().with_srid(4326).to_ewkt()
+    assert ewkt.starts_with("SRID=4326;POINT")
+    let parsed_ewkt = parse_ewkt(ewkt)?
+    assert parsed_ewkt.srid == .Some(4326)
+    assert parsed_ewkt.geom.equals(p2)
+
+    let empty_pt = Geometry.Empty(.Point)
+    assert parse_wkt("POINT EMPTY")?.equals(empty_pt)
+    assert parse_wkb(empty_pt.to_wkb().view_of())?.equals(empty_pt)
+
+    // 2. LineString
+    let line = Geometry.LineString([Coord.xy(0.0, 0.0), Coord.xy(3.0, 4.0), Coord.xy(6.0, 0.0)])
+    assert parse_wkt(line.to_wkt())?.equals(line)
+    assert parse_wkb(line.to_wkb().view_of())?.equals(line)
+
+    // 3. Polygon with interior hole
+    let poly = Geometry.Polygon(
+        PolygonRings.new([
+            Coord.xy(0.0, 0.0),
+            Coord.xy(10.0, 0.0),
+            Coord.xy(10.0, 10.0),
+            Coord.xy(0.0, 10.0),
+            Coord.xy(0.0, 0.0),
+        ]).with_hole([
+            Coord.xy(2.0, 2.0),
+            Coord.xy(4.0, 2.0),
+            Coord.xy(4.0, 4.0),
+            Coord.xy(2.0, 4.0),
+            Coord.xy(2.0, 2.0),
+        ]),
+    )
+    assert parse_wkt(poly.to_wkt())?.equals(poly)
+    assert parse_wkb(poly.to_wkb().view_of())?.equals(poly)
+
+    // 4. MultiPoint, MultiLineString, MultiPolygon, GeometryCollection
+    let mp = Geometry.MultiPoint([Coord.xy(1.0, 2.0), Coord.xy(3.0, 4.0)])
+    assert parse_wkt(mp.to_wkt())?.equals(mp)
+    assert parse_wkb(mp.to_wkb().view_of())?.equals(mp)
+
+    let mls = Geometry.MultiLineString([
+        [Coord.xy(0.0, 0.0), Coord.xy(1.0, 1.0)],
+        [Coord.xy(2.0, 2.0), Coord.xy(3.0, 3.0)],
+    ])
+    assert parse_wkt(mls.to_wkt())?.equals(mls)
+    assert parse_wkb(mls.to_wkb().view_of())?.equals(mls)
+
+    let mpoly = Geometry.MultiPolygon([
+        PolygonRings.new([Coord.xy(0.0, 0.0), Coord.xy(1.0, 0.0), Coord.xy(1.0, 1.0), Coord.xy(0.0, 0.0)]),
+    ])
+    assert parse_wkt(mpoly.to_wkt())?.equals(mpoly)
+    assert parse_wkb(mpoly.to_wkb().view_of())?.equals(mpoly)
+
+    let gc = Geometry.GeometryCollection([p2.clone(), line.clone()])
+    assert parse_wkt(gc.to_wkt())?.equals(gc)
+    assert parse_wkb(gc.to_wkb().view_of())?.equals(gc)
+
+    // 5. Big-endian (XDR = 0) WKB + EWKB SRID decoding
+    let be = std.bytes.Bytes.with_capacity(25)
+    be.push_byte(0u8) // Big-endian
+    be.push_u32_be(0x20000001u32) // Point + SRID flag
+    be.push_u32_be(4326u32)
+    be.push_u64_be(std.f64.to_bits(12.5))
+    be.push_u64_be(std.f64.to_bits(-7.5))
+    let parsed_be = parse_ewkb(be.view_of())?
+    assert parsed_be.srid == .Some(4326)
+    assert parsed_be.geom.equals(.Point(Coord.xy(12.5, -7.5)))
+}
+
+test "DuckDB spatial extension end-to-end: GEOMETRY storage, WKB/WKT round-trip, and ST_* queries" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        let sink = duckdb.provider.DiagnosticsSink.new()
+        defer sink.close()
+
+        provide { duckdb.provider.DbDiagnostics.Capture(sink) } {
+            let places = duckdb.provider.EntityMeta.table("places")
+                .with_column(duckdb.provider.ColumnDef.new("id", "INTEGER").as_primary_key())
+                .with_column(duckdb.provider.ColumnDef.new("name", "VARCHAR"))
+                .with_column(geometry_column("geom"))
+
+            let models = duckdb.provider.ModelRegistry.new()
+            models.register(move places)
+
+            let opts = use_spatial(duckdb.provider.ProviderOptions.in_memory())
+            let ctx = duckdb.provider.DbContext.open_with_models(move opts, move models)?
+            defer ctx.close()
+            let _ = ctx.ensure_created()?
+
+            // Insert a 10x10 square via WKT and a 4x4 square via Blood-encoded WKB bytes
+            let sq1 = Geometry.Polygon(PolygonRings.new([
+                Coord.xy(0.0, 0.0),
+                Coord.xy(10.0, 0.0),
+                Coord.xy(10.0, 10.0),
+                Coord.xy(0.0, 10.0),
+                Coord.xy(0.0, 0.0),
+            ]))
+            let sq2 = Geometry.Polygon(PolygonRings.new([
+                Coord.xy(2.0, 2.0),
+                Coord.xy(6.0, 2.0),
+                Coord.xy(6.0, 6.0),
+                Coord.xy(2.0, 6.0),
+                Coord.xy(2.0, 2.0),
+            ]))
+
+            let _ = ctx.execute_sql(
+                "INSERT INTO \"places\" VALUES (1, 'Outer', ST_GeomFromText(${duckdb.provider.quote_sql_str(sq1.to_wkt())}))",
+            )?
+            let wkb_stmt = ctx.connection().prepare("INSERT INTO \"places\" VALUES (2, 'Inner', ST_GeomFromWKB(?))") catch { e => {
+                fail duckdb.provider.ProviderError.from_driver(e)
+            } }
+            defer wkb_stmt.close()
+            wkb_stmt.bind_value(1, .Blob(sq2.to_wkb())) catch { e => {
+                fail duckdb.provider.ProviderError.from_driver(e)
+            } }
+            let _ = wkb_stmt.execute_non_query() catch { e => {
+                fail duckdb.provider.ProviderError.from_driver(e)
+            } }
+
+            // Query with ST_Area, ST_Contains, ST_Centroid, ST_X/ST_Y, ST_AsText, and ST_AsWKB
+            let probe_pt = Geometry.Point(Coord.xy(3.0, 3.0))
+            let q = duckdb.provider.QueryBuilder.from_table("places")
+                .select([
+                    duckdb.provider.select_expr(duckdb.provider.col("name")),
+                    duckdb.provider.select_as(st_area(duckdb.provider.col("geom")), "area"),
+                    duckdb.provider.select_as(st_x(st_centroid(duckdb.provider.col("geom"))), "cx"),
+                    duckdb.provider.select_as(st_y(st_centroid(duckdb.provider.col("geom"))), "cy"),
+                    select_geom_wkt(duckdb.provider.col("geom"), "wkt"),
+                    select_geom_wkb(duckdb.provider.col("geom"), "wkb"),
+                ])
+                .filter(st_contains(duckdb.provider.col("geom"), geom_from_wkt(probe_pt)))
+                .order_by(duckdb.provider.col("id"), false)
+
+            let rows = ctx.execute_query(q)?.collect_and_close()?
+            assert rows.len() == 2
+
+            // Outer: area = 100.0, centroid = (5.0, 5.0)
+            assert rows[0][0] is .Varchar("Outer")
+            if rows[0][1] is .Double(a0) { assert a0 == 100.0 } else { assert false }
+            if rows[0][2] is .Double(cx0) { assert cx0 == 5.0 } else { assert false }
+            if rows[0][3] is .Double(cy0) { assert cy0 == 5.0 } else { assert false }
+            if rows[0][4] is .Varchar(wkt0) {
+                let parsed0 = parse_wkt(wkt0)?
+                assert parsed0.equals(sq1)
+            } else {
+                assert false
+            }
+            if rows[0][5] is .Blob(wkb0) {
+                let parsed_b0 = parse_wkb(wkb0.view_of())?
+                assert parsed_b0.equals(sq1)
+            } else {
+                assert false
+            }
+
+            // Inner: area = 16.0, centroid = (4.0, 4.0)
+            assert rows[1][0] is .Varchar("Inner")
+            if rows[1][1] is .Double(a1) { assert a1 == 16.0 } else { assert false }
+
+            // Spatial aggregate: ST_Union_Agg area equals Outer (100.0) since Inner is contained in Outer
+            let agg_q = duckdb.provider.QueryBuilder.from_table("places")
+                .select([duckdb.provider.select_as(st_area(st_union_agg(duckdb.provider.col("geom"))), "union_area")])
+            let agg_rows = ctx.execute_query(agg_q)?.collect_and_close()?
+            if agg_rows[0][0] is .Double(ua) { assert ua == 100.0 } else { assert false }
+
+            // ST_Distance between (0,0) and (3,4) == 5.0
+            let dist_q = duckdb.provider.QueryBuilder.from_sql("SELECT 1 AS k")
+                .select([duckdb.provider.select_as(
+                    st_distance(
+                        st_point(duckdb.provider.lit_f64(0.0), duckdb.provider.lit_f64(0.0)),
+                        st_point(duckdb.provider.lit_f64(3.0), duckdb.provider.lit_f64(4.0)),
+                    ),
+                    "d",
+                )])
+            let dist_rows = ctx.execute_query(dist_q)?.collect_and_close()?
+            if dist_rows[0][0] is .Double(d) { assert d == 5.0 } else { assert false }
+        }
+
+        // Verify spatial extension auto-load emitted lifecycle diagnostics
+        let evs = sink.snapshot()
+        assert evs.len() == 2
+        assert evs[0].event_id is .ExtensionLoadStarting
+        assert evs[0].target == "spatial"
+        assert evs[1].event_id is .ExtensionLoadCompleted
+    }
+}

@@ -1,0 +1,994 @@
+namespace duckdb.spatial
+
+// Pure Blood OGC Simple Features Geometry ADT + WKT/EWKT & ISO/EWKB Codec.
+// Replicates NetTopologySuite (NTS) geometry model used by DuckDB.EFCoreProvider.NTS.
+
+@derive(Eq, Show)
+pub struct SpatialError {
+    pub message: str
+}
+
+pub fn SpatialError.new(move message: str) -> SpatialError {
+    SpatialError { message }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GeometryKind {
+    Point,
+    LineString,
+    Polygon,
+    MultiPoint,
+    MultiLineString,
+    MultiPolygon,
+    GeometryCollection,
+}
+
+@derive(Copy, Show)
+pub struct Coord {
+    pub x: f64
+    pub y: f64
+    pub z: Option<f64>
+    pub m: Option<f64>
+}
+
+pub fn Coord.xy(x: f64, y: f64) -> Coord {
+    Coord { x, y, z: .None, m: .None }
+}
+
+pub fn Coord.xyz(x: f64, y: f64, z: f64) -> Coord {
+    Coord { x, y, z: .Some(z), m: .None }
+}
+
+pub fn Coord.xym(x: f64, y: f64, m: f64) -> Coord {
+    Coord { x, y, z: .None, m: .Some(m) }
+}
+
+pub fn Coord.xyzm(x: f64, y: f64, z: f64, m: f64) -> Coord {
+    Coord { x, y, z: .Some(z), m: .Some(m) }
+}
+
+pub fn Coord.equals(a: Coord, b: Coord) -> bool {
+    if a.x != b.x || a.y != b.y {
+        return false
+    }
+    let z_eq = match (a.z, b.z) {
+        (.Some(az), .Some(bz)) => az == bz,
+        (.None, .None) => true,
+        _ => false,
+    }
+    if !z_eq {
+        return false
+    }
+    match (a.m, b.m) {
+        (.Some(am), .Some(bm)) => am == bm,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+@derive(Show)
+pub struct PolygonRings {
+    pub exterior: Vec<Coord>
+    pub interiors: Vec<Vec<Coord>>
+}
+
+pub fn PolygonRings.new(move exterior: Vec<Coord>) -> PolygonRings {
+    PolygonRings { exterior, interiors: [] }
+}
+
+pub fn PolygonRings.with_hole(move p: PolygonRings, move hole: Vec<Coord>) -> PolygonRings {
+    p.interiors.push(move hole)
+    p
+}
+
+@derive(Show)
+pub enum Geometry {
+    Point(Coord),
+    LineString(Vec<Coord>),
+    Polygon(PolygonRings),
+    MultiPoint(Vec<Coord>),
+    MultiLineString(Vec<Vec<Coord>>),
+    MultiPolygon(Vec<PolygonRings>),
+    GeometryCollection(Vec<Geometry>),
+    Empty(GeometryKind),
+}
+
+@derive(Show)
+pub struct SridGeometry {
+    pub srid: Option<i32>
+    pub geom: Geometry
+}
+
+pub fn SridGeometry.new(srid: Option<i32>, move geom: Geometry) -> SridGeometry {
+    SridGeometry { srid, geom }
+}
+
+pub fn Geometry.with_srid(move g: Geometry, srid: i32) -> SridGeometry {
+    SridGeometry { srid: .Some(srid), geom: move g }
+}
+
+pub fn Geometry.kind(g: Geometry) -> GeometryKind {
+    match g {
+        .Point(_) => .Point,
+        .LineString(_) => .LineString,
+        .Polygon(_) => .Polygon,
+        .MultiPoint(_) => .MultiPoint,
+        .MultiLineString(_) => .MultiLineString,
+        .MultiPolygon(_) => .MultiPolygon,
+        .GeometryCollection(_) => .GeometryCollection,
+        .Empty(k) => k,
+    }
+}
+
+pub fn Geometry.is_empty(g: Geometry) -> bool {
+    match g {
+        .Empty(_) => true,
+        .LineString(pts) => pts.is_empty(),
+        .Polygon(p) => p.exterior.is_empty(),
+        .MultiPoint(pts) => pts.is_empty(),
+        .MultiLineString(ls) => ls.is_empty(),
+        .MultiPolygon(ps) => ps.is_empty(),
+        .GeometryCollection(gs) => gs.is_empty(),
+        .Point(_) => false,
+    }
+}
+
+pub fn Geometry.equals(a: Geometry, b: Geometry) -> bool {
+    match (a, b) {
+        (.Empty(ka), .Empty(kb)) => ka == kb,
+        (.Point(ca), .Point(cb)) => ca.equals(cb),
+        (.LineString(la), .LineString(lb)) => coords_eq(la.view_of(), lb.view_of()),
+        (.Polygon(pa), .Polygon(pb)) => poly_eq(pa, pb),
+        (.MultiPoint(pa), .MultiPoint(pb)) => coords_eq(pa.view_of(), pb.view_of()),
+        (.MultiLineString(la), .MultiLineString(lb)) => {
+            if la.len() != lb.len() { return false }
+            for i in 0..la.len() {
+                if !coords_eq(la[i].view_of(), lb[i].view_of()) { return false }
+            }
+            true
+        },
+        (.MultiPolygon(pa), .MultiPolygon(pb)) => {
+            if pa.len() != pb.len() { return false }
+            for i in 0..pa.len() {
+                if !poly_eq(pa[i], pb[i]) { return false }
+            }
+            true
+        },
+        (.GeometryCollection(ga), .GeometryCollection(gb)) => {
+            if ga.len() != gb.len() { return false }
+            for i in 0..ga.len() {
+                if !ga[i].equals(gb[i]) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn coords_eq(a: [Coord], b: [Coord]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !a[i].equals(b[i]) { return false }
+    }
+    true
+}
+
+priv fn poly_eq(a: PolygonRings, b: PolygonRings) -> bool {
+    if !coords_eq(a.exterior.view_of(), b.exterior.view_of()) { return false }
+    if a.interiors.len() != b.interiors.len() { return false }
+    for i in 0..a.interiors.len() {
+        if !coords_eq(a.interiors[i].view_of(), b.interiors[i].view_of()) { return false }
+    }
+    true
+}
+
+// --- WKT & EWKT Serialization ---
+
+pub fn SridGeometry.to_ewkt(sg: SridGeometry) -> str {
+    let wkt = sg.geom.to_wkt()
+    match sg.srid {
+        .Some(id) => "SRID=${id};${wkt}",
+        .None => wkt,
+    }
+}
+
+pub fn Geometry.to_wkt(g: Geometry) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    write_wkt_geom(mut buf, g)
+    buf.to_str() catch { std.Malformed { .. } => "GEOMETRYCOLLECTION EMPTY" }
+}
+
+priv fn coord_dims(c: Coord) -> (bool, bool) {
+    (c.z.is_some(), c.m.is_some())
+}
+
+priv fn dims_suffix(has_z: bool, has_m: bool) -> str {
+    if has_z && has_m {
+        " ZM"
+    } else if has_z {
+        " Z"
+    } else if has_m {
+        " M"
+    } else {
+        ""
+    }
+}
+
+priv fn write_f64_compact(mut buf: std.bytes.Bytes, v: f64) {
+    let s = "${v}"
+    // Normalize "-0" to "0"
+    if s == "-0" || s == "-0.0" {
+        buf.push_str("0")
+    } else {
+        buf.push_str(s)
+    }
+}
+
+priv fn write_coord(mut buf: std.bytes.Bytes, c: Coord) {
+    write_f64_compact(mut buf, c.x)
+    buf.push_str(" ")
+    write_f64_compact(mut buf, c.y)
+    if c.z is .Some(z) {
+        buf.push_str(" ")
+        write_f64_compact(mut buf, z)
+    }
+    if c.m is .Some(m) {
+        buf.push_str(" ")
+        write_f64_compact(mut buf, m)
+    }
+}
+
+priv fn write_coord_seq(mut buf: std.bytes.Bytes, pts: [Coord]) {
+    buf.push_str("(")
+    for i in 0..pts.len() {
+        if i > 0 { buf.push_str(", ") }
+        write_coord(mut buf, pts[i])
+    }
+    buf.push_str(")")
+}
+
+priv fn write_poly_body(mut buf: std.bytes.Bytes, p: PolygonRings) {
+    buf.push_str("(")
+    write_coord_seq(mut buf, p.exterior.view_of())
+    for hole in p.interiors {
+        buf.push_str(", ")
+        write_coord_seq(mut buf, hole.view_of())
+    }
+    buf.push_str(")")
+}
+
+priv fn kind_wkt_name(k: GeometryKind) -> str {
+    match k {
+        .Point => "POINT",
+        .LineString => "LINESTRING",
+        .Polygon => "POLYGON",
+        .MultiPoint => "MULTIPOINT",
+        .MultiLineString => "MULTILINESTRING",
+        .MultiPolygon => "MULTIPOLYGON",
+        .GeometryCollection => "GEOMETRYCOLLECTION",
+    }
+}
+
+priv fn write_wkt_geom(mut buf: std.bytes.Bytes, g: Geometry) {
+    match g {
+        .Empty(k) => {
+            buf.push_str(kind_wkt_name(k))
+            buf.push_str(" EMPTY")
+        },
+        .Point(c) => {
+            let (hz, hm) = coord_dims(c)
+            buf.push_str("POINT")
+            buf.push_str(dims_suffix(hz, hm))
+            buf.push_str(" (")
+            write_coord(mut buf, c)
+            buf.push_str(")")
+        },
+        .LineString(pts) => {
+            if pts.is_empty() {
+                buf.push_str("LINESTRING EMPTY")
+                return
+            }
+            let (hz, hm) = coord_dims(pts[0])
+            buf.push_str("LINESTRING")
+            buf.push_str(dims_suffix(hz, hm))
+            buf.push_str(" ")
+            write_coord_seq(mut buf, pts.view_of())
+        },
+        .Polygon(p) => {
+            if p.exterior.is_empty() {
+                buf.push_str("POLYGON EMPTY")
+                return
+            }
+            let (hz, hm) = coord_dims(p.exterior[0])
+            buf.push_str("POLYGON")
+            buf.push_str(dims_suffix(hz, hm))
+            buf.push_str(" ")
+            write_poly_body(mut buf, p)
+        },
+        .MultiPoint(pts) => {
+            if pts.is_empty() {
+                buf.push_str("MULTIPOINT EMPTY")
+                return
+            }
+            let (hz, hm) = coord_dims(pts[0])
+            buf.push_str("MULTIPOINT")
+            buf.push_str(dims_suffix(hz, hm))
+            buf.push_str(" (")
+            for i in 0..pts.len() {
+                if i > 0 { buf.push_str(", ") }
+                buf.push_str("(")
+                write_coord(mut buf, pts[i])
+                buf.push_str(")")
+            }
+            buf.push_str(")")
+        },
+        .MultiLineString(lines) => {
+            if lines.is_empty() {
+                buf.push_str("MULTILINESTRING EMPTY")
+                return
+            }
+            let (hz, hm) = if !lines[0].is_empty() { coord_dims(lines[0][0]) } else { (false, false) }
+            buf.push_str("MULTILINESTRING")
+            buf.push_str(dims_suffix(hz, hm))
+            buf.push_str(" (")
+            for i in 0..lines.len() {
+                if i > 0 { buf.push_str(", ") }
+                write_coord_seq(mut buf, lines[i].view_of())
+            }
+            buf.push_str(")")
+        },
+        .MultiPolygon(polys) => {
+            if polys.is_empty() {
+                buf.push_str("MULTIPOLYGON EMPTY")
+                return
+            }
+            let (hz, hm) = if !polys[0].exterior.is_empty() { coord_dims(polys[0].exterior[0]) } else { (false, false) }
+            buf.push_str("MULTIPOLYGON")
+            buf.push_str(dims_suffix(hz, hm))
+            buf.push_str(" (")
+            for i in 0..polys.len() {
+                if i > 0 { buf.push_str(", ") }
+                write_poly_body(mut buf, polys[i])
+            }
+            buf.push_str(")")
+        },
+        .GeometryCollection(geoms) => {
+            if geoms.is_empty() {
+                buf.push_str("GEOMETRYCOLLECTION EMPTY")
+                return
+            }
+            buf.push_str("GEOMETRYCOLLECTION (")
+            for i in 0..geoms.len() {
+                if i > 0 { buf.push_str(", ") }
+                write_wkt_geom(mut buf, geoms[i])
+            }
+            buf.push_str(")")
+        },
+    }
+}
+
+// --- WKT & EWKT Parser ---
+
+struct WktParser {
+    src: str
+    pos: u64
+}
+
+pub fn parse_ewkt(input: str) -> SridGeometry fails { SpatialError } {
+    let p = WktParser { src: input.clone(), pos: 0 }
+    p.skip_ws()
+    let srid: Option<i32> = .None
+    if p.starts_with_ci("SRID=") {
+        p.pos = p.pos + 5
+        let num_start = p.pos
+        while p.pos < p.src.len() && p.src.byte(p.pos) != 59u8 { // ';'
+            p.pos = p.pos + 1
+        }
+        if p.pos >= p.src.len() {
+            fail SpatialError.new("Unterminated SRID prefix in EWKT")
+        }
+        let srid_str = p.src[num_start..p.pos].trim()
+        let v = std.num.parse_i64(srid_str) catch { std.Malformed { .. } | std.Overflow { .. } => {
+            fail SpatialError.new("Invalid SRID '${srid_str}' in EWKT")
+        } }
+        srid = .Some(v.to_i32())
+        p.pos = p.pos + 1 // skip ';'
+    }
+    let geom = p.parse_geom()?
+    p.skip_ws()
+    if p.pos != p.src.len() {
+        fail SpatialError.new("Unexpected trailing characters in WKT at offset ${p.pos}")
+    }
+    SridGeometry { srid, geom: move geom }
+}
+
+pub fn parse_wkt(input: str) -> Geometry fails { SpatialError } {
+    parse_ewkt(input)?.geom
+}
+
+priv fn WktParser.skip_ws(mut p: WktParser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn WktParser.starts_with_ci(p: WktParser, kw: str) -> bool {
+    if p.pos + kw.len() > p.src.len() {
+        return false
+    }
+    std.text.eq_ignore_ascii_case(p.src[p.pos..(p.pos + kw.len())], kw)
+}
+
+priv fn WktParser.peek_byte(p: WktParser) -> Option<u8> {
+    if p.pos < p.src.len() { .Some(p.src.byte(p.pos)) } else { .None }
+}
+
+priv fn WktParser.expect_byte(mut p: WktParser, expected: u8) fails { SpatialError } {
+    p.skip_ws()
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != expected {
+        fail SpatialError.new("Unexpected WKT token at offset ${p.pos}")
+    }
+    p.pos = p.pos + 1
+}
+
+priv fn WktParser.read_word(mut p: WktParser) -> str {
+    p.skip_ws()
+    let start = p.pos
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if is_alpha {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+    let word = p.src[start..p.pos].clone()
+    std.text.ascii_lower_str(word)
+}
+
+priv fn WktParser.read_f64(mut p: WktParser) -> f64 fails { SpatialError } {
+    p.skip_ws()
+    let start = p.pos
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || b == 43u8 // '+'
+            || b == 45u8 // '-'
+            || b == 46u8 // '.'
+            || b == 101u8 // 'e'
+            || b == 69u8 // 'E'
+        if ok {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+    if p.pos == start {
+        fail SpatialError.new("Expected number in WKT at offset ${start}")
+    }
+    let slice = p.src[start..p.pos]
+    std.num.parse_f64(slice) catch { std.Malformed { .. } => {
+        fail SpatialError.new("Invalid floating-point coordinate '${slice}' in WKT")
+    } }
+}
+
+priv fn WktParser.parse_coord(mut p: WktParser, has_z: bool, has_m: bool) -> Coord fails { SpatialError } {
+    let x = p.read_f64()?
+    let y = p.read_f64()?
+    if has_z && has_m {
+        let z = p.read_f64()?
+        let m = p.read_f64()?
+        return Coord.xyzm(x, y, z, m)
+    }
+    if has_z {
+        let z = p.read_f64()?
+        return Coord.xyz(x, y, z)
+    }
+    if has_m {
+        let m = p.read_f64()?
+        return Coord.xym(x, y, m)
+    }
+    // Check if an unannotated 3rd coordinate was provided (DuckDB occasionally emits 3 numbers)
+    p.skip_ws()
+    if p.peek_byte() is .Some(b) && ((b >= 48u8 && b <= 57u8) || b == 45u8 || b == 43u8 || b == 46u8) {
+        let z = p.read_f64()?
+        p.skip_ws()
+        if p.peek_byte() is .Some(b2) && ((b2 >= 48u8 && b2 <= 57u8) || b2 == 45u8 || b2 == 43u8 || b2 == 46u8) {
+            let m = p.read_f64()?
+            return Coord.xyzm(x, y, z, m)
+        }
+        return Coord.xyz(x, y, z)
+    }
+    Coord.xy(x, y)
+}
+
+priv fn WktParser.parse_coord_seq(mut p: WktParser, has_z: bool, has_m: bool) -> Vec<Coord> fails { SpatialError } {
+    p.expect_byte(40u8)? // '('
+    let pts: Vec<Coord> = []
+    loop {
+        pts.push(p.parse_coord(has_z, has_m)?)
+        p.skip_ws()
+        if p.peek_byte() == .Some(44u8) { // ','
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+    p.expect_byte(41u8)? // ')'
+    pts
+}
+
+priv fn WktParser.parse_poly_body(mut p: WktParser, has_z: bool, has_m: bool) -> PolygonRings fails { SpatialError } {
+    p.expect_byte(40u8)? // '('
+    let ext = p.parse_coord_seq(has_z, has_m)?
+    let holes: Vec<Vec<Coord>> = []
+    loop {
+        p.skip_ws()
+        if p.peek_byte() == .Some(44u8) {
+            p.pos = p.pos + 1
+            holes.push(p.parse_coord_seq(has_z, has_m)?)
+        } else {
+            break
+        }
+    }
+    p.expect_byte(41u8)? // ')'
+    PolygonRings { exterior: move ext, interiors: move holes }
+}
+
+priv fn WktParser.parse_geom(mut p: WktParser) -> Geometry fails { SpatialError } {
+    let tag = p.read_word()
+    let has_z = false
+    let has_m = false
+    let base_tag = tag.clone()
+
+    // Support glued suffixes (POINTZ, POINTM, POINTZM) as well as spaced (POINT Z, POINT ZM)
+    if base_tag.ends_with("zm") && base_tag.len() > 2 {
+        has_z = true
+        has_m = true
+        base_tag = base_tag[0..(base_tag.len() - 2)].clone()
+    } else if base_tag.ends_with("z") && base_tag.len() > 1 {
+        has_z = true
+        base_tag = base_tag[0..(base_tag.len() - 1)].clone()
+    } else if base_tag.ends_with("m") && base_tag.len() > 1 {
+        has_m = true
+        base_tag = base_tag[0..(base_tag.len() - 1)].clone()
+    }
+
+    let kind = match base_tag {
+        "point" => GeometryKind.Point,
+        "linestring" => GeometryKind.LineString,
+        "polygon" => GeometryKind.Polygon,
+        "multipoint" => GeometryKind.MultiPoint,
+        "multilinestring" => GeometryKind.MultiLineString,
+        "multipolygon" => GeometryKind.MultiPolygon,
+        "geometrycollection" => GeometryKind.GeometryCollection,
+        _ => fail SpatialError.new("Unknown WKT geometry type '${tag}'"),
+    }
+
+    // Optional spaced dimension modifier Z / M / ZM
+    p.skip_ws()
+    if p.starts_with_ci("ZM") {
+        has_z = true
+        has_m = true
+        p.pos = p.pos + 2
+    } else if p.starts_with_ci("Z") {
+        has_z = true
+        p.pos = p.pos + 1
+    } else if p.starts_with_ci("M") && !p.starts_with_ci("EMPTY") {
+        has_m = true
+        p.pos = p.pos + 1
+    }
+
+    p.skip_ws()
+    if p.starts_with_ci("EMPTY") {
+        p.pos = p.pos + 5
+        return Geometry.Empty(kind)
+    }
+
+    match kind {
+        .Point => {
+            p.expect_byte(40u8)?
+            let c = p.parse_coord(has_z, has_m)?
+            p.expect_byte(41u8)?
+            Geometry.Point(c)
+        },
+        .LineString => Geometry.LineString(p.parse_coord_seq(has_z, has_m)?),
+        .Polygon => Geometry.Polygon(p.parse_poly_body(has_z, has_m)?),
+        .MultiPoint => {
+            p.expect_byte(40u8)?
+            let pts: Vec<Coord> = []
+            loop {
+                p.skip_ws()
+                if p.peek_byte() == .Some(40u8) {
+                    p.pos = p.pos + 1
+                    pts.push(p.parse_coord(has_z, has_m)?)
+                    p.expect_byte(41u8)?
+                } else {
+                    pts.push(p.parse_coord(has_z, has_m)?)
+                }
+                p.skip_ws()
+                if p.peek_byte() == .Some(44u8) {
+                    p.pos = p.pos + 1
+                } else {
+                    break
+                }
+            }
+            p.expect_byte(41u8)?
+            Geometry.MultiPoint(move pts)
+        },
+        .MultiLineString => {
+            p.expect_byte(40u8)?
+            let lines: Vec<Vec<Coord>> = []
+            loop {
+                lines.push(p.parse_coord_seq(has_z, has_m)?)
+                p.skip_ws()
+                if p.peek_byte() == .Some(44u8) {
+                    p.pos = p.pos + 1
+                } else {
+                    break
+                }
+            }
+            p.expect_byte(41u8)?
+            Geometry.MultiLineString(move lines)
+        },
+        .MultiPolygon => {
+            p.expect_byte(40u8)?
+            let polys: Vec<PolygonRings> = []
+            loop {
+                polys.push(p.parse_poly_body(has_z, has_m)?)
+                p.skip_ws()
+                if p.peek_byte() == .Some(44u8) {
+                    p.pos = p.pos + 1
+                } else {
+                    break
+                }
+            }
+            p.expect_byte(41u8)?
+            Geometry.MultiPolygon(move polys)
+        },
+        .GeometryCollection => {
+            p.expect_byte(40u8)?
+            let geoms: Vec<Geometry> = []
+            loop {
+                geoms.push(p.parse_geom()?)
+                p.skip_ws()
+                if p.peek_byte() == .Some(44u8) {
+                    p.pos = p.pos + 1
+                } else {
+                    break
+                }
+            }
+            p.expect_byte(41u8)?
+            Geometry.GeometryCollection(move geoms)
+        },
+    }
+}
+
+// --- ISO WKB Serialization (Little Endian / NDR) & Parsing (NDR + XDR + EWKB) ---
+
+pub fn Geometry.to_wkb(g: Geometry) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    write_wkb_geom(mut buf, g)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn wkb_type_code(base: u32, has_z: bool, has_m: bool) -> u32 {
+    let offset: u32 = if has_z && has_m {
+        3000u32
+    } else if has_z {
+        1000u32
+    } else if has_m {
+        2000u32
+    } else {
+        0u32
+    }
+    base + offset
+}
+
+priv fn push_f64_le(mut buf: std.bytes.Bytes, v: f64) {
+    buf.push_u64_le(std.f64.to_bits(v))
+}
+
+priv fn push_wkb_coord(mut buf: std.bytes.Bytes, c: Coord, has_z: bool, has_m: bool) {
+    push_f64_le(mut buf, c.x)
+    push_f64_le(mut buf, c.y)
+    if has_z {
+        push_f64_le(mut buf, c.z ?? 0.0)
+    }
+    if has_m {
+        push_f64_le(mut buf, c.m ?? 0.0)
+    }
+}
+
+priv fn write_wkb_geom(mut buf: std.bytes.Bytes, g: Geometry) {
+    // 1 = Little Endian (NDR)
+    buf.push_byte(1u8)
+    match g {
+        .Empty(k) => {
+            match k {
+                .Point => {
+                    buf.push_u32_le(1u32)
+                    // ISO WKB encodes POINT EMPTY as (NaN, NaN)
+                    buf.push_u64_le(0x7ff8000000000000u64)
+                    buf.push_u64_le(0x7ff8000000000000u64)
+                },
+                .LineString => { buf.push_u32_le(2u32); buf.push_u32_le(0u32) },
+                .Polygon => { buf.push_u32_le(3u32); buf.push_u32_le(0u32) },
+                .MultiPoint => { buf.push_u32_le(4u32); buf.push_u32_le(0u32) },
+                .MultiLineString => { buf.push_u32_le(5u32); buf.push_u32_le(0u32) },
+                .MultiPolygon => { buf.push_u32_le(6u32); buf.push_u32_le(0u32) },
+                .GeometryCollection => { buf.push_u32_le(7u32); buf.push_u32_le(0u32) },
+            }
+        },
+        .Point(c) => {
+            let (hz, hm) = coord_dims(c)
+            buf.push_u32_le(wkb_type_code(1u32, hz, hm))
+            push_wkb_coord(mut buf, c, hz, hm)
+        },
+        .LineString(pts) => {
+            let (hz, hm) = if !pts.is_empty() { coord_dims(pts[0]) } else { (false, false) }
+            buf.push_u32_le(wkb_type_code(2u32, hz, hm))
+            buf.push_u32_le(pts.len().to_u32())
+            for c in pts {
+                push_wkb_coord(mut buf, c, hz, hm)
+            }
+        },
+        .Polygon(p) => {
+            let (hz, hm) = if !p.exterior.is_empty() { coord_dims(p.exterior[0]) } else { (false, false) }
+            buf.push_u32_le(wkb_type_code(3u32, hz, hm))
+            if p.exterior.is_empty() {
+                buf.push_u32_le(0u32)
+            } else {
+                buf.push_u32_le((1 + p.interiors.len()).to_u32())
+                buf.push_u32_le(p.exterior.len().to_u32())
+                for c in p.exterior {
+                    push_wkb_coord(mut buf, c, hz, hm)
+                }
+                for hole in p.interiors {
+                    buf.push_u32_le(hole.len().to_u32())
+                    for c in hole {
+                        push_wkb_coord(mut buf, c, hz, hm)
+                    }
+                }
+            }
+        },
+        .MultiPoint(pts) => {
+            let (hz, hm) = if !pts.is_empty() { coord_dims(pts[0]) } else { (false, false) }
+            buf.push_u32_le(wkb_type_code(4u32, hz, hm))
+            buf.push_u32_le(pts.len().to_u32())
+            for c in pts {
+                write_wkb_geom(mut buf, .Point(c))
+            }
+        },
+        .MultiLineString(lines) => {
+            let (hz, hm) = if !lines.is_empty() && !lines[0].is_empty() { coord_dims(lines[0][0]) } else { (false, false) }
+            buf.push_u32_le(wkb_type_code(5u32, hz, hm))
+            buf.push_u32_le(lines.len().to_u32())
+            for l in lines {
+                write_wkb_geom(mut buf, .LineString(l.clone()))
+            }
+        },
+        .MultiPolygon(polys) => {
+            let (hz, hm) = if !polys.is_empty() && !polys[0].exterior.is_empty() { coord_dims(polys[0].exterior[0]) } else { (false, false) }
+            buf.push_u32_le(wkb_type_code(6u32, hz, hm))
+            buf.push_u32_le(polys.len().to_u32())
+            for p in polys {
+                write_wkb_geom(mut buf, .Polygon(p.clone()))
+            }
+        },
+        .GeometryCollection(geoms) => {
+            buf.push_u32_le(7u32)
+            buf.push_u32_le(geoms.len().to_u32())
+            for sub in geoms {
+                write_wkb_geom(mut buf, sub)
+            }
+        },
+    }
+}
+
+struct WkbReader {
+    data: Vec<u8>
+    pos: u64
+}
+
+pub fn parse_wkb(bytes: [u8]) -> Geometry fails { SpatialError } {
+    parse_ewkb(bytes)?.geom
+}
+
+pub fn parse_ewkb(bytes: [u8]) -> SridGeometry fails { SpatialError } {
+    let r = WkbReader { data: bytes.to_vec(), pos: 0 }
+    r.read_geom()?
+}
+
+priv fn WkbReader.read_u8(mut r: WkbReader) -> u8 fails { SpatialError } {
+    if r.pos >= r.data.len() {
+        fail SpatialError.new("Unexpected end of WKB payload")
+    }
+    let b = r.data[r.pos]
+    r.pos = r.pos + 1
+    b
+}
+
+priv fn WkbReader.read_u32(mut r: WkbReader, little: bool) -> u32 fails { SpatialError } {
+    if r.pos + 4 > r.data.len() {
+        fail SpatialError.new("Unexpected end of WKB u32")
+    }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1].to_u32()
+    let b2 = r.data[r.pos + 2].to_u32()
+    let b3 = r.data[r.pos + 3].to_u32()
+    r.pos = r.pos + 4
+    if little {
+        b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    } else {
+        (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+    }
+}
+
+priv fn WkbReader.read_f64(mut r: WkbReader, little: bool) -> f64 fails { SpatialError } {
+    if r.pos + 8 > r.data.len() {
+        fail SpatialError.new("Unexpected end of WKB f64")
+    }
+    let bits: u64 = 0
+    if little {
+        for i in 0..8 {
+            bits = bits | (r.data[r.pos + i].to_u64() << (i * 8u64))
+        }
+    } else {
+        for i in 0..8 {
+            bits = (bits << 8u64) | r.data[r.pos + i].to_u64()
+        }
+    }
+    r.pos = r.pos + 8
+    std.f64.from_bits(bits)
+}
+
+priv fn WkbReader.read_coord(mut r: WkbReader, little: bool, has_z: bool, has_m: bool) -> Coord fails { SpatialError } {
+    let x = r.read_f64(little)?
+    let y = r.read_f64(little)?
+    let z: Option<f64> = if has_z { .Some(r.read_f64(little)?) } else { .None }
+    let m: Option<f64> = if has_m { .Some(r.read_f64(little)?) } else { .None }
+    Coord { x, y, z, m }
+}
+
+priv fn WkbReader.read_geom(mut r: WkbReader) -> SridGeometry fails { SpatialError } {
+    let order = r.read_u8()?
+    let little = match order {
+        1u8 => true,
+        0u8 => false,
+        _ => fail SpatialError.new("Invalid WKB byte order flag ${order}"),
+    }
+    let raw_type = r.read_u32(little)?
+
+    // Support both EWKB high-bit flags (0x80000000=Z, 0x40000000=M, 0x20000000=SRID) and ISO +1000/+2000/+3000
+    let has_z = (raw_type & 0x80000000u32) != 0
+    let has_m = (raw_type & 0x40000000u32) != 0
+    let has_srid = (raw_type & 0x20000000u32) != 0
+    let masked = raw_type & 0x0fffffffu32
+
+    let srid: Option<i32> = if has_srid {
+        .Some(r.read_u32(little)?.to_i32())
+    } else {
+        .None
+    }
+
+    let iso_band = masked / 1000u32
+    let base_type = masked % 1000u32
+    if iso_band == 1u32 { has_z = true }
+    if iso_band == 2u32 { has_m = true }
+    if iso_band == 3u32 { has_z = true; has_m = true }
+
+    let geom = match base_type {
+        1u32 => {
+            let c = r.read_coord(little, has_z, has_m)?
+            // NaN coordinates represent POINT EMPTY in ISO WKB
+            if c.x != c.x && c.y != c.y {
+                Geometry.Empty(.Point)
+            } else {
+                Geometry.Point(c)
+            }
+        },
+        2u32 => {
+            let n = r.read_u32(little)?.to_u64()
+            if n == 0 {
+                Geometry.Empty(.LineString)
+            } else {
+                let pts = Vec.with_capacity<Coord>(n)
+                for _ in 0..n {
+                    pts.push(r.read_coord(little, has_z, has_m)?)
+                }
+                Geometry.LineString(move pts)
+            }
+        },
+        3u32 => {
+            let nrings = r.read_u32(little)?.to_u64()
+            if nrings == 0 {
+                Geometry.Empty(.Polygon)
+            } else {
+                let ext_n = r.read_u32(little)?.to_u64()
+                let ext = Vec.with_capacity<Coord>(ext_n)
+                for _ in 0..ext_n { ext.push(r.read_coord(little, has_z, has_m)?) }
+                let holes = Vec.with_capacity<Vec<Coord>>(nrings - 1)
+                for _ in 1..nrings {
+                    let hn = r.read_u32(little)?.to_u64()
+                    let ring = Vec.with_capacity<Coord>(hn)
+                    for _ in 0..hn { ring.push(r.read_coord(little, has_z, has_m)?) }
+                    holes.push(move ring)
+                }
+                Geometry.Polygon(PolygonRings { exterior: move ext, interiors: move holes })
+            }
+        },
+        4u32 => {
+            let n = r.read_u32(little)?.to_u64()
+            if n == 0 {
+                Geometry.Empty(.MultiPoint)
+            } else {
+                let pts = Vec.with_capacity<Coord>(n)
+                for _ in 0..n {
+                    let sub = r.read_geom()?.geom
+                    if sub is .Point(c) {
+                        pts.push(c)
+                    } else {
+                        fail SpatialError.new("Expected Point inside WKB MultiPoint")
+                    }
+                }
+                Geometry.MultiPoint(move pts)
+            }
+        },
+        5u32 => {
+            let n = r.read_u32(little)?.to_u64()
+            if n == 0 {
+                Geometry.Empty(.MultiLineString)
+            } else {
+                let lines = Vec.with_capacity<Vec<Coord>>(n)
+                for _ in 0..n {
+                    let sub = r.read_geom()?.geom
+                    if sub is .LineString(ls) {
+                        lines.push(move ls)
+                    } else {
+                        fail SpatialError.new("Expected LineString inside WKB MultiLineString")
+                    }
+                }
+                Geometry.MultiLineString(move lines)
+            }
+        },
+        6u32 => {
+            let n = r.read_u32(little)?.to_u64()
+            if n == 0 {
+                Geometry.Empty(.MultiPolygon)
+            } else {
+                let polys = Vec.with_capacity<PolygonRings>(n)
+                for _ in 0..n {
+                    let sub = r.read_geom()?.geom
+                    if sub is .Polygon(p) {
+                        polys.push(move p)
+                    } else {
+                        fail SpatialError.new("Expected Polygon inside WKB MultiPolygon")
+                    }
+                }
+                Geometry.MultiPolygon(move polys)
+            }
+        },
+        7u32 => {
+            let n = r.read_u32(little)?.to_u64()
+            if n == 0 {
+                Geometry.Empty(.GeometryCollection)
+            } else {
+                let gs = Vec.with_capacity<Geometry>(n)
+                for _ in 0..n {
+                    let sub = r.read_geom()?
+                    gs.push(move sub.geom)
+                }
+                Geometry.GeometryCollection(move gs)
+            }
+        },
+        _ => fail SpatialError.new("Unsupported WKB geometry type ${base_type}"),
+    }
+    SridGeometry { srid, geom: move geom }
+}

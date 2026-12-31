@@ -1,0 +1,227 @@
+namespace duckdb.spatial
+
+// DuckDB Spatial Extension integration & ST_* query/aggregate translators
+// Replicates DuckDB.EFCoreProvider.NTS (auto-load spatial extension, GEOMETRY column mapping,
+// ST_AsText / ST_AsWKB / ST_GeomFromText / ST_GeomFromWKB wire codecs, and ST_* translators).
+
+// Configure ProviderOptions to auto-load DuckDB's `spatial` extension.
+pub fn use_spatial(move opts: duckdb.provider.ProviderOptions) -> duckdb.provider.ProviderOptions {
+    opts.with_extension("spatial", .LoadOnly)
+}
+
+pub fn use_spatial_with_mode(
+    move opts: duckdb.provider.ProviderOptions,
+    mode: duckdb.provider.ExtensionLoadMode,
+) -> duckdb.provider.ProviderOptions {
+    opts.with_extension("spatial", mode)
+}
+
+// Column definition helper for native DuckDB GEOMETRY columns.
+pub fn geometry_column(move name: str) -> duckdb.provider.ColumnDef {
+    duckdb.provider.ColumnDef.new(move name, "GEOMETRY")
+}
+
+// Wire-format helpers for GEOMETRY parameters & projections.
+pub fn geom_from_wkt(g: Geometry) -> duckdb.provider.SqlExpr {
+    st_geom_from_text(duckdb.provider.param(.Varchar(g.to_wkt())))
+}
+
+pub fn geom_from_wkb(g: Geometry) -> duckdb.provider.SqlExpr {
+    st_geom_from_wkb(duckdb.provider.param(.Blob(g.to_wkb())))
+}
+
+pub fn select_geom_wkt(move expr: duckdb.provider.SqlExpr, move alias: str) -> duckdb.provider.SelectItem {
+    duckdb.provider.select_as(st_as_text(move expr), move alias)
+}
+
+pub fn select_geom_wkb(move expr: duckdb.provider.SqlExpr, move alias: str) -> duckdb.provider.SelectItem {
+    duckdb.provider.select_as(st_as_wkb(move expr), move alias)
+}
+
+// --- Constructors & Format Conversions ---
+
+pub fn st_geom_from_text(move wkt: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_GeomFromText", [move wkt])
+}
+
+pub fn st_geom_from_wkb(move wkb: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_GeomFromWKB", [move wkb])
+}
+
+pub fn st_as_text(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_AsText", [move g])
+}
+
+pub fn st_as_wkb(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_AsWKB", [move g])
+}
+
+pub fn st_point(move x: duckdb.provider.SqlExpr, move y: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Point", [move x, move y])
+}
+
+// --- Measurements ---
+
+pub fn st_area(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Area", [move g])
+}
+
+pub fn st_length(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Length", [move g])
+}
+
+pub fn st_perimeter(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Perimeter", [move g])
+}
+
+pub fn st_distance(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Distance", [move a, move b])
+}
+
+pub fn st_dwithin(
+    move a: duckdb.provider.SqlExpr,
+    move b: duckdb.provider.SqlExpr,
+    move dist: duckdb.provider.SqlExpr,
+) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_DWithin", [move a, move b, move dist])
+}
+
+// --- Topological Predicates ---
+
+pub fn st_intersects(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Intersects", [move a, move b])
+}
+
+pub fn st_contains(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Contains", [move a, move b])
+}
+
+pub fn st_within(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Within", [move a, move b])
+}
+
+pub fn st_touches(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Touches", [move a, move b])
+}
+
+pub fn st_crosses(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Crosses", [move a, move b])
+}
+
+pub fn st_overlaps(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Overlaps", [move a, move b])
+}
+
+pub fn st_disjoint(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Disjoint", [move a, move b])
+}
+
+pub fn st_equals(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Equals", [move a, move b])
+}
+
+pub fn st_is_valid(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_IsValid", [move g])
+}
+
+pub fn st_is_empty(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_IsEmpty", [move g])
+}
+
+// --- Constructive / Geometry Operations ---
+
+pub fn st_buffer(move g: duckdb.provider.SqlExpr, move radius: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Buffer", [move g, move radius])
+}
+
+pub fn st_union(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Union", [move a, move b])
+}
+
+pub fn st_intersection(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Intersection", [move a, move b])
+}
+
+pub fn st_difference(move a: duckdb.provider.SqlExpr, move b: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Difference", [move a, move b])
+}
+
+pub fn st_centroid(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Centroid", [move g])
+}
+
+pub fn st_envelope(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Envelope", [move g])
+}
+
+pub fn st_convex_hull(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_ConvexHull", [move g])
+}
+
+pub fn st_simplify(move g: duckdb.provider.SqlExpr, move tolerance: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Simplify", [move g, move tolerance])
+}
+
+pub fn st_transform(
+    move g: duckdb.provider.SqlExpr,
+    move src_crs: duckdb.provider.SqlExpr,
+    move dst_crs: duckdb.provider.SqlExpr,
+) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Transform", [move g, move src_crs, move dst_crs])
+}
+
+// --- Accessors ---
+
+pub fn st_x(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_X", [move g])
+}
+
+pub fn st_y(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Y", [move g])
+}
+
+pub fn st_z(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Z", [move g])
+}
+
+pub fn st_start_point(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_StartPoint", [move g])
+}
+
+pub fn st_end_point(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_EndPoint", [move g])
+}
+
+pub fn st_num_points(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_NPoints", [move g])
+}
+
+pub fn st_point_n(move g: duckdb.provider.SqlExpr, move n: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_PointN", [move g, move n])
+}
+
+pub fn st_exterior_ring(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_ExteriorRing", [move g])
+}
+
+pub fn st_interior_ring_n(move g: duckdb.provider.SqlExpr, move n: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_InteriorRingN", [move g, move n])
+}
+
+pub fn st_num_geometries(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_NumGeometries", [move g])
+}
+
+pub fn st_geometry_n(move g: duckdb.provider.SqlExpr, move n: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_GeometryN", [move g, move n])
+}
+
+// --- Spatial Aggregates ---
+
+pub fn st_union_agg(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Union_Agg", [move g])
+}
+
+pub fn st_extent(move g: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
+    duckdb.provider.fn_call("ST_Extent", [move g])
+}

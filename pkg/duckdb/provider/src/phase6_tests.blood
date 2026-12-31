@@ -1,0 +1,282 @@
+namespace duckdb.provider
+
+test "Migrations engine executes upgrades, rollbacks, capability-gated 1.5 vs 2.0 DDL, and plain SQL scripts" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let caps15 = EngineCapabilities.resolve(.Native, EngineVersion.parse("v1.5.6"))
+        let caps20 = EngineCapabilities.resolve(.Native, EngineVersion.parse("v2.0.1"))
+        let lake20 = EngineCapabilities.resolve(.DuckLake, EngineVersion.parse("v2.0.1"))
+        let base_opts = ProviderOptions.in_memory()
+        let empty_models = ModelRegistry.new()
+
+        // 1. DuckDB 1.5 vs 2.0 capability-gated DDL
+        let add_nn = MigrationOp.AddColumn {
+            schema: .None
+            table: "users"
+            column: ColumnDef.new("email", "VARCHAR").with_default_sql("''")
+        }
+        assert (try generate_migration_op_sql(add_nn, caps15, base_opts, empty_models)).is_err()
+        let sql20_add = generate_migration_op_sql(add_nn, caps20, base_opts, empty_models)?
+        assert sql20_add[0].contains("ADD COLUMN \"email\" VARCHAR NOT NULL DEFAULT ''")
+
+        let add_uq = MigrationOp.AddUniqueConstraint {
+            schema: .None
+            table: "users"
+            name: "uq_users_email"
+            columns: ["email"]
+        }
+        assert (try generate_migration_op_sql(add_uq, caps15, base_opts, empty_models)).is_err()
+        let sql20_uq = generate_migration_op_sql(add_uq, caps20, base_opts, empty_models)?
+        assert sql20_uq[0].contains("ADD CONSTRAINT \"uq_users_email\" UNIQUE (\"email\")")
+
+        let restart_seq = MigrationOp.RestartSequence { name: "seq_users_id", restart_with: 100 }
+        assert (try generate_migration_op_sql(restart_seq, caps15, base_opts, empty_models)).is_err()
+        let sql20_seq = generate_migration_op_sql(restart_seq, caps20, base_opts, empty_models)?
+        assert sql20_seq[0] == "SELECT setval('seq_users_id', 100, false)"
+
+        // History DDL: PK on Native, keyless on DuckLake
+        assert ensure_migrations_history_sql(caps20).contains("PRIMARY KEY")
+        assert !ensure_migrations_history_sql(lake20).contains("PRIMARY KEY")
+
+        // 2. Live multi-step upgrade & rollback on DuckDB 2.0
+        let users_ent = EntityMeta.table("users")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("name", "VARCHAR"))
+
+        let m1 = Migration.new(
+            "001_create_users",
+            [.CreateTable(users_ent)],
+            [.DropTable { schema: .None, name: "users" }, .DropSequence("seq_users_id")],
+        )
+        let m2 = Migration.new(
+            "002_add_email",
+            [
+                .AddColumn {
+                    schema: .None
+                    table: "users"
+                    column: ColumnDef.new("email", "VARCHAR").with_default_sql("'none@local'")
+                },
+                .AddUniqueConstraint {
+                    schema: .None
+                    table: "users"
+                    name: "uq_users_email"
+                    columns: ["email"]
+                },
+                .RestartSequence { name: "seq_users_id", restart_with: 10 },
+            ],
+            [],
+        )
+        let m3 = Migration.new(
+            "003_add_bio",
+            [
+                .AddColumn {
+                    schema: .None
+                    table: "users"
+                    column: ColumnDef.new("bio", "VARCHAR").as_nullable()
+                },
+            ],
+            [.DropColumn { schema: .None, table: "users", column: "bio" }],
+        )
+
+        let migrations: Vec<Migration> = [m1, m2, m3]
+
+        // Plain script succeeds; --idempotent explicitly rejected
+        let plain_sql = generate_migration_script(
+            migrations.view_of(),
+            caps20,
+            base_opts,
+            empty_models,
+            MigrationScriptOptions.all(),
+        )?
+        assert plain_sql.contains("001_create_users")
+        assert plain_sql.contains("002_add_email")
+        assert plain_sql.contains("003_add_bio")
+        assert plain_sql.contains("BEGIN TRANSACTION;")
+
+        let idemp_err = try generate_migration_script(
+            migrations.view_of(),
+            caps20,
+            base_opts,
+            empty_models,
+            MigrationScriptOptions.all().with_idempotent(),
+        )
+        assert idemp_err.is_err()
+        if idemp_err is .Err(e) {
+            assert e.kind is .UnsupportedOperation
+        }
+
+        // Apply live migrations
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+
+        let pending_before = ctx.pending_migrations(migrations.view_of())?
+        assert pending_before.len() == 3
+
+        let rep_up = ctx.migrate(migrations.view_of())?
+        assert rep_up.applied.len() == 3
+        assert rep_up.reverted.is_empty()
+
+        // Verify restarted sequence starts at 10
+        let _ = ctx.execute_sql("INSERT INTO \"users\" (\"name\", \"email\", \"bio\") VALUES ('Ada', 'ada@blood.dev', 'compiler')")?
+        let rows = ctx.execute_query(
+            QueryBuilder.from_table("users").select([select_expr(col("id")), select_expr(col("email"))]),
+        )?.collect_and_close()?
+        assert rows.len() == 1
+        assert rows[0][0] is .Int64(10)
+        assert rows[0][1] is .Varchar("ada@blood.dev")
+
+        // Second migrate() is a no-op
+        let rep_noop = ctx.migrate(migrations.view_of())?
+        assert rep_noop.applied.is_empty()
+
+        // Rollback to 002_add_email (reverts 003_add_bio)
+        let rep_down = ctx.migrate_to(migrations.view_of(), .Some("002_add_email"))?
+        assert rep_down.reverted.len() == 1
+        assert rep_down.reverted[0] == "003_add_bio"
+        let applied_after = ctx.applied_migrations()?
+        assert applied_after.len() == 2
+        assert applied_after[0] == "001_create_users"
+        assert applied_after[1] == "002_add_email"
+    }
+}
+
+test "Migration lock enforces mutual exclusion and emits stale-lock recovery guidance on timeout" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let opts = ProviderOptions.in_memory().with_migration_lock_timeout_ms(50)
+        let ctx = DbContext.open(opts)?
+        defer ctx.close()
+
+        // Acquire first lock
+        let guard = ctx.acquire_migration_lock()?
+        // Second acquisition while held must time out with MigrationLockTimeout + recovery SQL
+        match try ctx.acquire_migration_lock() {
+            .Ok(g) => {
+                g.release(ctx)
+                assert false
+            },
+            .Err(e) => {
+                assert e.kind is .MigrationLockTimeout
+                assert e.message.contains("DELETE FROM \"__blood_migrations_lock\" WHERE \"id\" = 1;")
+            },
+        }
+        guard.release(ctx)
+
+        // After release, re-acquisition succeeds cleanly
+        let guard2 = ctx.acquire_migration_lock()?
+        guard2.release(ctx)
+    }
+}
+
+test "Opt-in RebuildTable enforces safety guards and atomically preserves data and indexes" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let target = EntityMeta.table("accounts")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key())
+            .with_column(ColumnDef.new("code", "VARCHAR"))
+            .with_index(IndexDef { name: "ux_accounts_code", columns: ["code"], is_unique: true })
+
+        let rebuild_op = MigrationOp.RebuildTable {
+            target: target.clone()
+            copy_columns: ["id", "code"]
+            has_column_changes: false
+            has_constraint_changes: true
+        }
+
+        let caps = EngineCapabilities.resolve(.Native, EngineVersion.parse("v2.0.1"))
+        let empty_models = ModelRegistry.new()
+
+        // 1. Rejected when enable_migration_table_rebuilds is false (default)
+        assert (try generate_migration_op_sql(rebuild_op, caps, ProviderOptions.in_memory(), empty_models)).is_err()
+
+        // 2. Rejected when mixing column and constraint changes in one rebuild
+        let mixed_op = MigrationOp.RebuildTable {
+            target: target.clone()
+            copy_columns: ["id", "code"]
+            has_column_changes: true
+            has_constraint_changes: true
+        }
+        let rebuild_opts = ProviderOptions.in_memory().with_migration_table_rebuilds()
+        assert (try generate_migration_op_sql(mixed_op, caps, rebuild_opts, empty_models)).is_err()
+
+        // 3. Rejected when table is referenced by an inbound FK
+        let child = EntityMeta.table("ledger")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key())
+            .with_column(ColumnDef.new("account_id", "BIGINT"))
+            .with_foreign_key(ForeignKeyDef {
+                name: "fk_ledger_acc"
+                columns: ["account_id"]
+                principal_table: "accounts"
+                principal_columns: ["id"]
+                is_struct_fk: false
+            })
+        let ref_models = ModelRegistry.new()
+        ref_models.register(move child)
+        assert (try generate_migration_op_sql(rebuild_op, caps, rebuild_opts, ref_models)).is_err()
+
+        // 4. Live atomic rebuild on unreferenced table preserves rows and adds PK + unique index
+        let ctx = DbContext.open(ProviderOptions.in_memory().with_migration_table_rebuilds())?
+        defer ctx.close()
+
+        let _ = ctx.execute_sql("CREATE TABLE \"accounts\" (\"id\" BIGINT, \"code\" VARCHAR)")?
+        let _ = ctx.execute_sql("INSERT INTO \"accounts\" VALUES (1, 'A-100'), (2, 'B-200')")?
+
+        let m_rebuild = Migration.new("001_rebuild_accounts", [move rebuild_op], [])
+        let rep = ctx.migrate([m_rebuild])?
+        assert rep.applied.len() == 1
+
+        // Verify data preserved and unique index is now active
+        let rows = ctx.execute_query(
+            QueryBuilder.from_table("accounts").select([select_expr(col("id")), select_expr(col("code"))]).order_by(col("id"), false),
+        )?.collect_and_close()?
+        assert rows.len() == 2
+        assert rows[0][1] is .Varchar("A-100")
+        assert rows[1][1] is .Varchar("B-200")
+        // Duplicate code must now fail due to recreated unique index
+        assert (try ctx.execute_sql("INSERT INTO \"accounts\" VALUES (3, 'A-100')")).is_err()
+    }
+}
+
+test "Database-first scaffolding introspects schema, constraints, computed columns, and renders Blood code" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+
+        let _ = ctx.execute_sql("CREATE SEQUENCE seq_orgs_id START 1")?
+        let _ = ctx.execute_sql("CREATE TABLE orgs (id BIGINT PRIMARY KEY DEFAULT nextval('seq_orgs_id'), slug VARCHAR NOT NULL)")?
+        let _ = ctx.execute_sql("CREATE UNIQUE INDEX ux_orgs_slug ON orgs(slug)")?
+        let _ = ctx.execute_sql("CREATE TABLE members (id INTEGER PRIMARY KEY, org_id BIGINT REFERENCES orgs(id), score INTEGER NOT NULL DEFAULT 10, doubled INTEGER GENERATED ALWAYS AS (score * 2) VIRTUAL, vec INTEGER[3])")?
+
+        let sc_opts = ScaffoldOptions.default("app.analytics")
+        let tables = ctx.introspect_schema(sc_opts)?
+        assert tables.len() == 2
+
+        // Alphabetical order: members, orgs
+        assert tables[0].name == "members"
+        assert tables[0].entity.foreign_keys.len() == 1
+        assert tables[0].entity.foreign_keys[0].principal_table == "orgs"
+        assert tables[0].raw_reader_only_columns.len() == 1
+        assert tables[0].raw_reader_only_columns[0].contains("vec")
+
+        assert tables[1].name == "orgs"
+        assert tables[1].entity.columns[0].is_primary_key
+        assert tables[1].entity.columns[0].value_gen is .AutoIncrement
+        assert tables[1].entity.indexes.len() == 1
+        assert tables[1].entity.indexes[0].is_unique
+
+        // Render compiling Blood source code
+        let code = render_scaffolded_blood_module(tables.view_of(), sc_opts)?
+        assert code.contains("namespace app.analytics")
+        assert code.contains("pub struct Orgs {")
+        assert code.contains("pub struct Members {")
+        assert code.contains("pub fn orgs_entity_meta() -> duckdb.provider.EntityMeta")
+        assert code.contains(".with_auto_increment()")
+        assert code.contains("RawReaderOnly columns on 'members'")
+        assert code.contains("pub fn register_scaffolded_models(")
+
+        // DuckLake keyless introspection omits PK/FK/indexes
+        let lake_opts = ScaffoldOptions.default("app.lake").with_ducklake_keyless()
+        let lake_tables = ctx.introspect_schema(lake_opts)?
+        assert lake_tables.len() == 2
+        assert lake_tables[0].entity.foreign_keys.is_empty()
+        assert lake_tables[1].entity.indexes.is_empty()
+        assert !lake_tables[1].entity.columns[0].is_primary_key
+    }
+}

@@ -1,0 +1,476 @@
+namespace duckdb.provider
+
+// Database-First Scaffolding & Schema Introspection
+// Replicates DuckDB.EFCoreProvider/Scaffolding/ (Native DuckDB + local DuckLake keyless mode).
+
+@derive(Eq, Show)
+pub struct ScaffoldOptions {
+    pub schema_filter: Option<str>
+    pub tables: Vec<str>
+    pub namespace_name: str
+    pub include_internal_tables: bool
+    pub ducklake_keyless_mode: bool
+}
+
+pub fn ScaffoldOptions.default(move namespace_name: str) -> ScaffoldOptions {
+    ScaffoldOptions {
+        schema_filter: .None
+        tables: []
+        namespace_name
+        include_internal_tables: false
+        ducklake_keyless_mode: false
+    }
+}
+
+pub fn ScaffoldOptions.with_schema(move o: ScaffoldOptions, move schema: str) -> ScaffoldOptions {
+    ScaffoldOptions { schema_filter: .Some(move schema), ..o }
+}
+
+pub fn ScaffoldOptions.with_tables(move o: ScaffoldOptions, move tables: Vec<str>) -> ScaffoldOptions {
+    ScaffoldOptions { tables: move tables, ..o }
+}
+
+pub fn ScaffoldOptions.with_ducklake_keyless(move o: ScaffoldOptions) -> ScaffoldOptions {
+    ScaffoldOptions { ducklake_keyless_mode: true, ..o }
+}
+
+@derive(Eq, Show)
+pub struct ScaffoldedTable {
+    pub schema: str
+    pub name: str
+    pub entity: EntityMeta
+    pub raw_reader_only_columns: Vec<str>
+}
+
+pub fn DbContext.introspect_schema(
+    ctx: DbContext,
+    opts: ScaffoldOptions,
+) -> Vec<ScaffoldedTable> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let keyless = opts.ducklake_keyless_mode || !ctx.capabilities().supports_schema_constraints
+    let table_filter = Set.new<str>()
+    for t in opts.tables {
+        let _ = table_filter.insert(t.clone())
+    }
+
+    let tbl_rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT schema_name, table_name FROM duckdb_tables() WHERE internal = false ORDER BY schema_name, table_name",
+        [],
+    )?
+
+    let result: Vec<ScaffoldedTable> = []
+    for tr in tbl_rows {
+        let schema = match tr[0] { .Varchar(s) => s.clone(), _ => continue }
+        let table = match tr[1] { .Varchar(t) => t.clone(), _ => continue }
+
+        if opts.schema_filter is .Some(sf) && schema != sf {
+            continue
+        }
+        if !opts.include_internal_tables && table.starts_with("__blood_") {
+            continue
+        }
+        if !table_filter.is_empty() && !table_filter.contains(table) {
+            continue
+        }
+
+        let sc = introspect_single_table(ctx, schema, table, keyless)?
+        result.push(move sc)
+    }
+    result
+}
+
+priv fn introspect_single_table(
+    ctx: DbContext,
+    schema: str,
+    table: str,
+    keyless: bool,
+) -> ScaffoldedTable needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    // 1. Generated-column lookup via information_schema.columns
+    let gen_set = Set.new<str>()
+    let gen_rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT column_name, is_generated FROM information_schema.columns WHERE table_schema = ? AND table_name = ?",
+        [.Varchar(schema.clone()), .Varchar(table.clone())],
+    )?
+    for gr in gen_rows {
+        if gr[0] is .Varchar(cn) && gr[1] is .Varchar(ig) && ig == "ALWAYS" {
+            let _ = gen_set.insert(cn.clone())
+        }
+    }
+
+    // 2. Constraints (PK, FK, UNIQUE) unless in DuckLake keyless mode
+    let pk_set = Set.new<str>()
+    let fk_col_set = Set.new<str>()
+    let fks: Vec<ForeignKeyDef> = []
+    let indexes: Vec<IndexDef> = []
+
+    if !keyless {
+        let c_rows = execute_prepared_rows(
+            ctx.connection(),
+            "SELECT constraint_type, constraint_text, constraint_column_names FROM duckdb_constraints() WHERE schema_name = ? AND table_name = ?",
+            [.Varchar(schema.clone()), .Varchar(table.clone())],
+        )?
+        let fk_idx: u64 = 0
+        let uq_idx: u64 = 0
+        for cr in c_rows {
+            let ctype = match cr[0] { .Varchar(s) => s.clone(), _ => continue }
+            let ctext = match cr[1] { .Varchar(s) => s.clone(), _ => "" }
+            let ccols = extract_varchar_list(cr[2])
+            if ctype == "PRIMARY KEY" {
+                for c in ccols {
+                    let _ = pk_set.insert(c.clone())
+                }
+            } else if ctype == "FOREIGN KEY" {
+                if parse_fk_reference(ctext) is .Some((ptable, pcols)) {
+                    for c in ccols {
+                        let _ = fk_col_set.insert(c.clone())
+                    }
+                    fk_idx = fk_idx + 1
+                    fks.push(ForeignKeyDef {
+                        name: "fk_${table}_${fk_idx}"
+                        columns: move ccols
+                        principal_table: move ptable
+                        principal_columns: move pcols
+                        is_struct_fk: false
+                    })
+                }
+            } else if ctype == "UNIQUE" && !ccols.is_empty() {
+                uq_idx = uq_idx + 1
+                indexes.push(IndexDef {
+                    name: "uq_${table}_${uq_idx}"
+                    columns: move ccols
+                    is_unique: true
+                })
+            }
+        }
+
+        // 3. Explicit indexes via duckdb_indexes()
+        let idx_rows = execute_prepared_rows(
+            ctx.connection(),
+            "SELECT index_name, is_unique, sql FROM duckdb_indexes() WHERE schema_name = ? AND table_name = ?",
+            [.Varchar(schema.clone()), .Varchar(table.clone())],
+        )?
+        for ir in idx_rows {
+            let iname = match ir[0] { .Varchar(s) => s.clone(), _ => continue }
+            let is_uniq = match ir[1] { .Bool(b) => b, _ => false }
+            let isql = match ir[2] { .Varchar(s) => s.clone(), _ => "" }
+            let cols = parse_index_columns(isql)
+            if !cols.is_empty() {
+                indexes.push(IndexDef {
+                    name: move iname
+                    columns: move cols
+                    is_unique: is_uniq
+                })
+            }
+        }
+    }
+
+    // 4. Columns via duckdb_columns()
+    let col_rows = execute_prepared_rows(
+        ctx.connection(),
+        "SELECT column_name, data_type, is_nullable, column_default FROM duckdb_columns() WHERE schema_name = ? AND table_name = ? ORDER BY column_index ASC",
+        [.Varchar(schema.clone()), .Varchar(table.clone())],
+    )?
+
+    let ent = if schema == "main" {
+        EntityMeta.table(table.clone())
+    } else {
+        EntityMeta.table_in_schema(schema.clone(), table.clone())
+    }
+    let raw_only: Vec<str> = []
+
+    for r in col_rows {
+        let cname = match r[0] { .Varchar(s) => s.clone(), _ => continue }
+        let dtype = match r[1] { .Varchar(s) => s.clone(), _ => "VARCHAR" }
+        let is_null = match r[2] { .Bool(b) => b, _ => true }
+        let cdef: Option<str> = match r[3] { .Varchar(s) => .Some(s.clone()), _ => .None }
+
+        let info = inspect_store_type(dtype)
+        if info.support is .RawReaderOnly | .Unsupported {
+            raw_only.push("${cname} (${dtype})")
+        }
+
+        let col = ColumnDef.new(cname.clone(), info.store_type)
+        if is_null {
+            col = col.as_nullable()
+        }
+        if pk_set.contains(cname) {
+            col = col.as_primary_key()
+        }
+        if fk_col_set.contains(cname) {
+            col = col.as_foreign_key()
+        }
+        if gen_set.contains(cname) {
+            col = ColumnDef { value_gen: .Computed, ..col }
+        } else if cdef is .Some(def_expr) {
+            let low = std.text.ascii_lower_str(def_expr.trim())
+            if low.starts_with("nextval(") {
+                col = col.with_auto_increment()
+            } else {
+                col = col.with_default_sql(def_expr)
+            }
+        }
+        ent = ent.with_column(move col)
+    }
+
+    for fk in move fks {
+        ent = ent.with_foreign_key(move fk)
+    }
+    for ix in move indexes {
+        ent = ent.with_index(move ix)
+    }
+
+    ScaffoldedTable {
+        schema: schema.clone()
+        name: table.clone()
+        entity: move ent
+        raw_reader_only_columns: move raw_only
+    }
+}
+
+// --- Code Generator: emits idiomatic compiling .blood entity + EntityMeta definitions ---
+
+pub fn render_scaffolded_blood_module(
+    tables: [ScaffoldedTable],
+    opts: ScaffoldOptions,
+) -> str fails { ProviderError } {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    buf.push_str("// Auto-generated by DuckDB.BloodProvider scaffolding\n")
+    buf.push_str("namespace ")
+    buf.push_str(opts.namespace_name)
+    buf.push_str("\n\n")
+
+    for st in tables {
+        let struct_name = to_pascal_case(st.name)
+        let fn_prefix = to_snake_case(st.name)
+
+        if !st.raw_reader_only_columns.is_empty() {
+            buf.push_str("// NOTE: RawReaderOnly columns on '${st.name}' (query via sql_query_dynamic_raw): ")
+            buf.push_str(std.text.join(st.raw_reader_only_columns, ", "))
+            buf.push_str("\n")
+        }
+
+        // 1. Strongly-typed entity struct
+        buf.push_str("@derive(Show)\n")
+        buf.push_str("pub struct ")
+        buf.push_str(struct_name)
+        buf.push_str(" {\n")
+        for col in st.entity.columns {
+            let info = inspect_store_type(col.store_type)
+            let base_ty = match info.blood_type {
+                .Some(bt) => bt,
+                .None => "duckdb.driver.DuckDbValue",
+            }
+            let field_ty = if col.nullable { "Option<${base_ty}>" } else { base_ty }
+            buf.push_str("    pub ")
+            buf.push_str(safe_blood_ident(col.name))
+            buf.push_str(": ")
+            buf.push_str(field_ty)
+            buf.push_str("\n")
+        }
+        buf.push_str("}\n\n")
+
+        // 2. EntityMeta builder function
+        buf.push_str("pub fn ")
+        buf.push_str(fn_prefix)
+        buf.push_str("_entity_meta() -> duckdb.provider.EntityMeta {\n")
+        if st.schema == "main" {
+            buf.push_str("    duckdb.provider.EntityMeta.table(\"")
+            buf.push_str(escape_blood_str(st.name))
+            buf.push_str("\")\n")
+        } else {
+            buf.push_str("    duckdb.provider.EntityMeta.table_in_schema(\"")
+            buf.push_str(escape_blood_str(st.schema))
+            buf.push_str("\", \"")
+            buf.push_str(escape_blood_str(st.name))
+            buf.push_str("\")\n")
+        }
+
+        for col in st.entity.columns {
+            buf.push_str("        .with_column(duckdb.provider.ColumnDef.new(\"")
+            buf.push_str(escape_blood_str(col.name))
+            buf.push_str("\", \"")
+            buf.push_str(escape_blood_str(col.store_type))
+            buf.push_str("\")")
+            if col.nullable {
+                buf.push_str(".as_nullable()")
+            }
+            if col.is_primary_key {
+                buf.push_str(".as_primary_key()")
+            }
+            if col.is_foreign_key {
+                buf.push_str(".as_foreign_key()")
+            }
+            match col.value_gen {
+                .AutoIncrement => buf.push_str(".with_auto_increment()"),
+                .HiLo => buf.push_str(".with_hilo()"),
+                .DefaultSql => {
+                    if col.default_sql is .Some(ds) {
+                        buf.push_str(".with_default_sql(\"")
+                        buf.push_str(escape_blood_str(ds))
+                        buf.push_str("\")")
+                    }
+                },
+                _ => (),
+            }
+            buf.push_str(")\n")
+        }
+
+        for fk in st.entity.foreign_keys {
+            let fcols = std.text.join(["\"${escape_blood_str(c)}\"" for c in fk.columns], ", ")
+            let pcols = std.text.join(["\"${escape_blood_str(c)}\"" for c in fk.principal_columns], ", ")
+            buf.push_str("        .with_foreign_key(duckdb.provider.ForeignKeyDef {\n")
+            buf.push_str("            name: \"${escape_blood_str(fk.name)}\"\n")
+            buf.push_str("            columns: [${fcols}]\n")
+            buf.push_str("            principal_table: \"${escape_blood_str(fk.principal_table)}\"\n")
+            buf.push_str("            principal_columns: [${pcols}]\n")
+            buf.push_str("            is_struct_fk: false\n")
+            buf.push_str("        })\n")
+        }
+
+        for ix in st.entity.indexes {
+            let icols = std.text.join(["\"${escape_blood_str(c)}\"" for c in ix.columns], ", ")
+            let ukw = if ix.is_unique { "true" } else { "false" }
+            buf.push_str("        .with_index(duckdb.provider.IndexDef {\n")
+            buf.push_str("            name: \"${escape_blood_str(ix.name)}\"\n")
+            buf.push_str("            columns: [${icols}]\n")
+            buf.push_str("            is_unique: ${ukw}\n")
+            buf.push_str("        })\n")
+        }
+        buf.push_str("}\n\n")
+    }
+
+    // 3. ModelRegistry convenience registration function
+    buf.push_str("pub fn register_scaffolded_models(mut reg: duckdb.provider.ModelRegistry) {\n")
+    for st in tables {
+        buf.push_str("    reg.register(")
+        buf.push_str(to_snake_case(st.name))
+        buf.push_str("_entity_meta())\n")
+    }
+    buf.push_str("}\n")
+
+    bytes_to_sql(buf)?
+}
+
+// --- Parsing & Naming Helpers ---
+
+priv fn extract_varchar_list(val: duckdb.driver.DuckDbValue) -> Vec<str> {
+    let out: Vec<str> = []
+    if val is .List(items) {
+        for it in items {
+            if it is .Varchar(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+// Parses "FOREIGN KEY (pid) REFERENCES p(id)" -> .Some(("p", ["id"]))
+priv fn parse_fk_reference(text: str) -> Option<(str, Vec<str>)> {
+    let lower = std.text.ascii_lower_str(text)
+    let ref_idx = lower.find("references ") catch { std.NotFound { .. } => return .None }
+    let tail = text[(ref_idx + 11)..text.len()].trim()
+    let open_p = tail.find("(") catch { std.NotFound { .. } => return .None }
+    let close_p = tail.find(")") catch { std.NotFound { .. } => return .None }
+    if close_p <= open_p {
+        return .None
+    }
+    let ptable = unquote_ident(tail[0..open_p].trim())
+    let col_str = tail[(open_p + 1)..close_p].clone()
+    let pcols: Vec<str> = []
+    for part in col_str.split(",") {
+        let c = unquote_ident(part.trim())
+        if !c.is_empty() {
+            pcols.push(move c)
+        }
+    }
+    if ptable.is_empty() || pcols.is_empty() {
+        return .None
+    }
+    .Some((move ptable, move pcols))
+}
+
+// Parses "CREATE UNIQUE INDEX ux_c_label ON c(\"label\");" -> ["label"]
+priv fn parse_index_columns(sql: str) -> Vec<str> {
+    let open_p = sql.find("(") catch { std.NotFound { .. } => return [] }
+    let close_p = sql.find(")") catch { std.NotFound { .. } => return [] }
+    if close_p <= open_p {
+        return []
+    }
+    let inner = sql[(open_p + 1)..close_p].clone()
+    let cols: Vec<str> = []
+    for part in inner.split(",") {
+        let cleaned = unquote_ident(part.trim())
+        if !cleaned.is_empty() {
+            cols.push(move cleaned)
+        }
+    }
+    cols
+}
+
+priv fn unquote_ident(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        let inner = t[1..(t.len() - 1)].clone()
+        inner.replace("\"\"", "\"")
+    } else {
+        t
+    }
+}
+
+priv fn escape_blood_str(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn to_pascal_case(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cap_next = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_sep = b == 95u8 || b == 45u8 || b == 32u8 // '_', '-', ' '
+        if is_sep {
+            cap_next = true
+        } else if cap_next {
+            if b >= 97u8 && b <= 122u8 {
+                out.push_byte(b - 32u8)
+            } else {
+                out.push_byte(b)
+            }
+            cap_next = false
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "Entity" }
+}
+
+priv fn to_snake_case(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            if i > 0 {
+                let prev = s.byte(i - 1)
+                if prev != 95u8 && prev != 45u8 && prev >= 97u8 && prev <= 122u8 {
+                    out.push_byte(95u8)
+                }
+            }
+            out.push_byte(b + 32u8)
+        } else if b == 45u8 || b == 32u8 {
+            out.push_byte(95u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "entity" }
+}
+
+priv fn safe_blood_ident(name: str) -> str {
+    let sn = to_snake_case(name)
+    if sn == "type" || sn == "match" || sn == "where" || sn == "in" || sn == "mod" || sn == "move" || sn == "mut" || sn == "fn" || sn == "let" || sn == "struct" || sn == "enum" || sn == "for" || sn == "while" || sn == "loop" || sn == "if" || sn == "else" || sn == "return" || sn == "ref" || sn == "try" || sn == "test" {
+        "r#${sn}"
+    } else {
+        sn
+    }
+}
