@@ -1,0 +1,576 @@
+namespace duckdb.provider
+
+// High-throughput raw fast paths replicating DuckDBBulkExtensions.cs, DuckDBUpsertExtensions.cs,
+// and DuckDBParquetExportExtensions.cs:
+//  - BulkInsert via columnar Appender with 8,192-row sequence key reservation & Hi-Lo assignment
+//  - Staged Upsert via Appender + INSERT ON CONFLICT / MERGE INTO (LogicalKeyMerge, dedup, read-back)
+//  - ExportToParquet via parameterized COPY (...) TO ... (FORMAT PARQUET, PARTITION_BY, COMPRESSION)
+
+pub const KEY_RESERVE_CHUNK_SIZE: u64 = 8192
+pub const UPSERT_DEFAULT_CELL_BUDGET: u64 = 100000
+
+@derive(Copy, Eq, Show)
+pub enum UpsertMatchMode {
+    UniqueTarget,
+    LogicalKeyMerge,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpsertInputMode {
+    Default,
+    DistinctConflictTargets,
+}
+
+@derive(Eq, Show)
+pub struct UpsertOptions {
+    pub conflict_columns: Vec<str>
+    pub match_mode: UpsertMatchMode
+    pub input_mode: UpsertInputMode
+    pub batch_size: Option<u64>
+}
+
+pub fn UpsertOptions.by_primary_key() -> UpsertOptions {
+    UpsertOptions {
+        conflict_columns: []
+        match_mode: .UniqueTarget
+        input_mode: .Default
+        batch_size: .None
+    }
+}
+
+pub fn UpsertOptions.by_columns(move conflict_columns: Vec<str>) -> UpsertOptions {
+    UpsertOptions {
+        conflict_columns
+        match_mode: .UniqueTarget
+        input_mode: .Default
+        batch_size: .None
+    }
+}
+
+pub fn UpsertOptions.with_match_mode(move o: UpsertOptions, match_mode: UpsertMatchMode) -> UpsertOptions {
+    UpsertOptions { match_mode, ..o }
+}
+
+pub fn UpsertOptions.with_input_mode(move o: UpsertOptions, input_mode: UpsertInputMode) -> UpsertOptions {
+    UpsertOptions { input_mode, ..o }
+}
+
+pub fn UpsertOptions.with_batch_size(move o: UpsertOptions, batch_size: u64) -> UpsertOptions {
+    UpsertOptions { batch_size: .Some(batch_size), ..o }
+}
+
+// --- 1. High-Throughput Appender BulkInsert ---
+
+pub fn DbContext.bulk_insert(
+    ctx: DbContext,
+    ent: EntityMeta,
+    mut rows: Vec<Map<str, duckdb.driver.DuckDbValue>>,
+) -> u64 needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    let hilo = HiLoAllocator.new()
+    defer hilo.close()
+    ctx.bulk_insert_with_hilo(ent, mut rows, hilo)?
+}
+
+pub fn DbContext.bulk_insert_with_hilo(
+    ctx: DbContext,
+    ent: EntityMeta,
+    mut rows: Vec<Map<str, duckdb.driver.DuckDbValue>>,
+    hilo: HiLoAllocator,
+) -> u64 needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    let start_ns = std.perf.now_ns()
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .BulkInsertStarting
+        operation: "BulkInsert"
+        target: ent.name.clone()
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+
+    let opts = ctx.options().clone()
+    let run_res = try execute_with_retry(opts) { =>
+        try bulk_insert_attempt(ctx, ent, mut rows, hilo)
+    }
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+    match run_res {
+        .Ok(count) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .BulkInsertCompleted
+                operation: "BulkInsert"
+                target: ent.name.clone()
+                duration_us: elapsed_us
+                rows_affected: .Some(count.to_i64())
+                error_message: .None
+            })
+            count
+        },
+        .Err(err) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .BulkInsertFailed
+                operation: "BulkInsert"
+                target: ent.name.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .Some(err.message.clone())
+            })
+            fail err
+        },
+    }
+}
+
+priv fn bulk_insert_attempt(
+    ctx: DbContext,
+    ent: EntityMeta,
+    mut rows: Vec<Map<str, duckdb.driver.DuckDbValue>>,
+    hilo: HiLoAllocator,
+) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if rows.is_empty() {
+        return 0
+    }
+    let caps = ctx.capabilities()
+    let (schema, table) = match ent.source {
+        .Physical { schema, table } => (schema.clone(), table.clone()),
+        _ => fail ProviderError.new(.UnsupportedOperation, "BulkInsert requires a physical table entity"),
+    }
+
+    // Reserve AutoIncrement (in 8,192-row chunks) or Hi-Lo keys and write them back onto rows
+    reserve_bulk_keys(ctx, ent, table, mut rows, hilo, caps)?
+
+    let wrap_tx = ctx.options().enable_retry_on_failure
+    if wrap_tx {
+        let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    }
+
+    let append_res = try {
+        ctx.connection().with_appender_ext(.None, schema, table) { mut app =>
+            for row in rows {
+                app.begin_row()?
+                for col in ent.columns {
+                    let val = row.get_cloned(col.name) ?? .Null
+                    app.append_value(val)?
+                }
+                app.end_row()?
+            }
+            rows.len()
+        } catch { e => fail ProviderError.from_driver(e) }
+    }
+
+    match append_res {
+        .Ok(n) => {
+            if wrap_tx {
+                let _ = ctx.execute_sql("COMMIT")?
+            }
+            n
+        },
+        .Err(err) => {
+            if wrap_tx {
+                rollback_best_effort(ctx)
+            }
+            fail err
+        },
+    }
+}
+
+priv fn reserve_bulk_keys(
+    ctx: DbContext,
+    ent: EntityMeta,
+    table: str,
+    mut rows: Vec<Map<str, duckdb.driver.DuckDbValue>>,
+    hilo: HiLoAllocator,
+    caps: EngineCapabilities,
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    for col in ent.columns {
+        if col.value_gen is .AutoIncrement && caps.supports_bulk_insert_key_reservation && caps.supports_sequences {
+            let missing_indices: Vec<u64> = []
+            for ri in 0..rows.len() {
+                if is_missing_or_zero_key(rows[ri].get_cloned(col.name), .AutoIncrement) {
+                    missing_indices.push(ri)
+                }
+            }
+            if !missing_indices.is_empty() {
+                let seq = sequence_name_for(table, col.name)
+                let offset: u64 = 0
+                while offset < missing_indices.len() {
+                    let rem = missing_indices.len() - offset
+                    let chunk = if rem < KEY_RESERVE_CHUNK_SIZE { rem } else { KEY_RESERVE_CHUNK_SIZE }
+                    let sql = "SELECT nextval(${quote_sql_str(seq)})::BIGINT FROM range(${chunk})"
+                    let key_rows = execute_prepared_rows(ctx.connection(), sql, [])?
+                    for ki in 0..chunk {
+                        let target_row_idx = missing_indices[offset + ki]
+                        let k = match key_rows[ki][0] { .Int64(v) => v, _ => 0 }
+                        let kval = if col.store_type == "INTEGER" {
+                            duckdb.driver.DuckDbValue.Int32(k.to_i32())
+                        } else {
+                            duckdb.driver.DuckDbValue.Int64(k)
+                        }
+                        let row_copy = rows[target_row_idx].clone()
+                        row_copy.insert(col.name.clone(), move kval)
+                        vec_set(mut rows, target_row_idx, move row_copy)?
+                    }
+                    offset = offset + chunk
+                }
+            }
+        } else if col.value_gen is .HiLo {
+            for ri in 0..rows.len() {
+                if is_missing_or_zero_key(rows[ri].get_cloned(col.name), .HiLo) {
+                    let k = hilo.next_key(ctx, DEFAULT_HILO_TABLE, table, col.name, DEFAULT_HILO_BLOCK_SIZE)?
+                    let kval = if col.store_type == "INTEGER" {
+                        duckdb.driver.DuckDbValue.Int32(k.to_i32())
+                    } else {
+                        duckdb.driver.DuckDbValue.Int64(k)
+                    }
+                    let row_copy = rows[ri].clone()
+                    row_copy.insert(col.name.clone(), move kval)
+                    vec_set(mut rows, ri, move row_copy)?
+                }
+            }
+        }
+    }
+}
+
+// --- 2. High-Throughput Staged Upsert / MERGE ---
+
+pub fn DbContext.upsert(
+    ctx: DbContext,
+    ent: EntityMeta,
+    mut rows: Vec<Map<str, duckdb.driver.DuckDbValue>>,
+    upsert_opts: UpsertOptions,
+) -> u64 needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    let start_ns = std.perf.now_ns()
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .UpsertStarting
+        operation: "Upsert"
+        target: ent.name.clone()
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+
+    let opts = ctx.options().clone()
+    let run_res = try execute_with_retry(opts) { =>
+        try upsert_attempt(ctx, ent, mut rows, upsert_opts)
+    }
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+    match run_res {
+        .Ok(count) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .UpsertCompleted
+                operation: "Upsert"
+                target: ent.name.clone()
+                duration_us: elapsed_us
+                rows_affected: .Some(count.to_i64())
+                error_message: .None
+            })
+            count
+        },
+        .Err(err) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .UpsertFailed
+                operation: "Upsert"
+                target: ent.name.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .Some(err.message.clone())
+            })
+            fail err
+        },
+    }
+}
+
+priv fn upsert_attempt(
+    ctx: DbContext,
+    ent: EntityMeta,
+    mut rows: Vec<Map<str, duckdb.driver.DuckDbValue>>,
+    upsert_opts: UpsertOptions,
+) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if rows.is_empty() {
+        return 0
+    }
+    let caps = ctx.capabilities()
+    let qtbl = entity_qualified_name(ent)?
+    let pk_cols = ent.primary_key_columns()
+    let conflict_cols = if upsert_opts.conflict_columns.is_empty() {
+        pk_cols.clone()
+    } else {
+        upsert_opts.conflict_columns.clone()
+    }
+    if conflict_cols.is_empty() {
+        fail ProviderError.new(.ModelValidation, "Upsert requires a primary key or explicit conflict_columns")
+    }
+
+    let is_alt_target = !same_str_list(conflict_cols, pk_cols)
+    let conflict_set = Set.new<str>()
+    for c in conflict_cols { let _ = conflict_set.insert(c.clone()) }
+    let pk_set = Set.new<str>()
+    for c in pk_cols { let _ = pk_set.insert(c.clone()) }
+
+    // Determine staged columns & updateable columns:
+    // Alternate-target upserts omit AutoIncrement/DefaultSql OnAdd PK columns from staging & insert so DB applies defaults
+    let staged_cols: Vec<ColumnDef> = []
+    let update_cols: Vec<str> = []
+    let readback_gen_cols: Vec<str> = []
+
+    for col in ent.columns {
+        if col.value_gen is .Computed {
+            continue
+        }
+        let omit_for_alt_gen = is_alt_target && col.is_primary_key && (col.value_gen is .AutoIncrement | .DefaultSql)
+        if omit_for_alt_gen {
+            readback_gen_cols.push(col.name.clone())
+            continue
+        }
+        staged_cols.push(col.clone())
+        if !conflict_set.contains(col.name) && !pk_set.contains(col.name) {
+            update_cols.push(col.name.clone())
+        }
+    }
+
+    let ncols = if staged_cols.len() > 0 { staged_cols.len() } else { 1u64 }
+    let budget_rows = UPSERT_DEFAULT_CELL_BUDGET / ncols
+    let chunk_size = match upsert_opts.batch_size {
+        .Some(bs) if bs > 0 => bs,
+        _ => if budget_rows > 0 { budget_rows } else { 1u64 },
+    }
+
+    let use_merge = (upsert_opts.match_mode is .LogicalKeyMerge) || (caps.upsert_strategy is .Merge)
+    let needs_dedup = !(upsert_opts.input_mode is .DistinctConflictTargets)
+
+    let stage_id = std.sync.next_unique_id()
+    let stage_name = "__blood_upsert_stage_${stage_id}"
+    let qstage = quote_ident(stage_name)
+
+    // Create temp staging table with __ord for deterministic last-wins (or first-wins for key-only) dedup
+    let stage_col_defs: Vec<str> = ["\"__ord\" BIGINT"]
+    for c in staged_cols {
+        stage_col_defs.push("${quote_ident(c.name)} ${c.store_type}")
+    }
+    let _ = ctx.execute_sql("CREATE TEMP TABLE ${qstage} (${std.text.join(stage_col_defs, ", ")})")?
+    defer {
+        let _ = try ctx.execute_sql("DROP TABLE IF EXISTS ${qstage}")
+    }
+
+    let wrap_tx = ctx.options().enable_retry_on_failure
+    if wrap_tx {
+        let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    }
+
+    let batch_res = try {
+        let offset: u64 = 0
+        while offset < rows.len() {
+            let rem = rows.len() - offset
+            let count = if rem < chunk_size { rem } else { chunk_size }
+
+            let _ = ctx.execute_sql("DELETE FROM ${qstage}")?
+            ctx.connection().with_appender(stage_name) { mut app =>
+                for bi in 0..count {
+                    let row = rows[offset + bi]
+                    app.begin_row()?
+                    app.append_i64((offset + bi).to_i64())?
+                    for col in staged_cols {
+                        app.append_value(row.get_cloned(col.name) ?? .Null)?
+                    }
+                    app.end_row()?
+                }
+            } catch { e => fail ProviderError.from_driver(e) }
+
+            let col_list = std.text.join([quote_ident(c.name) for c in staged_cols], ", ")
+            let conflict_list = std.text.join([quote_ident(c) for c in conflict_cols], ", ")
+            let dedup_order = if update_cols.is_empty() { "ASC" } else { "DESC" }
+            let src_select = if needs_dedup {
+                "SELECT ${col_list} FROM ${qstage} QUALIFY ROW_NUMBER() OVER (PARTITION BY ${conflict_list} ORDER BY \"__ord\" ${dedup_order}) = 1"
+            } else {
+                "SELECT ${col_list} FROM ${qstage}"
+            }
+
+            if use_merge {
+                // Pre-mutation multi-match guard (prevents silently corrupting duplicate logical-key targets)
+                let join_cond = std.text.join(["\"__t\".${quote_ident(c)} = \"__s\".${quote_ident(c)}" for c in conflict_cols], " AND ")
+                let guard_sql = "SELECT COUNT(*)::BIGINT FROM (SELECT 1 FROM (${src_select}) AS \"__s\" INNER JOIN ${qtbl} AS \"__t\" ON ${join_cond} GROUP BY ${std.text.join(["\"__s\".${quote_ident(c)}" for c in conflict_cols], ", ")} HAVING COUNT(*) > 1) AS \"__dup\""
+                let guard_rows = execute_prepared_rows(ctx.connection(), guard_sql, [])?
+                if guard_rows[0][0] is .Int64(dups) && dups > 0 {
+                    fail ProviderError.new(.ConcurrencyConflict, "Upsert MERGE aborted: $dups staged conflict key(s) matched multiple existing target rows")
+                }
+
+                let merge_sql = if update_cols.is_empty() {
+                    "MERGE INTO ${qtbl} AS \"__t\" USING (${src_select}) AS \"__s\" ON ${join_cond} WHEN NOT MATCHED THEN INSERT (${col_list}) VALUES (${std.text.join(["\"__s\".${quote_ident(c.name)}" for c in staged_cols], ", ")})"
+                } else {
+                    let sets = std.text.join(["${quote_ident(c)} = \"__s\".${quote_ident(c)}" for c in update_cols], ", ")
+                    "MERGE INTO ${qtbl} AS \"__t\" USING (${src_select}) AS \"__s\" ON ${join_cond} WHEN MATCHED THEN UPDATE SET ${sets} WHEN NOT MATCHED THEN INSERT (${col_list}) VALUES (${std.text.join(["\"__s\".${quote_ident(c.name)}" for c in staged_cols], ", ")})"
+                }
+                let _ = ctx.execute_sql(merge_sql)?
+            } else {
+                let conflict_action = if update_cols.is_empty() {
+                    "DO NOTHING"
+                } else {
+                    let sets = std.text.join(["${quote_ident(c)} = EXCLUDED.${quote_ident(c)}" for c in update_cols], ", ")
+                    "DO UPDATE SET ${sets}"
+                }
+                let upsert_sql = "INSERT INTO ${qtbl} (${col_list}) ${src_select} ON CONFLICT (${conflict_list}) ${conflict_action}"
+                let _ = ctx.execute_sql(upsert_sql)?
+            }
+
+            // Alternate-target generated-key read-back into caller's rows
+            if !readback_gen_cols.is_empty() {
+                let rb_select = std.text.join(["\"__t\".${quote_ident(c)}" for c in readback_gen_cols], ", ")
+                let join_cond = std.text.join(["\"__t\".${quote_ident(c)} = \"__s\".${quote_ident(c)}" for c in conflict_cols], " AND ")
+                let rb_sql = "SELECT \"__s\".\"__ord\", ${rb_select} FROM ${qstage} AS \"__s\" INNER JOIN ${qtbl} AS \"__t\" ON ${join_cond}"
+                let rb_rows = execute_prepared_rows(ctx.connection(), rb_sql, [])?
+                for r in rb_rows {
+                    if r[0] is .Int64(ord) {
+                        let idx = ord.to_u64()
+                        if idx < rows.len() {
+                            let row_copy = rows[idx].clone()
+                            for gi in 0..readback_gen_cols.len() {
+                                row_copy.insert(readback_gen_cols[gi].clone(), r[gi + 1].clone())
+                            }
+                            vec_set(mut rows, idx, move row_copy)?
+                        }
+                    }
+                }
+            }
+
+            offset = offset + count
+        }
+        rows.len()
+    }
+
+    match batch_res {
+        .Ok(n) => {
+            if wrap_tx {
+                let _ = ctx.execute_sql("COMMIT")?
+            }
+            n
+        },
+        .Err(err) => {
+            if wrap_tx {
+                rollback_best_effort(ctx)
+            }
+            fail err
+        },
+    }
+}
+
+// --- 3. Typed ExportToParquet ---
+
+@derive(Copy, Eq, Show)
+pub enum ParquetCompression {
+    Uncompressed,
+    Snappy,
+    Gzip,
+    Zstd,
+}
+
+pub fn ParquetCompression.sql_name(c: ParquetCompression) -> str {
+    match c {
+        .Uncompressed => "UNCOMPRESSED",
+        .Snappy => "SNAPPY",
+        .Gzip => "GZIP",
+        .Zstd => "ZSTD",
+    }
+}
+
+@derive(Eq, Show)
+pub struct ParquetExportOptions {
+    pub compression: ParquetCompression
+    pub partition_by: Vec<str>
+    pub overwrite_or_ignore: bool
+    pub row_group_size: Option<u64>
+}
+
+pub fn ParquetExportOptions.default() -> ParquetExportOptions {
+    ParquetExportOptions {
+        compression: .Snappy
+        partition_by: []
+        overwrite_or_ignore: false
+        row_group_size: .None
+    }
+}
+
+pub fn ParquetExportOptions.with_compression(move o: ParquetExportOptions, compression: ParquetCompression) -> ParquetExportOptions {
+    ParquetExportOptions { compression, ..o }
+}
+
+pub fn ParquetExportOptions.with_partition_by(move o: ParquetExportOptions, move cols: Vec<str>) -> ParquetExportOptions {
+    ParquetExportOptions { partition_by: move cols, ..o }
+}
+
+pub fn ParquetExportOptions.with_overwrite_or_ignore(move o: ParquetExportOptions) -> ParquetExportOptions {
+    ParquetExportOptions { overwrite_or_ignore: true, ..o }
+}
+
+pub fn ParquetExportOptions.with_row_group_size(move o: ParquetExportOptions, size: u64) -> ParquetExportOptions {
+    ParquetExportOptions { row_group_size: .Some(size), ..o }
+}
+
+pub fn DbContext.export_to_parquet(
+    ctx: DbContext,
+    q: QueryBuilder,
+    dest_path: str,
+    export_opts: ParquetExportOptions,
+) needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    let start_ns = std.perf.now_ns()
+    DbDiagnostics.emit(OperationEventData {
+        event_id: .ParquetExportStarting
+        operation: "ExportToParquet"
+        target: dest_path.clone()
+        duration_us: 0
+        rows_affected: .None
+        error_message: .None
+    })
+
+    let run_res = try {
+        let plan = ctx.get_command_plan(q)?
+        let opts_parts: Vec<str> = [
+            "FORMAT PARQUET",
+            "COMPRESSION ${export_opts.compression.sql_name()}",
+        ]
+        if !export_opts.partition_by.is_empty() {
+            let pcols = std.text.join([quote_ident(c) for c in export_opts.partition_by], ", ")
+            opts_parts.push("PARTITION_BY (${pcols})")
+        }
+        if export_opts.overwrite_or_ignore {
+            opts_parts.push("OVERWRITE_OR_IGNORE true")
+        }
+        if export_opts.row_group_size is .Some(rgs) {
+            opts_parts.push("ROW_GROUP_SIZE ${rgs}")
+        }
+        let copy_sql = "COPY (${plan.command_text}) TO ${quote_sql_str(dest_path)} (${std.text.join(opts_parts, ", ")})"
+        let _ = execute_named_non_query(ctx.connection(), copy_sql, plan.parameters.view_of())?
+    }
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+    match run_res {
+        .Ok(_) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .ParquetExportCompleted
+                operation: "ExportToParquet"
+                target: dest_path.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .None
+            })
+        },
+        .Err(err) => {
+            DbDiagnostics.emit(OperationEventData {
+                event_id: .ParquetExportFailed
+                operation: "ExportToParquet"
+                target: dest_path.clone()
+                duration_us: elapsed_us
+                rows_affected: .None
+                error_message: .Some(err.message.clone())
+            })
+            fail err
+        },
+    }
+}
+
+priv fn same_str_list(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}

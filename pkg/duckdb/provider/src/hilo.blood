@@ -1,0 +1,153 @@
+namespace duckdb.provider
+
+// Client-side Hi-Lo Key Allocator (mirrors DuckDBHiLoBlockAllocator.cs & docs/DUCKLAKE.md#hi-lo-keys).
+// Reserves blocks of integer keys from a one-row counter table (`__blood_hilo` by default)
+// on a separate duplicated connection outside the caller's transaction so rollbacks never reuse keys.
+
+pub const DEFAULT_HILO_TABLE: str = "__blood_hilo"
+pub const DEFAULT_HILO_BLOCK_SIZE: i64 = 100
+
+@derive(Copy, Eq, Show)
+struct HiLoBlock {
+    next_id: i64
+    upper_bound: i64
+}
+
+pub linear struct HiLoAllocator {
+    priv blocks: std.sync.Shared<std.sync.Mutex<Map<str, HiLoBlock>>>
+}
+
+pub fn HiLoAllocator.new() -> HiLoAllocator {
+    HiLoAllocator { blocks: std.sync.Shared.new_mutex<Map<str, HiLoBlock>>(Map.new<str, HiLoBlock>()) }
+}
+
+pub fn HiLoAllocator.share(a: HiLoAllocator) -> HiLoAllocator {
+    HiLoAllocator { blocks: a.blocks.share() }
+}
+
+pub fn HiLoAllocator.close(move a: HiLoAllocator) {
+    let HiLoAllocator { blocks } = move a
+    std.sync.Shared.release_mutex(move blocks)
+}
+
+// Allocate `count` unique increasing i64 keys for `(counter_table, target_table, pk_col)`.
+pub fn HiLoAllocator.reserve_keys(
+    a: HiLoAllocator,
+    ctx: DbContext,
+    counter_table: str,
+    target_table: str,
+    pk_col: str,
+    block_size: i64,
+    count: u64,
+) -> Vec<i64> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !ctx.capabilities().supports_hilo_key_generation {
+        fail ProviderError.new(.UnsupportedOperation, "Hi-Lo key generation is not supported on ${ctx.capabilities().profile}")
+    }
+    if block_size <= 0 {
+        fail ProviderError.new(.InvalidOption, "Hi-Lo block_size must be positive")
+    }
+    let keys = Vec.with_capacity<i64>(count)
+    if count == 0 {
+        return keys
+    }
+    for _ in 0..count {
+        let next = a.next_key(ctx, counter_table, target_table, pk_col, block_size)?
+        keys.push(next)
+    }
+    keys
+}
+
+pub fn HiLoAllocator.next_key(
+    a: HiLoAllocator,
+    ctx: DbContext,
+    counter_table: str,
+    target_table: str,
+    pk_col: str,
+    block_size: i64,
+) -> i64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    // Fast path: consume from in-memory block if available
+    let cached: Option<i64> = std.sync.Shared.with_mutex(a.blocks) { mut map =>
+        let found: Option<HiLoBlock> = map.get_cloned(counter_table)
+        match found {
+            .Some(blk) if blk.next_id <= blk.upper_bound => {
+                let id = blk.next_id
+                map.insert(counter_table.clone(), HiLoBlock { next_id: id + 1, upper_bound: blk.upper_bound })
+                .Some(id)
+            },
+            _ => .None,
+        }
+    }
+    if cached is .Some(id) {
+        return id
+    }
+
+    // Slow path: reserve a fresh block on a separate duplicated connection (outside caller's tx)
+    let reserved = reserve_hilo_block_from_db(ctx.connection(), counter_table, target_table, pk_col, block_size)?
+    let first = reserved.next_id
+    std.sync.Shared.with_mutex(a.blocks) { mut map =>
+        map.insert(counter_table.clone(), HiLoBlock { next_id: first + 1, upper_bound: reserved.upper_bound })
+    }
+    first
+}
+
+priv fn reserve_hilo_block_from_db(
+    base_conn: duckdb.driver.Connection,
+    counter_table: str,
+    target_table: str,
+    pk_col: str,
+    block_size: i64,
+) -> HiLoBlock needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let dup = base_conn.duplicate() catch { e => fail ProviderError.from_driver(e) }
+    defer dup.close()
+
+    let qcounter = quote_ident(counter_table)
+    let qtarget = quote_ident(target_table)
+    let qpk = quote_ident(pk_col)
+
+    // Ensure one-row counter table exists
+    let _ = dup.execute("CREATE TABLE IF NOT EXISTS ${qcounter} (\"Id\" INTEGER, \"NextHi\" BIGINT)") catch { e => {
+        fail ProviderError.from_driver(e)
+    } }
+
+    // Seed above MAX(pk) on first use if empty
+    let row_cnt = dup.query_scalar("SELECT COUNT(*) FROM ${qcounter} WHERE \"Id\" = 1") catch { e => {
+        fail ProviderError.from_driver(e)
+    } }
+    if row_cnt is .Int64(0) {
+        let max_existing: i64 = 0
+        let max_res = try dup.query_scalar("SELECT COALESCE(MAX(${qpk}), 0)::BIGINT FROM ${qtarget}")
+        if max_res is .Ok(.Int64(m)) {
+            max_existing = m
+        }
+        let seed_next = max_existing + 1
+        let _ = dup.execute("INSERT INTO ${qcounter} VALUES (1, ${seed_next})") catch { e => {
+            fail ProviderError.from_driver(e)
+        } }
+    }
+
+    // Optimistic retry loop against concurrent writers claiming blocks
+    for attempt in 0..8 {
+        let cur_val = dup.query_scalar("SELECT \"NextHi\" FROM ${qcounter} WHERE \"Id\" = 1") catch { e => {
+            fail ProviderError.from_driver(e)
+        } }
+        let start = match cur_val {
+            .Int64(v) => v,
+            _ => fail ProviderError.new(.ModelValidation, "Corrupt Hi-Lo counter value in ${counter_table}"),
+        }
+        let next_start = start + block_size
+        let upd = try dup.execute("UPDATE ${qcounter} SET \"NextHi\" = ${next_start} WHERE \"Id\" = 1 AND \"NextHi\" = ${start}")
+        match upd {
+            .Ok(changed) => {
+                if changed == 1 {
+                    return HiLoBlock { next_id: start, upper_bound: next_start - 1 }
+                }
+            },
+            .Err(e) => {
+                if !e.is_write_conflict() || attempt == 7 {
+                    fail ProviderError.from_driver(e)
+                }
+            },
+        }
+    }
+    fail ProviderError.new(.ConcurrencyConflict, "Failed to reserve Hi-Lo block from ${counter_table} after retries")
+}

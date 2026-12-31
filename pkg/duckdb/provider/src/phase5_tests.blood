@@ -1,0 +1,579 @@
+namespace duckdb.provider
+
+priv fn make_row(pairs: [(str, duckdb.driver.DuckDbValue)]) -> Map<str, duckdb.driver.DuckDbValue> {
+    let m = Map.new<str, duckdb.driver.DuckDbValue>()
+    for p in pairs {
+        m.insert(p.0.clone(), p.1.clone())
+    }
+    m
+}
+
+test "EnsureCreated generates capability-aware DDL for Native and DuckLake profiles" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let item = EntityMeta.table("items")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("code", "VARCHAR"))
+            .with_column(ColumnDef.new("price", "DOUBLE").with_default_sql("0.0"))
+            .with_index(IndexDef { name: "ix_items_code", columns: ["code"], is_unique: true })
+
+        let nat_caps = EngineCapabilities.resolve(.Native, EngineVersion.parse("v2.0.1"))
+        let nat_sql = generate_create_table_sql(item, nat_caps)?
+        assert nat_sql.len() == 3
+        assert nat_sql[0].contains("CREATE SEQUENCE IF NOT EXISTS \"seq_items_id\"")
+        assert nat_sql[1].contains("PRIMARY KEY (\"id\")")
+        assert nat_sql[1].contains("DEFAULT nextval('seq_items_id')")
+        assert nat_sql[2].contains("CREATE UNIQUE INDEX IF NOT EXISTS \"ix_items_code\"")
+
+        // DuckLake entity (HiLo instead of AutoIncrement) omits constraints, sequences, and indexes
+        let lake_item = EntityMeta.table("lake_items")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_hilo())
+            .with_column(ColumnDef.new("code", "VARCHAR"))
+            .with_index(IndexDef { name: "ix_lake_code", columns: ["code"], is_unique: false })
+        let lake_caps = EngineCapabilities.resolve(.DuckLake, EngineVersion.parse("v2.0.1"))
+        let lake_sql = generate_create_table_sql(lake_item, lake_caps)?
+        assert lake_sql.len() == 1
+        assert !lake_sql[0].contains("PRIMARY KEY")
+        assert !lake_sql[0].contains("NOT NULL")
+        assert !lake_sql[0].contains("INDEX")
+
+        // Execute EnsureCreated against live DuckDB
+        let models = ModelRegistry.new()
+        models.register(move item)
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(), move models)?
+        defer ctx.close()
+
+        let ran = ctx.ensure_created()?
+        assert ran == 3
+        let _ = ctx.execute_sql("INSERT INTO \"items\" (\"code\") VALUES ('A1')")?
+        let rows = ctx.execute_query(
+            QueryBuilder.from_table("items")
+                .select([select_expr(col("id")), select_expr(col("code")), select_expr(col("price"))]),
+        )?.collect_and_close()?
+        assert rows.len() == 1
+        assert rows[0][0] is .Int64(1)
+        assert rows[0][1] is .Varchar("A1")
+    }
+}
+
+test "SaveChanges handles INSERT RETURNING, concurrency tokens, DELETE, and set-based ops" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let widget = EntityMeta.table("widgets")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("name", "VARCHAR"))
+            .with_column(ColumnDef.new("version", "INTEGER").as_concurrency_token())
+            .with_column(ColumnDef.new("score", "INTEGER"))
+
+        let models = ModelRegistry.new()
+        models.register(move widget)
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(), move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+
+        let ct = ChangeTracker.new()
+        let idx1 = ct.add("widgets", make_row([
+            ("name", .Varchar("alpha")),
+            ("version", .Int32(1)),
+            ("score", .Int32(10)),
+        ]))
+        let idx2 = ct.add("widgets", make_row([
+            ("name", .Varchar("beta")),
+            ("version", .Int32(1)),
+            ("score", .Int32(20)),
+        ]))
+
+        let res1 = ctx.save_changes(mut ct)?
+        assert res1.inserted == 2
+        assert res1.updated == 0
+        assert res1.deleted == 0
+        // Generated IDs written back via INSERT ... RETURNING
+        assert ct.entry(idx1).current.get_cloned("id") is .Some(.Int64(1))
+        assert ct.entry(idx2).current.get_cloned("id") is .Some(.Int64(2))
+
+        // Valid optimistic concurrency update
+        ct.set_value(idx1, "name", .Varchar("alpha-v2"))?
+        ct.set_value(idx1, "version", .Int32(2))?
+        let res2 = ctx.save_changes(mut ct)?
+        assert res2.updated == 1
+
+        // External concurrent update invalidates ct's snapshot version for idx1
+        let _ = ctx.execute_sql("UPDATE \"widgets\" SET \"version\" = 99 WHERE \"id\" = 1")?
+        ct.set_value(idx1, "score", .Int32(55))?
+        ct.set_value(idx1, "version", .Int32(3))?
+        let conflict = try ctx.save_changes(mut ct)
+        assert conflict.is_err()
+        if conflict is .Err(e) {
+            assert e.kind is .ConcurrencyConflict
+        }
+
+        // Fresh tracker delete of widget #2
+        let ct2 = ChangeTracker.new()
+        let d_idx = ct2.attach_unchanged("widgets", make_row([
+            ("id", .Int64(2)),
+            ("name", .Varchar("beta")),
+            ("version", .Int32(1)),
+            ("score", .Int32(20)),
+        ]))
+        ct2.mark_deleted(d_idx)?
+        let res3 = ctx.save_changes(mut ct2)?
+        assert res3.deleted == 1
+
+        // Set-based ExecuteUpdate & ExecuteDelete
+        let upd_n = ctx.execute_update(
+            "widgets",
+            [SetAssignment { column: "score", expr: col("score").add(lit_i64(5)) }],
+            .Some(col("id").eq(named_param("wid", .Int64(1)))),
+        )?
+        assert upd_n == 1
+        let rows = ctx.execute_query(
+            QueryBuilder.from_table("widgets").select([select_expr(col("score"))]),
+        )?.collect_and_close()?
+        assert rows.len() == 1
+        assert rows[0][0] is .Int32(15)
+
+        let del_n = ctx.execute_delete("widgets", .Some(col("score").gt(lit_i64(10))))?
+        assert del_n == 1
+        let empty_rows = ctx.execute_query(
+            QueryBuilder.from_table("widgets").select([select_expr(col("id"))]),
+        )?.collect_and_close()?
+        assert empty_rows.is_empty()
+    }
+}
+
+test "Dual-role FK update planner preserves scalar and unchanged-FK updates while enforcing real FK changes" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let categories = EntityMeta.table("categories")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("title", "VARCHAR"))
+
+        // Dual-role table: outbound FK to categories + referenced by order_items
+        let products = EntityMeta.table("products")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("category_id", "INTEGER"))
+            .with_column(ColumnDef.new("name", "VARCHAR"))
+            .with_foreign_key(ForeignKeyDef {
+                name: "fk_products_cat"
+                columns: ["category_id"]
+                principal_table: "categories"
+                principal_columns: ["id"]
+                is_struct_fk: false
+            })
+
+        let order_items = EntityMeta.table("order_items")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("product_id", "INTEGER"))
+            .with_foreign_key(ForeignKeyDef {
+                name: "fk_oi_prod"
+                columns: ["product_id"]
+                principal_table: "products"
+                principal_columns: ["id"]
+                is_struct_fk: false
+            })
+
+        let models = ModelRegistry.new()
+        models.register(move categories)
+        models.register(move products)
+        models.register(move order_items)
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(), move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+
+        let _ = ctx.execute_sql("INSERT INTO \"categories\" VALUES (1, 'Books'), (2, 'Games')")?
+        let _ = ctx.execute_sql("INSERT INTO \"products\" VALUES (10, 1, 'Dune')")?
+        let _ = ctx.execute_sql("INSERT INTO \"order_items\" VALUES (100, 10)")?
+
+        // 1. Scalar update on referenced dual-role row succeeds
+        let ct = ChangeTracker.new()
+        let p_idx = ct.attach_unchanged("products", make_row([
+            ("id", .Int32(10)),
+            ("category_id", .Int32(1)),
+            ("name", .Varchar("Dune")),
+        ]))
+        ct.set_value(p_idx, "name", .Varchar("Dune Messiah"))?
+        let r1 = ctx.save_changes(mut ct)?
+        assert r1.updated == 1
+
+        // 2. Scalar update + explicitly touched UNCHANGED outbound FK omits unchanged FK and succeeds
+        ct.set_value(p_idx, "name", .Varchar("Children of Dune"))?
+        ct.set_value(p_idx, "category_id", .Int32(1))?
+        let r2 = ctx.save_changes(mut ct)?
+        assert r2.updated == 1
+
+        // 3. Sole explicitly touched UNCHANGED outbound FK uses IS DISTINCT FROM guard + probe and succeeds
+        ct.set_value(p_idx, "category_id", .Int32(1))?
+        let r3 = ctx.save_changes(mut ct)?
+        assert r3.updated == 1
+
+        // 4. Genuine reassignment of outbound FK while child row exists fails cleanly (DuckDB FK restriction)
+        ct.set_value(p_idx, "category_id", .Int32(2))?
+        let bad_fk = try ctx.save_changes(mut ct)
+        assert bad_fk.is_err()
+    }
+}
+
+test "Opt-in atomic write batching for Insert, Update, and Delete validates concurrency" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let notes = EntityMeta.table("notes")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("body", "VARCHAR"))
+            .with_column(ColumnDef.new("tag", "VARCHAR"))
+
+        let opts = ProviderOptions.in_memory()
+            .with_bulk_insert_batching()
+            .with_bulk_update_batching()
+            .with_bulk_delete_batching()
+            .with_max_batch_size(10)
+
+        let models = ModelRegistry.new()
+        models.register(move notes)
+        let ctx = DbContext.open_with_models(move opts, move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+
+        // Batched INSERT ... VALUES (...), (...) RETURNING id
+        let ct = ChangeTracker.new()
+        for i in 1..6 {
+            let _ = ct.add("notes", make_row([
+                ("body", .Varchar("note-${i}")),
+                ("tag", .Varchar("init")),
+            ]))
+        }
+        let ins = ctx.save_changes(mut ct)?
+        assert ins.inserted == 5
+        assert ct.entry(0).current.get_cloned("id") is .Some(.Int64(1))
+        assert ct.entry(4).current.get_cloned("id") is .Some(.Int64(5))
+
+        // Batched UPDATE ... FROM VALUES
+        for i in 0..5 {
+            ct.set_value(i, "tag", .Varchar("updated"))?
+        }
+        let upd = ctx.save_changes(mut ct)?
+        assert upd.updated == 5
+
+        // Batched UPDATE rejects atomically if any row in batch is missing
+        let _ = ctx.execute_sql("DELETE FROM \"notes\" WHERE \"id\" = 3")?
+        ct.set_value(0, "body", .Varchar("should-rollback"))?
+        ct.set_value(2, "body", .Varchar("missing-row"))?
+        let bad_upd = try ctx.save_changes(mut ct)
+        assert bad_upd.is_err()
+        if bad_upd is .Err(e) {
+            assert e.kind is .ConcurrencyConflict
+        }
+        // Verify note 1 was NOT mutated
+        let n1 = ctx.execute_query(
+            QueryBuilder.from_table("notes")
+                .select([select_expr(col("body"))])
+                .filter(col("id").eq(lit_i64(1))),
+        )?.collect_and_close()?
+        assert n1[0][0] is .Varchar("note-1")
+
+        // Batched DELETE ... WHERE pk IN (...)
+        let ct_del = ChangeTracker.new()
+        let d1 = ct_del.attach_unchanged("notes", make_row([("id", .Int64(1)), ("body", .Varchar("note-1")), ("tag", .Varchar("updated"))]))
+        let d2 = ct_del.attach_unchanged("notes", make_row([("id", .Int64(2)), ("body", .Varchar("note-2")), ("tag", .Varchar("updated"))]))
+        ct_del.mark_deleted(d1)?
+        ct_del.mark_deleted(d2)?
+        let del = ctx.save_changes(mut ct_del)?
+        assert del.deleted == 2
+
+        // Batched DELETE rejects atomically if any target row is missing
+        let ct_bad_del = ChangeTracker.new()
+        let bd1 = ct_bad_del.attach_unchanged("notes", make_row([("id", .Int64(4)), ("body", .Varchar("note-4")), ("tag", .Varchar("updated"))]))
+        let bd2 = ct_bad_del.attach_unchanged("notes", make_row([("id", .Int64(999)), ("body", .Varchar("ghost")), ("tag", .Varchar("updated"))]))
+        ct_bad_del.mark_deleted(bd1)?
+        ct_bad_del.mark_deleted(bd2)?
+        let bad_del = try ctx.save_changes(mut ct_bad_del)
+        assert bad_del.is_err()
+        // Verify row 4 still exists
+        let rem = ctx.execute_query(
+            QueryBuilder.from_table("notes")
+                .select([select_expr(col("id"))])
+                .order_by(col("id"), false),
+        )?.collect_and_close()?
+        assert rem.len() == 2
+        assert rem[0][0] is .Int64(4)
+        assert rem[1][0] is .Int64(5)
+    }
+}
+
+test "HiLoAllocator seeds above MAX(pk) and preserves keys across transaction rollback" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let events = EntityMeta.table("hilo_events")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_hilo())
+            .with_column(ColumnDef.new("label", "VARCHAR"))
+
+        let models = ModelRegistry.new()
+        models.register(move events)
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(), move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+
+        // Seed pre-existing row with id = 50
+        let _ = ctx.execute_sql("INSERT INTO \"hilo_events\" VALUES (50, 'seed')")?
+
+        let hilo = HiLoAllocator.new()
+        defer hilo.close()
+
+        // Allocate inside a caller transaction that subsequently rolls back
+        let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+        let k1 = hilo.next_key(ctx, DEFAULT_HILO_TABLE, "hilo_events", "id", 10)?
+        assert k1 == 51
+        let _ = ctx.execute_sql("ROLLBACK")?
+
+        // Fresh allocator reads counter table from DB; block [51..60] was committed on dup conn so next block starts at 61
+        let hilo2 = HiLoAllocator.new()
+        defer hilo2.close()
+        let k2 = hilo2.next_key(ctx, DEFAULT_HILO_TABLE, "hilo_events", "id", 10)?
+        assert k2 == 61
+
+        // SaveChanges using HiLo
+        let ct = ChangeTracker.new()
+        let i0 = ct.add("hilo_events", make_row([("label", .Varchar("ev-a"))]))
+        let i1 = ct.add("hilo_events", make_row([("label", .Varchar("ev-b"))]))
+        let saved = ctx.save_changes_with_hilo(mut ct, hilo2)?
+        assert saved.inserted == 2
+        assert ct.entry(i0).current.get_cloned("id") is .Some(.Int64(62))
+        assert ct.entry(i1).current.get_cloned("id") is .Some(.Int64(63))
+    }
+}
+
+test "execute_with_retry replays write conflicts and fails immediately on non-conflicts" {
+    let opts = ProviderOptions.in_memory().with_retry_on_failure(3, 1)
+
+    let attempts: u32 = 0
+    let val = execute_with_retry<i64>(opts) { =>
+        attempts = attempts + 1
+        if attempts < 3 {
+            .Err(ProviderError.from_driver(duckdb.driver.DuckDbError.new(
+                .Transaction,
+                "TransactionContext Error: Conflict on tuple deletion",
+            )))
+        } else {
+            .Ok(42i64)
+        }
+    }?
+    assert val == 42
+    assert attempts == 3
+
+    // Non-conflict error must NOT retry
+    let bad_attempts: u32 = 0
+    let fail_res = try execute_with_retry<i64>(opts) { =>
+        bad_attempts = bad_attempts + 1
+        .Err(ProviderError.new(.QueryTranslation, "syntax error"))
+    }
+    assert fail_res.is_err()
+    assert bad_attempts == 1
+}
+
+test "BulkInsert streams 10,000 rows via Appender with multi-chunk key reservation and diagnostics" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        let readings = EntityMeta.table("readings")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("sensor", "VARCHAR"))
+            .with_column(ColumnDef.new("val", "DOUBLE"))
+
+        let sink = DiagnosticsSink.new()
+        defer sink.close()
+
+        provide { DbDiagnostics.Capture(sink) } {
+            let models = ModelRegistry.new()
+            models.register(readings.clone())
+            let ctx = DbContext.open_with_models(ProviderOptions.in_memory(), move models)?
+            defer ctx.close()
+            let _ = ctx.ensure_created()?
+
+            // 10,000 rows > 8,192 chunk size -> exercises two sequence key-reservation chunks
+            let rows = Vec.with_capacity<Map<str, duckdb.driver.DuckDbValue>>(10000)
+            for i in 0..10000 {
+                rows.push(make_row([
+                    ("sensor", .Varchar("s-${i % 8}")),
+                    ("val", .Double(i.to_f64() * 0.5)),
+                ]))
+            }
+
+            let inserted = ctx.bulk_insert(readings, mut rows)?
+            assert inserted == 10000
+            assert rows[0].get_cloned("id") is .Some(.Int64(1))
+            assert rows[8191].get_cloned("id") is .Some(.Int64(8192))
+            assert rows[8192].get_cloned("id") is .Some(.Int64(8193))
+            assert rows[9999].get_cloned("id") is .Some(.Int64(10000))
+
+            let cnt = ctx.execute_query(
+                QueryBuilder.from_table("readings").select([select_as(fn_count_all(), "cnt")]),
+            )?.collect_and_close()?
+            assert cnt[0][0] is .Int64(10000)
+        }
+
+        let evs = sink.snapshot()
+        assert evs.len() == 2
+        assert evs[0].event_id is .BulkInsertStarting
+        assert evs[1].event_id is .BulkInsertCompleted
+        assert evs[1].rows_affected == .Some(10000)
+    }
+}
+
+test "Upsert supports PK target, alternate target with read-back, dedup, and LogicalKeyMerge guard" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let catalog = EntityMeta.table("catalog")
+            .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("sku", "VARCHAR"))
+            .with_column(ColumnDef.new("price", "INTEGER"))
+            .with_index(IndexDef { name: "ux_catalog_sku", columns: ["sku"], is_unique: true })
+
+        let models = ModelRegistry.new()
+        models.register(catalog.clone())
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(), move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+
+        // 1. Alternate-target upsert by sku with intra-batch duplicate (last-wins) + AutoIncrement ID read-back
+        let batch1: Vec<Map<str, duckdb.driver.DuckDbValue>> = [
+            make_row([("sku", .Varchar("SKU-1")), ("price", .Int32(100))]),
+            make_row([("sku", .Varchar("SKU-1")), ("price", .Int32(125))]),
+            make_row([("sku", .Varchar("SKU-2")), ("price", .Int32(200))]),
+        ]
+        let _ = ctx.upsert(catalog, mut batch1, UpsertOptions.by_columns(["sku"]))?
+        assert batch1[0].get_cloned("id") is .Some(.Int64(_))
+        assert batch1[2].get_cloned("id") is .Some(.Int64(_))
+
+        let check1 = ctx.execute_query(
+            QueryBuilder.from_table("catalog")
+                .select([select_expr(col("sku")), select_expr(col("price"))])
+                .order_by(col("sku"), false),
+        )?.collect_and_close()?
+        assert check1.len() == 2
+        assert check1[0][1] is .Int32(125)
+        assert check1[1][1] is .Int32(200)
+
+        // 2. PK-target upsert updates existing row and inserts new row
+        let id_sku1 = batch1[0].get_cloned("id") ?? .Int64(1)
+        let batch2: Vec<Map<str, duckdb.driver.DuckDbValue>> = [
+            make_row([("id", id_sku1), ("sku", .Varchar("SKU-1")), ("price", .Int32(150))]),
+            make_row([("id", .Int64(99)), ("sku", .Varchar("SKU-99")), ("price", .Int32(990))]),
+        ]
+        let _ = ctx.upsert(
+            catalog,
+            mut batch2,
+            UpsertOptions.by_primary_key().with_input_mode(.DistinctConflictTargets),
+        )?
+        let check2 = ctx.execute_query(
+            QueryBuilder.from_table("catalog")
+                .select([select_expr(col("sku")), select_expr(col("price"))])
+                .order_by(col("sku"), false),
+        )?.collect_and_close()?
+        assert check2.len() == 3
+        assert check2[0][1] is .Int32(150)
+        assert check2[2][0] is .Varchar("SKU-99")
+
+        // 3. LogicalKeyMerge on a non-unique table + pre-mutation duplicate target guard
+        let logs = EntityMeta.table("metric_logs")
+            .with_column(ColumnDef.new("metric_key", "VARCHAR"))
+            .with_column(ColumnDef.new("val", "INTEGER"))
+        let _ = ctx.ensure_entity_created(logs)?
+        let _ = ctx.execute_sql("INSERT INTO \"metric_logs\" VALUES ('cpu', 10)")?
+
+        let m_rows: Vec<Map<str, duckdb.driver.DuckDbValue>> = [
+            make_row([("metric_key", .Varchar("cpu")), ("val", .Int32(42))]),
+            make_row([("metric_key", .Varchar("mem")), ("val", .Int32(80))]),
+        ]
+        let _ = ctx.upsert(
+            logs,
+            mut m_rows,
+            UpsertOptions.by_columns(["metric_key"]).with_match_mode(.LogicalKeyMerge),
+        )?
+        let m_check = ctx.execute_query(
+            QueryBuilder.from_table("metric_logs")
+                .select([select_expr(col("metric_key")), select_expr(col("val"))])
+                .order_by(col("metric_key"), false),
+        )?.collect_and_close()?
+        assert m_check.len() == 2
+        assert m_check[0][1] is .Int32(42)
+        assert m_check[1][1] is .Int32(80)
+
+        // Inject duplicate target key -> MERGE guard MUST fail with ConcurrencyConflict before mutating
+        let _ = ctx.execute_sql("INSERT INTO \"metric_logs\" VALUES ('cpu', 99)")?
+        let dup_rows: Vec<Map<str, duckdb.driver.DuckDbValue>> = [
+            make_row([("metric_key", .Varchar("cpu")), ("val", .Int32(500))]),
+        ]
+        let dup_err = try ctx.upsert(
+            logs,
+            mut dup_rows,
+            UpsertOptions.by_columns(["metric_key"]).with_match_mode(.LogicalKeyMerge),
+        )
+        assert dup_err.is_err()
+        if dup_err is .Err(e) {
+            assert e.kind is .ConcurrencyConflict
+        }
+    }
+}
+
+test "ExportToParquet exports parameterized query with ZSTD compression and reads back" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_blood_parquet_")?
+        defer dir.close()?
+
+        let out_file = dir.join("high_sales.parquet")?
+        let part_dir = dir.join("sales_by_region")?
+
+        let sink = DiagnosticsSink.new()
+        defer sink.close()
+
+        provide { DbDiagnostics.Capture(sink) } {
+            let sales = EntityMeta.table("sales")
+                .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+                .with_column(ColumnDef.new("region", "VARCHAR"))
+                .with_column(ColumnDef.new("amount", "DOUBLE"))
+
+            let models = ModelRegistry.new()
+            models.register(move sales)
+            let ctx = DbContext.open_with_models(ProviderOptions.in_memory(), move models)?
+            defer ctx.close()
+            let _ = ctx.ensure_created()?
+            let _ = ctx.execute_sql("INSERT INTO \"sales\" VALUES (1, 'US', 100.0), (2, 'EU', 250.0), (3, 'US', 50.0), (4, 'APAC', 400.0)")?
+
+            let q = QueryBuilder.from_table("sales")
+                .select([select_expr(col("id")), select_expr(col("region")), select_expr(col("amount"))])
+                .filter(col("amount").ge(named_param("min_amt", .Double(100.0))))
+                .order_by(col("id"), false)
+
+            ctx.export_to_parquet(
+                q,
+                out_file,
+                ParquetExportOptions.default().with_compression(.Zstd),
+            )?
+
+            // Read exported Parquet back via QueryBuilder.from_parquet
+            let back = ctx.execute_query(
+                QueryBuilder.from_parquet(out_file)
+                    .select([select_expr(col("id")), select_expr(col("region")), select_expr(col("amount"))])
+                    .order_by(col("id"), false),
+            )?.collect_and_close()?
+            assert back.len() == 3
+            assert back[0][0] is .Int32(1)
+            assert back[1][0] is .Int32(2)
+            assert back[2][0] is .Int32(4)
+
+            // Partitioned Parquet directory export
+            ctx.export_to_parquet(
+                QueryBuilder.from_table("sales")
+                    .select([select_expr(col("id")), select_expr(col("region")), select_expr(col("amount"))]),
+                part_dir,
+                ParquetExportOptions.default()
+                    .with_compression(.Zstd)
+                    .with_partition_by(["region"])
+                    .with_overwrite_or_ignore(),
+            )?
+            let part_back = ctx.execute_query(
+                QueryBuilder.from_parquet("${part_dir}/**/*.parquet")
+                    .select([select_as(fn_count_all(), "cnt")]),
+            )?.collect_and_close()?
+            assert part_back[0][0] is .Int64(4)
+        }
+
+        let evs = sink.snapshot()
+        assert evs.len() == 4
+        assert evs[0].event_id is .ParquetExportStarting
+        assert evs[1].event_id is .ParquetExportCompleted
+        assert evs[2].event_id is .ParquetExportStarting
+        assert evs[3].event_id is .ParquetExportCompleted
+    }
+}

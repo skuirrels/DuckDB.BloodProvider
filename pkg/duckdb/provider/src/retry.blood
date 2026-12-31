@@ -1,0 +1,48 @@
+namespace duckdb.provider
+
+// Write-Write Conflict Retry Strategy (mirrors DuckDBRetryingExecutionStrategy.cs).
+// Replays ONLY genuine DuckDB/DuckLake write-write conflicts with bounded backoff;
+// constraint violations, aborted transactions, and all other errors fail immediately.
+
+pub fn execute_with_retry<R>(
+    opts: ProviderOptions,
+    body: () -> Result<R, ProviderError>,
+) -> R fails { ProviderError } {
+    if !opts.enable_retry_on_failure || opts.max_retry_count == 0 {
+        return body()?
+    }
+
+    let max_attempts = opts.max_retry_count + 1
+    let attempt: u32 = 0
+    loop {
+        match body() {
+            .Ok(val) => return val,
+            .Err(err) => {
+                attempt = attempt + 1
+                if !err.is_write_conflict() || attempt >= max_attempts {
+                    fail err
+                }
+                // Bounded exponential backoff (25ms, 50ms, 100ms, ... capped at max_retry_delay_ms)
+                let delay_ms = compute_backoff_ms(attempt, opts.max_retry_delay_ms)
+                if delay_ms > 0 {
+                    busy_wait_us(delay_ms * 1000u64)
+                }
+            },
+        }
+    }
+}
+
+pub fn compute_backoff_ms(attempt_1based: u32, max_delay_ms: u64) -> u64 {
+    if max_delay_ms == 0 {
+        return 0
+    }
+    let shift: u64 = if attempt_1based > 1 { (attempt_1based - 1).to_u64() } else { 0 }
+    let capped_shift: u64 = if shift > 10 { 10 } else { shift }
+    let raw = 25u64 << capped_shift
+    if raw > max_delay_ms { max_delay_ms } else { raw }
+}
+
+priv fn busy_wait_us(us: u64) {
+    let target_ns = std.perf.now_ns() + (us * 1000u64)
+    while std.perf.now_ns() < target_ns {}
+}

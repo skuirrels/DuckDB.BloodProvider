@@ -1,0 +1,133 @@
+namespace duckdb.provider
+
+// Capability-aware schema provisioning (mirrors DuckDBDatabaseCreator / EnsureCreated).
+
+pub fn sequence_name_for(table: str, col: str) -> str {
+    "seq_${table}_${col}"
+}
+
+pub fn qualified_table_name(schema: Option<str>, table: str) -> str {
+    match schema {
+        .Some(s) => "${quote_ident(s)}.${quote_ident(table)}",
+        .None => quote_ident(table),
+    }
+}
+
+pub fn generate_create_table_sql(entity: EntityMeta, caps: EngineCapabilities) -> Vec<str> fails { ProviderError } {
+    entity.validate(caps)?
+    let stmts: Vec<str> = []
+
+    let (schema, table) = match entity.source {
+        .Physical { schema, table } => (schema.clone(), table.clone()),
+        _ => return stmts, // File-backed and view entities are not created as physical tables
+    }
+
+    if schema is .Some(sc) {
+        stmts.push("CREATE SCHEMA IF NOT EXISTS ${quote_ident(sc)}")
+    }
+
+    // 1. Sequences for AutoIncrement columns (when supported by engine profile)
+    if caps.supports_sequences {
+        for col in entity.columns {
+            if col.value_gen is .AutoIncrement {
+                let seq = sequence_name_for(table, col.name)
+                stmts.push("CREATE SEQUENCE IF NOT EXISTS ${quote_ident(seq)} START 1")
+            }
+        }
+    }
+
+    // 2. CREATE TABLE IF NOT EXISTS (...)
+    let col_defs: Vec<str> = []
+    let pk_cols: Vec<str> = []
+    for col in entity.columns {
+        let def = std.bytes.Bytes.with_capacity(64)
+        def.push_str(quote_ident(col.name))
+        def.push_str(" ")
+        def.push_str(col.store_type)
+        if !col.nullable && caps.supports_schema_constraints {
+            def.push_str(" NOT NULL")
+        }
+        if col.value_gen is .AutoIncrement && caps.supports_sequences {
+            let seq = sequence_name_for(table, col.name)
+            def.push_str(" DEFAULT nextval(")
+            def.push_str(quote_sql_str(seq))
+            def.push_str(")")
+        } else if col.default_sql is .Some(dsql) && caps.supports_sql_default_expressions {
+            def.push_str(" DEFAULT ")
+            def.push_str(dsql)
+        }
+        if col.is_primary_key {
+            pk_cols.push(col.name.clone())
+        }
+        let s = bytes_to_sql(def)?
+        col_defs.push(move s)
+    }
+
+    if caps.supports_schema_constraints {
+        if !pk_cols.is_empty() {
+            let qpk: Vec<str> = [quote_ident(c) for c in pk_cols]
+            let joined = std.text.join(qpk, ", ")
+            col_defs.push("PRIMARY KEY (${joined})")
+        }
+        for fk in entity.foreign_keys {
+            if fk.is_struct_fk {
+                continue
+            }
+            let fk_cols = std.text.join([quote_ident(c) for c in fk.columns], ", ")
+            let ref_cols = std.text.join([quote_ident(c) for c in fk.principal_columns], ", ")
+            // DuckDB enforces FKs with NO ACTION / RESTRICT only (no CASCADE)
+            col_defs.push("FOREIGN KEY (${fk_cols}) REFERENCES ${quote_ident(fk.principal_table)} (${ref_cols})")
+        }
+    }
+
+    let body = std.text.join(col_defs, ", ")
+    let qtbl = qualified_table_name(schema, table)
+    stmts.push("CREATE TABLE IF NOT EXISTS ${qtbl} (${body})")
+
+    // 3. Indexes (omitted on DuckLake where physical indexes are unsupported)
+    if caps.supports_indexes {
+        for idx in entity.indexes {
+            let unique_kw = if idx.is_unique { "UNIQUE " } else { "" }
+            let cols = std.text.join([quote_ident(c) for c in idx.columns], ", ")
+            stmts.push("CREATE ${unique_kw}INDEX IF NOT EXISTS ${quote_ident(idx.name)} ON ${qtbl} (${cols})")
+        }
+    }
+
+    stmts
+}
+
+pub fn DbContext.ensure_created(ctx: DbContext) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let executed: u64 = 0
+    for ent in ctx.models().entities {
+        let stmts = generate_create_table_sql(ent, ctx.capabilities())?
+        for sql in stmts {
+            let _ = ctx.execute_sql(sql)?
+            executed = executed + 1
+        }
+    }
+    executed
+}
+
+pub fn DbContext.ensure_entity_created(ctx: DbContext, entity: EntityMeta) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let stmts = generate_create_table_sql(entity, ctx.capabilities())?
+    let executed: u64 = 0
+    for sql in stmts {
+        let _ = ctx.execute_sql(sql)?
+        executed = executed + 1
+    }
+    executed
+}
+
+priv fn bytes_to_sql(b: std.bytes.Bytes) -> str fails { ProviderError } {
+    b.to_str() catch { std.Malformed { .. } => fail ProviderError.new(.QueryTranslation, "Generated SQL contained invalid UTF-8") }
+}
+
+priv fn rollback_best_effort(ctx: DbContext) needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    match try ctx.execute_sql("ROLLBACK") {
+        .Ok(_) => (),
+        .Err(rb_err) => {
+            // Preserve the primary error while ensuring aborted transactions unwind cleanly.
+            let _ = rb_err.kind
+        },
+    }
+}

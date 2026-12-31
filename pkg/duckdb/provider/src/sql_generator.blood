@@ -36,7 +36,7 @@ struct SqlBuildState {
     ci_comparisons: bool
 }
 
-priv fn SqlBuildState.new(opts: ProviderOptions) -> SqlBuildState {
+priv fn new_sql_build_state(opts: ProviderOptions) -> SqlBuildState {
     SqlBuildState {
         buf: std.bytes.Bytes.with_capacity(256)
         params: []
@@ -65,7 +65,7 @@ pub fn compile_query(q: QueryBuilder, opts: ProviderOptions) -> CompiledSql fail
     if q.is_split_query {
         fail ProviderError.new(.SplitQueryNotSupported, "Split queries cannot be compiled into a single SQL command")
     }
-    let st = SqlBuildState.new(opts)
+    let st = new_sql_build_state(opts)
     emit_query(mut st, q)?
     let sql = st.buf.to_str() catch { std.Malformed { .. } => {
         fail ProviderError.new(.QueryTranslation, "Generated SQL contained invalid UTF-8")

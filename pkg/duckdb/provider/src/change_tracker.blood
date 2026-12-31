@@ -1,0 +1,203 @@
+namespace duckdb.provider
+
+// Explicit pay-as-you-go Change Tracker (mirrors EF Core ChangeTracker).
+// Tracks Added / Modified / Deleted / Unchanged entity rows with original-value snapshots
+// for dirty-column detection, optimistic concurrency tokens, and Dual-Role FK analysis.
+
+@derive(Copy, Eq, Show)
+pub enum EntityState {
+    Unchanged,
+    Added,
+    Modified,
+    Deleted,
+}
+
+@derive(Show)
+pub struct TrackedEntry {
+    pub entity_name: str
+    pub state: EntityState
+    pub original: Map<str, duckdb.driver.DuckDbValue>
+    pub current: Map<str, duckdb.driver.DuckDbValue>
+    pub explicitly_modified: Set<str>
+}
+
+pub fn TrackedEntry.get(e: TrackedEntry, col: str) -> Option<duckdb.driver.DuckDbValue> {
+    e.current.get_cloned(col)
+}
+
+@derive(Show)
+pub struct ChangeTracker {
+    pub entries: Vec<TrackedEntry>
+}
+
+pub fn ChangeTracker.new() -> ChangeTracker {
+    ChangeTracker { entries: [] }
+}
+
+pub fn ChangeTracker.add(
+    mut ct: ChangeTracker,
+    move entity_name: str,
+    move row: Map<str, duckdb.driver.DuckDbValue>,
+) -> u64 {
+    let idx = ct.entries.len()
+    ct.entries.push(TrackedEntry {
+        entity_name
+        state: .Added
+        original: Map.new<str, duckdb.driver.DuckDbValue>()
+        current: move row
+        explicitly_modified: Set.new<str>()
+    })
+    idx
+}
+
+pub fn ChangeTracker.attach_unchanged(
+    mut ct: ChangeTracker,
+    move entity_name: str,
+    move row: Map<str, duckdb.driver.DuckDbValue>,
+) -> u64 {
+    let idx = ct.entries.len()
+    let snap = row.clone()
+    ct.entries.push(TrackedEntry {
+        entity_name
+        state: .Unchanged
+        original: move snap
+        current: move row
+        explicitly_modified: Set.new<str>()
+    })
+    idx
+}
+
+priv fn vec_set<T: std.Storable>(mut v: Vec<T>, idx: u64, move val: T) fails { ProviderError } {
+    let _ = std.Vec.replace(mut v, idx, move val) catch {
+        std.NotFound { .. } => fail ProviderError.new(.InvalidOption, "Index $idx out of bounds"),
+    }
+}
+
+pub fn ChangeTracker.set_value(
+    mut ct: ChangeTracker,
+    entry_idx: u64,
+    move col: str,
+    move value: duckdb.driver.DuckDbValue,
+) fails { ProviderError } {
+    if entry_idx >= ct.entries.len() {
+        fail ProviderError.new(.InvalidOption, "Tracked entry index $entry_idx out of bounds")
+    }
+    let e = ct.entries[entry_idx].clone()
+    let cname = col.clone()
+    e.current.insert(move col, move value)
+    let _ = e.explicitly_modified.insert(move cname)
+    if e.state is .Unchanged {
+        e.state = .Modified
+    }
+    vec_set(mut ct.entries, entry_idx, move e)?
+}
+
+pub fn ChangeTracker.mark_deleted(mut ct: ChangeTracker, entry_idx: u64) fails { ProviderError } {
+    if entry_idx >= ct.entries.len() {
+        fail ProviderError.new(.InvalidOption, "Tracked entry index $entry_idx out of bounds")
+    }
+    let e = ct.entries[entry_idx].clone()
+    e.state = .Deleted
+    vec_set(mut ct.entries, entry_idx, move e)?
+}
+
+pub fn ChangeTracker.clear(mut ct: ChangeTracker) {
+    ct.entries.clear()
+}
+
+pub fn ChangeTracker.entry(ct: ChangeTracker, idx: u64) -> view TrackedEntry from { ct } {
+    ct.entries[idx]
+}
+
+// Accept all changes after a successful SaveChanges commit:
+// Added/Modified become Unchanged with refreshed original snapshots; Deleted are removed.
+pub fn ChangeTracker.accept_all_changes(mut ct: ChangeTracker) {
+    let old = std.mem.take(mut ct.entries)
+    let kept: Vec<TrackedEntry> = []
+    for e in move old {
+        match e.state {
+            .Deleted => (),
+            _ => {
+                let snap = e.current.clone()
+                kept.push(TrackedEntry {
+                    entity_name: move e.entity_name
+                    state: .Unchanged
+                    original: move snap
+                    current: move e.current
+                    explicitly_modified: Set.new<str>()
+                })
+            },
+        }
+    }
+    ct.entries = move kept
+}
+
+// Deep value equality for dirty-column detection (covers scalars, decimals, UUIDs, nested LISTs, MAPs, STRUCTs).
+pub fn values_equal(a: duckdb.driver.DuckDbValue, b: duckdb.driver.DuckDbValue) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int8(x), .Int8(y)) => x == y,
+        (.Int16(x), .Int16(y)) => x == y,
+        (.Int32(x), .Int32(y)) => x == y,
+        (.Int64(x), .Int64(y)) => x == y,
+        (.UInt8(x), .UInt8(y)) => x == y,
+        (.UInt16(x), .UInt16(y)) => x == y,
+        (.UInt32(x), .UInt32(y)) => x == y,
+        (.UInt64(x), .UInt64(y)) => x == y,
+        (.HugeInt(x), .HugeInt(y)) => x == y,
+        (.UHugeInt(x), .UHugeInt(y)) => x == y,
+        (.Float(x), .Float(y)) => x == y,
+        (.Double(x), .Double(y)) => x == y,
+        (.Decimal(x), .Decimal(y)) => x == y,
+        (.Varchar(x), .Varchar(y)) => x == y,
+        (.Blob(x), .Blob(y)) => x == y,
+        (.Date(x), .Date(y)) => x == y,
+        (.Time(x), .Time(y)) => x == y,
+        (.TimeNs(x), .TimeNs(y)) => x == y,
+        (.TimeTz(x), .TimeTz(y)) => x == y,
+        (.Timestamp(x), .Timestamp(y)) => x == y,
+        (.TimestampS(x), .TimestampS(y)) => x == y,
+        (.TimestampMs(x), .TimestampMs(y)) => x == y,
+        (.TimestampNs(x), .TimestampNs(y)) => x == y,
+        (.TimestampTz(x), .TimestampTz(y)) => x == y,
+        (.TimestampTzNs(x), .TimestampTzNs(y)) => x == y,
+        (.Interval(x), .Interval(y)) => x == y,
+        (.Uuid(x), .Uuid(y)) => x == y,
+        (.Enum(x), .Enum(y)) => x == y,
+        (.List(xs), .List(ys)) | (.Array(xs), .Array(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !values_equal(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Map(xs), .Map(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !values_equal(xs[i].key, ys[i].key) || !values_equal(xs[i].value, ys[i].value) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Struct(xs), .Struct(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if xs[i].name != ys[i].name || !values_equal(xs[i].value, ys[i].value) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
