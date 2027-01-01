@@ -1,0 +1,96 @@
+namespace duckdb.provider
+
+// Run the same assertions on disk by default and against the disposable S3
+// endpoint in scripts/test-minio.sh. Secrets live only in this DuckDB instance.
+priv fn storage_test_path(ctx: DbContext, local_path: str, prefix: str) -> str
+    needs { std.sys.Env, std.Unsafe, duckdb.sys.DuckDbApi } fails { ProviderError, NotFound } {
+    let .Ok(endpoint) = try std.os.env("BLOOD_TEST_MINIO_ENDPOINT") else { return local_path.clone() }
+    let bucket = std.os.env("BLOOD_TEST_BUCKET")?
+    let key = std.os.env("BLOOD_TEST_MINIO_USER")?
+    let secret = std.os.env("BLOOD_TEST_MINIO_PASSWORD")?
+    let base = "s3://${bucket}/${prefix}"
+    let _ = ctx.execute_sql("LOAD httpfs")?
+    let _ = ctx.execute_sql(
+        "CREATE TEMPORARY SECRET fixture (TYPE S3, KEY_ID ${quote_sql_str(key)}, SECRET ${quote_sql_str(secret)}, ENDPOINT ${quote_sql_str(endpoint)}, URL_STYLE 'path', USE_SSL false, SCOPE ${quote_sql_str(base)})",
+    )?
+    base
+}
+
+@tag("object-storage")
+test "Tiered storage preserves abandoned partitions and publishes only the retried rows" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("blood_tiered_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = storage_test_path(ctx, dir.join("tiered")?, "tiered")?
+        let events = EntityMeta.table("events")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("day", "DATE"))
+        let cfg = TierRootConfig.new(move events, "id", "day", base)
+            .with_partition(TierPartitionColumn.by_month("day", "ym"))
+        ensure_tiered_stores_created(ctx, cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1, DATE '2025-01-01'), (2, DATE '2025-02-01'), (3, DATE '2025-03-01')")?
+
+        let crash = try { provide { FailAtStage("archive.before_hot_delete") } {
+            archive_tier(ctx, cfg, "2025-03-01")?
+        } }
+        assert crash is .Err(e) && e.kind is .TierConflict && e.message.contains("archive.before_hot_delete")
+        assert capture_archive_recovery_checkpoint(ctx, cfg)?.generation_id == 0
+        assert ctx.sql_query_dynamic_raw("SELECT count(*) FROM events", [])?.collect_and_close()?[0][0] is .Int64(3)
+
+        // Remove one partition and change the other without changing its key.
+        // Neither original file should be overwritten or reused by the retry.
+        let _ = ctx.execute_sql("DELETE FROM events WHERE id = 1")?
+        let _ = ctx.execute_sql("UPDATE events SET day = DATE '2025-02-15' WHERE id = 2")?
+        provide { TierFailureHook.Noop } {
+            let retry = archive_tier(ctx, cfg, "2025-03-01")?
+            assert retry.generation_id == 2
+            assert retry.archived_root_rows == 1
+            assert retry.deleted_hot_rows == 1
+            let visible = ctx.sql_query_dynamic_raw("SELECT id, day::VARCHAR FROM events_tiered ORDER BY id", [])?.collect_and_close()?
+            assert visible.len() == 2
+            assert visible[0][0] is .Int32(2)
+            assert visible[0][1] is .Varchar("2025-02-15")
+            assert visible[1][0] is .Int32(3)
+            let abandoned = "${cfg.archive_base_uri}/events/gen_1/root/**/*.parquet"
+            let old = ctx.sql_query_dynamic_raw("SELECT id, day::VARCHAR FROM read_parquet(?) ORDER BY id", [.Varchar(abandoned)])?.collect_and_close()?
+            assert old.len() == 2
+            assert old[0][0] is .Int32(1)
+            assert old[1][0] is .Int32(2)
+            assert old[1][1] is .Varchar("2025-02-01")
+            assert restore_archive_tier(ctx, cfg, [.Int32(2)])? == 1
+            assert capture_archive_recovery_checkpoint(ctx, cfg)?.generation_id == 0
+            let restored = ctx.sql_query_dynamic_raw("SELECT id, day::VARCHAR FROM events ORDER BY id", [])?.collect_and_close()?
+            assert restored.len() == 2
+            assert restored[0][0] is .Int32(2)
+            assert restored[0][1] is .Varchar("2025-02-15")
+            assert restored[1][0] is .Int32(3)
+        }
+    }
+}
+
+@tag("object-storage")
+test "DuckLake flushes Parquet and reads it through a freshly attached catalog" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("blood_lake_")?
+        defer dir.close()?
+        let catalog = dir.join("metadata.ducklake")?
+        for pass in 0..2 {
+            let opts = ProviderOptions.in_memory().with_profile(.DuckLake).with_extension("ducklake", .LoadOnly)
+            let ctx = DbContext.open(move opts)?
+            defer ctx.close()
+            let data = storage_test_path(ctx, dir.join("lake")?, "lake")?
+            let lake = DuckLakeOptions.local("lake", catalog.clone(), .Some(data))
+            let _ = ctx.execute_sql(build_ducklake_attach_sql(lake, ctx.capabilities())?)?
+            if pass == 0 {
+                let _ = ctx.execute_sql("CREATE TABLE lake.messages AS SELECT 7 AS id, 'persisted' AS body")?
+                ctx.ducklake("lake")?.flush_inlined_data(ctx)?
+            } else {
+                let rows = ctx.sql_query_dynamic_raw("SELECT body FROM lake.messages WHERE id = 7", [])?.collect_and_close()?
+                assert rows.len() == 1
+                assert rows[0][0] is .Varchar("persisted")
+            }
+        }
+    }
+}

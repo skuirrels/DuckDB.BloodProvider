@@ -81,6 +81,9 @@ jobs:
             echo "LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           fi
           "$TMP_DIR/duckdb" -c "INSTALL spatial; INSTALL ducklake;"
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            "$TMP_DIR/duckdb" -c "INSTALL httpfs;"
+          fi
 
       - name: Typecheck workspace
         run: blood check --all-errors
@@ -90,6 +93,13 @@ jobs:
 
       - name: Run full test suite under AddressSanitizer
         run: blood test --asan
+
+      - name: Test tiered storage and DuckLake against MinIO
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          scripts/test-minio.sh
+          scripts/test-minio.sh --asan
 
       - name: Run zero-finding linter
         run: blood lint

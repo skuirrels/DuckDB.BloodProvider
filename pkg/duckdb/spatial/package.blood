@@ -1,6 +1,6 @@
 Package {
     name: "duckdb.spatial"
-    version: "2.0.2"
+    version: "2.0.3"
     deps: [
         Dep { name: "duckdb.sys", allow_ffi: true }
         Dep { name: "duckdb.driver", allow_ffi: true }

@@ -483,6 +483,25 @@ blood build blood_duckdb_cli.main -o target/blood_duckdb_cli
 blood build blood_ext --emit cdylib -o target/libblood_ext.dylib
 ```
 
+### S3 integration tests
+
+The `object-storage` tests use temporary local directories during `blood test`.
+Both Linux CI jobs also run them against a disposable [PGSTY MinIO fork](https://github.com/pgsty/silo)
+using the [same pinned images as DuckDB.EFCoreProvider](https://github.com/skuirrels/DuckDB.EFCoreProvider/blob/main/test/tiered-storage-s3.compose.yml).
+To reproduce these runs, start Docker and use the DuckDB CLI matching your linked library.
+
+```sh
+duckdb -c "INSTALL httpfs; INSTALL ducklake;"
+scripts/test-minio.sh
+scripts/test-minio.sh --asan
+```
+
+The script creates a private bucket on a random loopback port with temporary
+credentials. It tests retry and restore after an interrupted partitioned archive,
+and verifies that a fresh DuckLake connection can read data stored in S3 with
+a local metadata catalog. The MinIO client checks for Parquet objects under both
+prefixes. The container and its data are removed on exit. No cloud account is required.
+
 ---
 
 ## License
