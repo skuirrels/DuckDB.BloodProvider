@@ -510,6 +510,13 @@ Storage tests inject failures during archiving, restore, schema evolution and re
 They reopen the database, verify old generations, retry operations and check shared child rows.
 The MinIO client and Azure CLI independently check the uploaded Parquet objects.
 
+Linux Azure runs under AddressSanitizer use [one LeakSanitizer suppression](integration/azure.lsan)
+for `curl_share_init` in DuckDB's Azure extension. Both tested versions report a leaked
+curl share handle. A standalone DuckDB 2.0.1 C program that writes and reads one Parquet
+file reproduces it after disconnect and close, even with `azure_context_caching=false`.
+Run `scripts/test-azurite.sh --asan` on Linux without `LSAN_OPTIONS` to recheck it.
+All other jobs and storage protocols run without this exception.
+
 ### Optional live cloud tests
 
 On the CI workflow's **Run workflow** screen, select `main` and a cloud target.

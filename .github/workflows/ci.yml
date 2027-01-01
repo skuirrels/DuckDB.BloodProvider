@@ -139,7 +139,7 @@ jobs:
           scripts/test-minio.sh gcs
           scripts/test-minio.sh gcs --asan
           scripts/test-azurite.sh
-          scripts/test-azurite.sh --asan
+          LSAN_OPTIONS="suppressions=$PWD/integration/azure.lsan" scripts/test-azurite.sh --asan
 
       - name: Test live AWS S3
         if: runner.os == 'Linux' && github.ref == 'refs/heads/main' && inputs.cloud == 's3'
@@ -173,7 +173,7 @@ jobs:
           DUCKDB_AZURE_TEST_CONNECTION_STRING: ${{ secrets.DUCKDB_AZURE_TEST_CONNECTION_STRING }}
         run: |
           scripts/test-cloud.sh azure
-          scripts/test-cloud.sh azure --asan
+          LSAN_OPTIONS="suppressions=$PWD/integration/azure.lsan" scripts/test-cloud.sh azure --asan
 
       - name: Run zero-finding linter
         run: blood lint

@@ -1,0 +1,5 @@
+# Linux azure.duckdb_extension on DuckDB 1.5.6 and 2.0.1. A standalone
+# duckdb_open / LOAD azure / COPY / duckdb_close C program also leaks the
+# Azure SDK's CurlConnection SSL share handle, even without context caching.
+# Recheck without this file when upgrading DuckDB or the Azure extension.
+leak:curl_share_init
