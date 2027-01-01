@@ -4,7 +4,7 @@
 
 [![Blood 0.0.30+](https://img.shields.io/badge/Blood-0.0.30%2B-B02A37)](https://github.com/anomalyco/blood)
 [![DuckDB 1.5.6 | 2.0](https://img.shields.io/badge/DuckDB-1.5.6%20%7C%202.0%20Cyanoptera-FFF000?logo=duckdb&logoColor=black)](https://duckdb.org)
-[![Tests: 60/60 ASan](https://img.shields.io/badge/Tests-60%2F60%20ASan-2EA043)](#verification--testing)
+[![CI](https://github.com/skuirrels/DuckDB.BloodProvider/actions/workflows/ci.yml/badge.svg)](https://github.com/skuirrels/DuckDB.BloodProvider/actions/workflows/ci.yml)
 [![Lint: 0 Findings](https://img.shields.io/badge/Lint-0%20findings-2EA043)](#verification--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
