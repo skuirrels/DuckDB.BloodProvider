@@ -37,7 +37,7 @@ test "Migrations engine executes upgrades, rollbacks, capability-gated 1.5 vs 2.
         assert ensure_migrations_history_sql(caps20).contains("PRIMARY KEY")
         assert !ensure_migrations_history_sql(lake20).contains("PRIMARY KEY")
 
-        // 2. Live multi-step upgrade & rollback on DuckDB 2.0
+        // 2. Build the 2.0-specific migration set; verify a portable equivalent on 1.5.
         let users_ent = EntityMeta.table("users")
             .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_auto_increment())
             .with_column(ColumnDef.new("name", "VARCHAR"))
@@ -111,31 +111,74 @@ test "Migrations engine executes upgrades, rollbacks, capability-gated 1.5 vs 2.
         let pending_before = ctx.pending_migrations(migrations.view_of())?
         assert pending_before.len() == 3
 
-        let rep_up = ctx.migrate(migrations.view_of())?
-        assert rep_up.applied.len() == 3
+        let live_caps = ctx.capabilities()
+        let legacy = !live_caps.supports_add_column_constraints
+        if legacy {
+            // The 2.0-only operations must be rejected on a real 1.5 engine,
+            // leaving only the successfully applied first migration in history.
+            match try ctx.migrate(migrations.view_of()) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind is .UnsupportedOperation,
+            }
+            let applied = ctx.applied_migrations()?
+            assert applied.len() == 1
+            assert applied[0] == "001_create_users"
+        }
+        let live_migrations: Vec<Migration> = if legacy {
+            [migrations[0].clone(), Migration.new("002_add_email", [
+                .AddColumn {
+                    schema: .None
+                    table: "users"
+                    column: ColumnDef.new("email", "VARCHAR").as_nullable().with_default_sql("'none@local'")
+                },
+                .AlterColumnNullability { schema: .None, table: "users", column: "email", nullable: false },
+            ], []), Migration.new("003_add_bio", [
+                .AddColumn { schema: .None, table: "users", column: ColumnDef.new("bio", "VARCHAR").as_nullable() },
+                // DuckDB 1.5 uses a unique index rather than ADD UNIQUE CONSTRAINT.
+                .CreateIndex { schema: .None, table: "users", index: IndexDef {
+                    name: "uq_users_email", columns: ["email"], is_unique: true
+                } },
+            ], [
+                // Drop the dependent index before altering the table on 1.5.
+                .DropIndex { schema: .None, name: "uq_users_email" },
+                .DropColumn { schema: .None, table: "users", column: "bio" },
+            ])]
+        } else {
+            migrations.clone()
+        }
+        let rep_up = ctx.migrate(live_migrations.view_of())?
+        let expected_applied: u64 = if legacy { 2 } else { 3 }
+        assert rep_up.applied.len() == expected_applied
         assert rep_up.reverted.is_empty()
 
-        // Verify restarted sequence starts at 10
+        // Verify the original sequence on 1.5 and restarted sequence on 2.0.
         let _ = ctx.execute_sql("INSERT INTO \"users\" (\"name\", \"email\", \"bio\") VALUES ('Ada', 'ada@blood.dev', 'compiler')")?
         let rows = ctx.execute_query(
             QueryBuilder.from_table("users").select([select_expr(col("id")), select_expr(col("email"))]),
         )?.collect_and_close()?
         assert rows.len() == 1
-        assert rows[0][0] is .Int64(10)
+        if legacy { assert rows[0][0] is .Int64(1) } else { assert rows[0][0] is .Int64(10) }
         assert rows[0][1] is .Varchar("ada@blood.dev")
+        assert (try ctx.execute_sql("INSERT INTO users (name, email) VALUES ('Duplicate', 'ada@blood.dev')")).is_err()
 
         // Second migrate() is a no-op
-        let rep_noop = ctx.migrate(migrations.view_of())?
+        let rep_noop = ctx.migrate(live_migrations.view_of())?
         assert rep_noop.applied.is_empty()
 
         // Rollback to 002_add_email (reverts 003_add_bio)
-        let rep_down = ctx.migrate_to(migrations.view_of(), .Some("002_add_email"))?
+        let rep_down = ctx.migrate_to(live_migrations.view_of(), .Some("002_add_email"))?
         assert rep_down.reverted.len() == 1
         assert rep_down.reverted[0] == "003_add_bio"
         let applied_after = ctx.applied_migrations()?
         assert applied_after.len() == 2
         assert applied_after[0] == "001_create_users"
         assert applied_after[1] == "002_add_email"
+        assert (try ctx.execute_sql("SELECT bio FROM users")).is_err()
+        let preserved = ctx.execute_query(
+            QueryBuilder.from_table("users").select([select_expr(col("email"))]),
+        )?.collect_and_close()?
+        assert preserved.len() == 1
+        assert preserved[0][0] is .Varchar("ada@blood.dev")
     }
 }
 

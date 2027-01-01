@@ -365,7 +365,19 @@ pub fn ensure_encrypted_deleted(
     } else {
         let _ = ctx.execute_sql("USE memory")?
     }
-    let _ = ctx.execute_sql("DETACH IF EXISTS ${qalias}")?
+    if ctx.capabilities().engine_version.at_least(EngineVersion.cyanoptera()) {
+        let _ = ctx.execute_sql("DETACH IF EXISTS ${qalias}")?
+    } else {
+        // DuckDB 1.5 has DETACH, but not DETACH IF EXISTS.
+        let attached = execute_prepared_rows(
+            ctx.connection(),
+            "SELECT database_name FROM duckdb_databases() WHERE lower(database_name) = lower(?)",
+            [.Varchar(enc_opts.alias.clone())],
+        )?
+        if !attached.is_empty() {
+            let _ = ctx.execute_sql("DETACH ${qalias}")?
+        }
+    }
 
     let canonical_path = canonicalize_encrypted_path(enc_opts.file_path)?
     registry.unregister(canonical_path)

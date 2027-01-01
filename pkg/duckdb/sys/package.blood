@@ -9,7 +9,11 @@ Package {
                 libs: ["duckdb"]
                 ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
             }
-            Link { target: "linux", libs: ["duckdb", "dl"] }
+            Link {
+                target: "linux"
+                libs: ["duckdb", "dl"]
+                ld_flags: ["-L/usr/local/lib"]
+            }
         ]
     }
 }

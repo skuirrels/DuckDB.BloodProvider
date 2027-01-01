@@ -41,7 +41,8 @@ pub fn select_geom_wkb(move expr: duckdb.provider.SqlExpr, move alias: str) -> d
 // --- Constructors & Format Conversions ---
 
 pub fn st_geom_from_text(move wkt: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
-    duckdb.provider.fn_call("ST_GeomFromText", [move wkt])
+    // DuckDB 1.5's spatial binder requires a known string type at prepare time.
+    duckdb.provider.fn_call("ST_GeomFromText", [wkt.cast("VARCHAR")])
 }
 
 pub fn st_geom_from_wkb(move wkb: duckdb.provider.SqlExpr) -> duckdb.provider.SqlExpr {
