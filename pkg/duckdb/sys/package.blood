@@ -3,12 +3,13 @@ Package {
     version: "2.0.0"
     ffi: Ffi {
         symbols: ["duckdb_*", "dlopen", "dlsym", "dlclose", "@indirect"]
-        macos: Link {
-            libs: ["duckdb"]
-            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
-        }
-        linux: Link {
-            libs: ["duckdb", "dl"]
-        }
+        links: [
+            Link {
+                target: "macos"
+                libs: ["duckdb"]
+                ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+            }
+            Link { target: "linux", libs: ["duckdb", "dl"] }
+        ]
     }
 }

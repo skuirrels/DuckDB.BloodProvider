@@ -36,7 +36,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.29
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install_blood.sh
           sh /tmp/install_blood.sh --yes

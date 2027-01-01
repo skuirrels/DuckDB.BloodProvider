@@ -2,7 +2,7 @@
 
 **A full-stack DuckDB driver, analytical ORM provider, spatial toolkit, and CLI for the [Blood Programming Language](https://github.com/anomalyco/blood) — with first-class support for [DuckDB](https://duckdb.org) and [DuckLake](https://ducklake.select), built on Blood's `linear` resource handles, `extern service` FFI boundaries, and algebraic effects.**
 
-[![Blood 0.0.28+](https://img.shields.io/badge/Blood-0.0.28%2B-B02A37)](https://github.com/anomalyco/blood)
+[![Blood 0.0.29+](https://img.shields.io/badge/Blood-0.0.29%2B-B02A37)](https://github.com/anomalyco/blood)
 [![DuckDB 1.5.6 | 2.0](https://img.shields.io/badge/DuckDB-1.5.6%20%7C%202.0%20Cyanoptera-FFF000?logo=duckdb&logoColor=black)](https://duckdb.org)
 [![Tests: 60/60 ASan](https://img.shields.io/badge/Tests-60%2F60%20ASan-2EA043)](#verification--testing)
 [![Lint: 0 Findings](https://img.shields.io/badge/Lint-0%20findings-2EA043)](#verification--testing)
@@ -50,7 +50,7 @@
 
 ### Prerequisites
 
-- **Blood** `0.0.28+` (`anomalyco/blood`)
+- **Blood** `0.0.29+` (`anomalyco/blood`)
 - **`libduckdb`** (`1.5.6+` or `2.0.x`, e.g. `brew install duckdb` on macOS). DuckDB 2.0-only C API symbols such as `duckdb_create_timestamp_tz_ns` are resolved dynamically via `dlsym` so compiled binaries run cleanly on both DuckDB 1.5.6 and DuckDB 2.0.x.
 
 ### Runnable Samples
@@ -428,18 +428,21 @@ DuckDB aborts the entire active transaction on statement error and silently roll
 
 ## Performance
 
-Measured on Apple M4 Pro (Blood `0.0.28` release build) comparing `DuckDB.BloodProvider` `v2.0.0` against `DuckDB.EFCoreProvider` (.NET 11) across DuckDB `1.5.6` and `2.0.1` — see [`docs/BENCHMARK-COMPARISON.md`](docs/BENCHMARK-COMPARISON.md) for the full 13-workload comparison:
+Measured on Apple M4 Pro comparing `DuckDB.BloodProvider` `v2.0.0` against `DuckDB.EFCoreProvider` (.NET 11) across DuckDB `1.5.6` and `2.0.1` — see [`docs/BENCHMARK-COMPARISON.md`](docs/BENCHMARK-COMPARISON.md) for all 13 workloads (`EF Core / BloodProvider`; lower is better):
 
-| Workload | DuckDB 1.5.6 (ms) | DuckDB 2.0.1 (ms) | Peak RSS vs EF Core |
+| Workload (DuckDB 1.5.6) | Time (ms) | Allocated (MiB) | Peak RSS (MiB) |
 |---|---:|---:|---:|
-| `BulkInsertTyped` (100,000 rows) | **21.1** | **22.0** | **64–70 MiB** (vs 167–177 MiB) |
-| `BulkInsertTyped` + build 100,000 structs | **22.8** | **23.0** | **1.56×–1.68× faster**, 3× less alloc |
-| `UpsertTyped` (10,000 into 100,000) | **4.7** | **5.7** | **64–70 MiB** (vs 178–185 MiB) |
-| Read 100,000 rows | **7.5** | **8.1** | **3.65× faster** (vs 27.4–30.1 ms) |
-| Insert 1,000 rows (batched) | **5.7** | **11.8** | **1.48×–1.67× faster** |
-| Cold start to first row (whole process) | **17.2** | **24.4** | **13.9×–19.3× faster** |
+| Idle, database open | n/a | n/a | 113.9 / **23.8** |
+| `BulkInsertTyped` (100,000 rows) | 21.2 / **21.1** | 0.010 / **0.001** | 167.0 / **64.3** |
+| `BulkInsertTyped` + build 100,000 structs | 35.5 / **22.8** | 11.445 / **3.815** | 181.0 / **64.2** |
+| Insert 1,000 rows (batched) | 9.5 / **5.7** | 5.047 / **3.455** | 153.6 / **36.6** |
+| Update 1,000 rows (batched) | **11.4** / 23.3 | **4.204** / 5.336 | 164.6 / **52.0** |
+| Read 100,000 rows | 27.4 / **7.5** | **27.949** / 32.128 | 176.9 / **46.0** |
+| `UpsertTyped` (10,000 into 100,000) | **4.6** / 4.7 | 0.086 / **0.006** | 184.6 / **64.0** |
+| `GROUP BY` over 2,000,000 rows | 7.9 / **7.7** | 0.039 / **0.029** | 165.8 / **61.7** |
+| Cold start to first row (whole process) | 330.9 / **17.2** | n/a | 117.5 / **24.1** |
 
-Prefer `bulk_insert_typed` / `upsert_typed` over the `Map`-based overloads for high-volume ingestion (>1,000 rows) to avoid per-row map allocation overhead. You can also run the self-contained workspace benchmark anytime with `blood run --release sample_benchmarks.main`.
+Prefer `bulk_insert_typed` / `upsert_typed` over the `Map`-based overloads for high-volume ingestion (>1,000 rows) to avoid per-row map allocation overhead. Run the self-contained workspace benchmark anytime with `blood run --release sample_benchmarks.main`.
 
 ---
 
