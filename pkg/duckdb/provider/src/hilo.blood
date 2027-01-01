@@ -174,11 +174,11 @@ priv fn reserve_hilo_block_from_db(
     let create_sql = if caps.supports_schema_constraints {
         "CREATE TABLE IF NOT EXISTS ${qcounter} (\"Key\" VARCHAR PRIMARY KEY, \"NextHi\" BIGINT NOT NULL)"
     } else {
-        "CREATE TABLE IF NOT EXISTS ${qcounter} (\"Key\" VARCHAR, \"NextHi\" BIGINT)"
+        // DuckLake has no PK to serialize simultaneous seed inserts. Put
+        // the first counter in the transaction that creates the table.
+        "CREATE TABLE IF NOT EXISTS ${qcounter} AS SELECT ${qkey_lit}::VARCHAR AS \"Key\", (COALESCE(MAX(${qpk}), 0)::BIGINT + 1) AS \"NextHi\" FROM ${qtarget}"
     }
-    let _ = dup.execute(create_sql) catch { e => {
-        fail ProviderError.from_driver(e)
-    } }
+    ensure_coordination_table(dup, create_sql)?
 
     // Seed above MAX(pk) atomically on first use if no row exists for this (catalog, schema, table, col)
     let row_cnt = dup.query_scalar("SELECT COUNT(*)::BIGINT FROM ${qcounter} WHERE \"Key\" = ${qkey_lit}") catch { e => {

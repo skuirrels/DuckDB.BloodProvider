@@ -315,7 +315,11 @@ pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError 
         } else {
             p.name.clone()
         }
-        param_map.insert(move key, move lit)
+        let normalized = std.text.ascii_lower_str(key)
+        if param_map.get_cloned(normalized).is_some() {
+            fail ProviderError.new(.QueryTranslation, "Duplicate Quack parameter '${key}'")
+        }
+        param_map.insert(move normalized, move lit)
     }
 
     let src = plan.command_text
@@ -460,7 +464,7 @@ pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError 
                 end = end + 1
             }
             let pname = src[start..end].clone()
-            let lit = param_map.get_cloned(pname) ?? fail ProviderError.new(
+            let lit = param_map.get_cloned(std.text.ascii_lower_str(pname)) ?? fail ProviderError.new(
                 .QueryTranslation,
                 "Quack literal replay failed: unbound parameter '$$${pname}'",
             )
@@ -517,8 +521,8 @@ pub fn format_quack_sql_literal(val: duckdb.driver.DuckDbValue) -> str fails { P
         .UInt16(v) => "CAST('${v}' AS USMALLINT)",
         .UInt32(v) => "CAST('${v}' AS UINTEGER)",
         .UInt64(v) => "CAST('${v}' AS UBIGINT)",
-        .HugeInt(h) => "((CAST('${h.upper}' AS HUGEINT) << 64) + CAST('${h.lower}' AS HUGEINT))",
-        .UHugeInt(h) => "((CAST('${h.upper}' AS UHUGEINT) << 64) + CAST('${h.lower}' AS UHUGEINT))",
+        .HugeInt(h) => "CAST('${h.to_decimal_str()}' AS HUGEINT)",
+        .UHugeInt(h) => "CAST('${h.to_decimal_str()}' AS UHUGEINT)",
         .Float(v) => {
             if v != v {
                 fail ProviderError.new(.QueryTranslation, "Quack literal replay rejects NaN float parameters")
@@ -547,11 +551,16 @@ pub fn format_quack_sql_literal(val: duckdb.driver.DuckDbValue) -> str fails { P
         .Uuid(u) => "UUID '${u.to_canonical_str()}'",
         .Date(d) => "(DATE '1970-01-01' + INTERVAL (${d.days}) DAY)::DATE",
         .Time(t) => "(TIME '00:00:00' + INTERVAL (${t.micros}) MICROSECOND)::TIME",
-        .TimeNs(t) => "make_time(0, 0, 0)::TIME_NS + INTERVAL (${t.nanos}) NANOSECOND",
+        .TimeNs(t) => {
+            if t.nanos < 0 || t.nanos >= 86400000000000 {
+                fail ProviderError.new(.QueryTranslation, "TIME_NS parameter is outside a single day")
+            }
+            "make_timestamp_ns(${t.nanos})::TIME_NS"
+        },
         .Timestamp(ts) => "make_timestamp(${ts.micros})",
-        .TimestampS(ts) => "to_timestamp(${ts.seconds})::TIMESTAMP_S",
-        .TimestampMs(ts) => "(TIMESTAMP '1970-01-01 00:00:00' + INTERVAL (${ts.millis}) MILLISECOND)::TIMESTAMP_MS",
-        .TimestampNs(ts) => "(TIMESTAMP '1970-01-01 00:00:00' + INTERVAL (${ts.nanos}) NANOSECOND)::TIMESTAMP_NS",
+        .TimestampS(ts) => "make_timestamp(CAST('${ts.seconds}' AS BIGINT) * 1000000)::TIMESTAMP_S",
+        .TimestampMs(ts) => "make_timestamp_ms(${ts.millis})::TIMESTAMP_MS",
+        .TimestampNs(ts) => "make_timestamp_ns(${ts.nanos})",
         .TimestampTz(ts) => "make_timestamptz(${ts.micros})",
         .Interval(iv) => "(INTERVAL (${iv.months}) MONTH + INTERVAL (${iv.days}) DAY + INTERVAL (${iv.micros}) MICROSECOND)",
         .List(items) => {

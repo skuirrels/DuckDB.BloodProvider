@@ -180,9 +180,24 @@ priv fn configure_storage(move db: Database, cs: ConnectionString) -> Database
             db.close()
             fail err
         } }
-        let disabled = cs.config.get_cloned("disabled_compression_methods") ?? ""
-        let methods = if disabled.is_empty() { "dict_fsst" } else { "${disabled},dict_fsst" }
-        let result = try conn.execute("SET disabled_compression_methods = '${methods.replace("'", "''")}'")
+        // A cached instance may already have exclusions set by another
+        // connection. Merge those with config before updating the registry.
+        let result = try {
+            let current = conn.query_scalar("SELECT current_setting('disabled_compression_methods')")?
+            let disabled = match current { .Varchar(s) => s.clone(), _ => "" }
+            let requested = cs.config.get_cloned("disabled_compression_methods") ?? ""
+            let methods: Vec<str> = []
+            let seen = Set.new<str>()
+            for part in "${disabled},${requested},dict_fsst".split(",") {
+                let method = std.text.ascii_lower_str(part.trim())
+                if !method.is_empty() && !seen.contains(method) {
+                    let _ = seen.insert(method.clone())
+                    methods.push(move method)
+                }
+            }
+            let value = std.text.join(methods, ",").replace("'", "''")
+            conn.execute("SET disabled_compression_methods = '${value}'")?
+        }
         conn.close()
         if result is .Err(err) {
             db.close()

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-unset BLOOD_TEST_CLOUD_URI
+unset BLOOD_TEST_CLOUD_URI BLOOD_TEST_MINIO_SCHEME
 if [[ ${1:-} == gcs ]]; then
     export BLOOD_TEST_MINIO_SCHEME=gcs
     shift

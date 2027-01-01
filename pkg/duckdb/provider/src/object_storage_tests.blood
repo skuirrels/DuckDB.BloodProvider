@@ -181,6 +181,13 @@ test "archive failures restart cleanly and reconciliation preserves schema and s
             let _ = archive_tier(ctx, peer, "2025-02-01")?
         }
         let before = capture_archive_recovery_checkpoint(ctx, cfg)?
+        provide { TierFailureHook.Noop } {
+            let other = history_config("orders", "${base}/wrong")
+            assert (try restore_archive_tier(ctx, other, [.Int32(1)])) is .Err(e) && e.kind is .TierConflict
+            assert (try plan_archive_retention(ctx, other, "2025-02-01")) is .Err(e) && e.kind is .TierConflict
+            assert restore_archive_tier(ctx, cfg, [.Int32(999)])? == 0
+            assert capture_archive_recovery_checkpoint(ctx, cfg)? == before
+        }
         let aborted = try { provide { FailAtStage("reconcile.after_publication") } {
             restore_archive_tier(ctx, cfg, [.Int32(1)])?
         } }
@@ -195,6 +202,7 @@ test "archive failures restart cleanly and reconciliation preserves schema and s
         assert capture_archive_recovery_checkpoint(ctx, cfg)? == before
         provide { TierFailureHook.Noop } {
             assert (try add_nullable_archive_column(ctx, cfg, "note", "VARCHAR DEFAULT 'bad'")).is_err()
+            assert (try add_nullable_archive_column(ctx, cfg, "YM", "VARCHAR")) is .Err(e) && e.kind is .InvalidOption
             let evolved = add_nullable_archive_column(ctx, cfg, "note", "VARCHAR")?
             let _ = ctx.execute_sql("INSERT INTO orders VALUES (2, DATE '2025-02-01', 'new')")?
             let _ = archive_tier(ctx, evolved, "2025-03-01")?
@@ -278,6 +286,10 @@ test "retention interrupted at every phase leaves a restartable, complete archiv
                 let original = "${cfg.archive_base_uri}/orders/gen_1/root/**/*.parquet"
                 assert ctx.sql_query_dynamic_raw("SELECT count(*) FROM read_parquet(?)", [.Varchar(original)])?.collect_and_close()?[0][0] is .Int64(2)
                 let cleanup = plan_archive_generation_cleanup(ctx, cfg)?
+                assert revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup)?
+                let forged = cleanup.clone()
+                forged.obsolete_generations.push(gen)
+                assert !revalidate_archive_generation_cleanup_plan(ctx, cfg, forged)?
                 let _ = ctx.execute_sql("DELETE FROM ${quote_ident(TIER_CONTROL_TABLE)} WHERE root_name='orders'")?
                 assert !revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup)?
                 assert (try plan_archive_generation_cleanup(ctx, cfg)) is .Err(e) && e.kind is .TierConflict

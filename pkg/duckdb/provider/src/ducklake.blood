@@ -192,6 +192,9 @@ priv fn build_ducklake_attach_sql_parts(
             }
             let opts: Vec<str> = []
             if data_path is .Some(dp) {
+                if dp.trim().is_empty() {
+                    fail ProviderError.new(.InvalidOption, "DuckLake DATA_PATH must not be blank")
+                }
                 opts.push("DATA_PATH ${quote_sql_str(dp)}")
             }
             (move uri, move opts)

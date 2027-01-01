@@ -36,17 +36,14 @@ priv fn run_worker(role: str, setup: Vec<str>) needs { std.sys.Stdio, std.Unsafe
         let _ = ctx.execute_sql("CREATE TABLE events(id BIGINT, body VARCHAR)")?
         let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'external')")?
         ctx.ducklake("lake")?.flush_inlined_data(ctx)?
-        let lock = ctx.acquire_migration_lock()?
-        lock.release(ctx)
-        let allocator = HiLoAllocator.new()
-        defer allocator.close()
-        let _ = allocator.next_key(ctx, DEFAULT_HILO_TABLE, "events", "id", 3)?
     } else if role == "read" {
         let rows = ctx.sql_query_dynamic_raw("SELECT body FROM events WHERE id=1", [])?.collect_and_close()?
         assert rows.len() == 1 && rows[0][0] is .Varchar("external")
         assert ctx.sql_query_dynamic_raw("SELECT count(*) FROM applied WHERE n=1", [])?.collect_and_close()?[0][0] is .Int64(1)
         assert ctx.sql_query_dynamic_raw("SELECT count(DISTINCT migration_id) FROM __blood_migrations_history", [])?.collect_and_close()?[0][0] is .Int64(2)
         assert ctx.sql_query_dynamic_raw("SELECT count(*) FROM __blood_migrations_history", [])?.collect_and_close()?[0][0] is .Int64(2)
+        assert ctx.sql_query_dynamic_raw("SELECT count(*) FROM __blood_migrations_lock WHERE id=1 AND owner=''", [])?.collect_and_close()?[0][0] is .Int64(1)
+        assert ctx.sql_query_dynamic_raw("SELECT count(*) FROM __blood_hilo", [])?.collect_and_close()?[0][0] is .Int64(1)
         assert (try ctx.execute_sql("DELETE FROM events")).is_err()
     } else {
         std.sys.Stdio.write_out(std.bytes.of_str("ready\n").view_of())?

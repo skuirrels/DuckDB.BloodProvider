@@ -8,6 +8,14 @@ priv fn remote_roundtrip(port: u16) needs { duckdb.sys.DuckDbApi, std.Unsafe, Db
     {
         let client = QuackClient.open(config)?
         defer client.close()
+        let exact = client.execute_plan(CommandPlan {
+            command_text: r#"SELECT CAST($Wide AS VARCHAR), epoch_ns($ns)"#
+            parameters: [
+                CommandParameter { name: "wide", value: .HugeInt(duckdb.driver.HugeInt.from_i64(-1)) },
+                CommandParameter { name: "ns", value: .TimestampNs(duckdb.driver.TimestampNs { nanos: 1700000000123456789 }) },
+            ]
+        })?
+        assert exact[0][0] is .Varchar("-1") && exact[0][1] is .Int64(1700000000123456789)
         let _ = client.query("CREATE SEQUENCE ids START 1")?
         let _ = client.query("CREATE TABLE events(id BIGINT PRIMARY KEY DEFAULT nextval('ids'), label VARCHAR UNIQUE)")?
         let batch: Vec<Vec<duckdb.driver.DuckDbValue>> = []

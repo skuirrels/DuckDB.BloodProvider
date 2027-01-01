@@ -28,3 +28,22 @@ test "WAL replay preserves committed updates to nullable text and binary columns
         assert after is .Varchar("done/shipped/010203")
     }
 }
+
+test "WAL protection preserves compression exclusions set on a live cached instance" {
+    provide { std.sys.Host, std.Unsafe, duckdb.sys.DuckDbApi } {
+        let dir = std.r#test.TempDir.with_prefix("blood_wal_cached_")?
+        defer dir.close()?
+        let source = "Data Source=${dir.join("cache.duckdb")?}"
+        let cache = InstanceCache.new()
+        defer cache.close()
+        let first = Connection.open_cached(cache, source)?
+        defer first.close()
+        let affected = library_version() == "v2.0.0" || library_version() == "v2.0.1"
+        let exclusions = if affected { "rle,dict_fsst" } else { "rle" }
+        let _ = first.execute("SET disabled_compression_methods = '${exclusions}'")?
+        let second = Connection.open_cached(cache, source)?
+        defer second.close()
+        let value = second.query_scalar("SELECT current_setting('disabled_compression_methods')")?
+        assert value is .Varchar(s) && s.contains("RLE") && s.contains("DICT_FSST") == affected
+    }
+}

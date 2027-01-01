@@ -90,7 +90,7 @@ jobs:
             echo "LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           fi
           echo "DUCKDB_CLI=$TMP_DIR/duckdb" >> "$GITHUB_ENV"
-          "$TMP_DIR/duckdb" -c "INSTALL spatial; INSTALL ducklake; INSTALL quack;"
+          "$TMP_DIR/duckdb" -c "INSTALL spatial; INSTALL ducklake; INSTALL quack; INSTALL icu;"
           if [[ "${{ runner.os }}" == "Linux" ]]; then
             "$TMP_DIR/duckdb" -c "INSTALL httpfs; INSTALL postgres; INSTALL azure;"
           fi

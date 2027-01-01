@@ -466,6 +466,7 @@ Prefer `bulk_insert_typed` / `upsert_typed` over the `Map`-based overloads for h
 - **Concurrent writers** — Connections to the same database can update different rows concurrently. Competing writes to the same row can abort a transaction. Roll it back and retry the whole operation.
 - **Historical DuckLake catalogs** — Use `with_automatic_migration()` for an intentional upgrade. When relocating a local catalog, supply the new data directory and opt in with `with_data_path_override()`.
 - **Archive recovery** — If Parquet generations survive but the control record is missing, initialization and cleanup planning fail. Restore the control metadata before continuing. Use `add_nullable_archive_column` with a simple type name to evolve the hot table and publish a new cold generation together.
+- **Upgrading to 2.1.0** — Regenerate pending retention plans because fingerprints now include the archive URI. Cleanup revalidation compares the exact inventory and requires `std.sys.Fs`. If you construct `DuckLakeOptions` directly, set the new `override_data_path` field to `false` for the previous behavior.
 - **DuckLake profile:** Does not physically enforce PK/FK/UNIQUE/CHECK/INDEX constraints and does not support sequences, `RETURNING`, `ensure_deleted`, or tiered storage; use `HiLoAllocator` for client-side integer keys.
 - **Migrations scripts:** `--idempotent` SQL scripts are explicitly rejected because DuckDB does not provide procedural `IF` blocks; use `ctx.migrate(...)` for idempotent upgrades.
 - **Experimental Quack profile** — `start_quack_server` starts a real loopback-only server with the installed Quack extension. Its plaintext listener rejects external hosts even when `allow_other_hostname` is set. Use `QuackClient.open(server.client_options("remote"))?` for a stateful session. Close clients before calling `server.stop()?`. Startup and shutdown now require the DuckDB runtime and can fail.
@@ -491,7 +492,7 @@ Use the DuckDB CLI matching the linked library. Set `DUCKDB_CLI` if the executab
 CI runs each command below normally and again with `--asan`. The service containers run only on the Linux jobs.
 
 ```sh
-duckdb -c "INSTALL spatial; INSTALL ducklake; INSTALL quack;"
+duckdb -c "INSTALL spatial; INSTALL ducklake; INSTALL quack; INSTALL icu;"
 scripts/run-integration.sh quack   # live loopback server, transactions and generated keys
 scripts/run-integration.sh legacy  # upgrade a fresh copy of a DuckLake v0.3 catalog
 scripts/test-consumer.sh           # migrate, scaffold, compile and run a separate application
