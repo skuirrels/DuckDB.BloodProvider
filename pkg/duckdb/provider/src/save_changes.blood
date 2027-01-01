@@ -33,9 +33,11 @@ pub fn DbContext.save_changes_with_hilo(
     mut tracker: ChangeTracker,
     hilo: HiLoAllocator,
 ) -> SaveChangesResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    let opts = ctx.options().clone()
+    let owned = !ctx.in_transaction()?
+    let opts = ctx.options().to_owned()
+    if !owned { opts.enable_retry_on_failure = false }
     execute_with_retry(opts) { =>
-        try save_changes_attempt(ctx, mut tracker, hilo)
+        try save_changes_attempt(ctx, mut tracker, hilo, owned)
     }?
 }
 
@@ -43,6 +45,7 @@ priv fn save_changes_attempt(
     ctx: DbContext,
     mut tracker: ChangeTracker,
     hilo: HiLoAllocator,
+    owned: bool,
 ) -> SaveChangesResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let caps = ctx.capabilities()
     let opts = ctx.options()
@@ -52,20 +55,22 @@ priv fn save_changes_attempt(
     // Stage all generated-value mutations on a working copy so rollbacks/retries never corrupt caller's tracker.
     let working = tracker.clone()
 
-    let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    if owned { let _ = ctx.execute_sql("BEGIN TRANSACTION")? }
     let res = try save_changes_body(ctx, mut working, hilo, caps, opts, models, referenced)
     match res {
         .Ok(summary) => {
-            let _ = ctx.execute_sql("COMMIT") catch { e => {
-                rollback_best_effort(ctx)
-                fail e
-            } }
+            if owned {
+                let _ = ctx.execute_sql("COMMIT") catch { e => {
+                    rollback_best_effort(ctx)
+                    fail e
+                } }
+            }
             tracker.entries = move working.entries
             tracker.accept_all_changes()
             summary
         },
         .Err(err) => {
-            rollback_best_effort(ctx)
+            if owned { rollback_best_effort(ctx) }
             fail err
         },
     }
@@ -180,6 +185,7 @@ priv fn save_changes_body(
         }
 
         updated = updated + execute_single_update(ctx, tracker, first_idx, ent, caps, is_ref)?
+        refresh_computed_columns(ctx,mut tracker,first_idx,ent)?
         ui = ui + 1
     }
 
@@ -398,6 +404,27 @@ priv fn execute_batched_insert(
 }
 
 // --- Update Helpers (with Dual-Role FK Planner + Bulk Update Batching) ---
+
+// Referenced tables cannot safely use UPDATE RETURNING. Read back on the
+// same session before accepting the working copy, including concurrency tokens.
+priv fn refresh_computed_columns(ctx: DbContext, mut tracker: ChangeTracker, idx: u64, ent: EntityMeta)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let computed: Vec<str> = []
+    for c in ent.columns { if c.value_gen is .Computed { computed.push(c.name.clone()) } }
+    if computed.is_empty() { return }
+    let entry = tracker.entries[idx].clone()
+    let params: Vec<duckdb.driver.DuckDbValue> = []
+    let predicates: Vec<str> = []
+    for key in ent.primary_key_columns() {
+        predicates.push("${quote_ident(key)} = ?")
+        params.push(entry.original.get_cloned(key) ?? .Null)
+    }
+    let cols = std.text.join([quote_ident(c) for c in computed], ", ")
+    let rows = context_rows(ctx, "SELECT ${cols} FROM ${entity_qualified_name(ent)?} WHERE ${std.text.join(predicates," AND ")}", params.view_of())?
+    if rows.len() != 1 { fail ProviderError.new(.ConcurrencyConflict, "Expected one row for computed value readback") }
+    for i in 0..computed.len() { entry.current.insert(computed[i].clone(),rows[0][i].clone()) }
+    vec_set(mut tracker.entries,idx,move entry)?
+}
 
 priv fn execute_single_update(
     ctx: DbContext,
@@ -691,6 +718,27 @@ pub struct SetAssignment {
     pub expr: SqlExpr
 }
 
+// A dotted column name remains a literal identifier. Pass the path as
+// separate components to update a field without replacing its siblings.
+pub fn SetAssignment.struct_field(move column: str, path: [str], move value: SqlExpr)
+    -> SetAssignment fails { ProviderError } {
+    if path.is_empty() { fail ProviderError.new(.InvalidOption,"Expected a STRUCT field path") }
+    let base = col(column.clone())
+    let bases: Vec<SqlExpr> = []
+    for name in path {
+        if name.is_empty() { fail ProviderError.new(.InvalidOption,"Empty STRUCT field name") }
+        bases.push(base.clone())
+        base = base.field(name.clone())
+    }
+    let result = move value
+    let i = path.len()
+    while i > 0 {
+        i = i - 1
+        result = .StructUpdate { base: Box.new(bases[i].clone()), field: path[i].clone(), value: Box.new(move result) }
+    }
+    SetAssignment { column: move column, expr: move result }
+}
+
 pub fn DbContext.execute_update(
     ctx: DbContext,
     table: str,
@@ -713,7 +761,8 @@ priv fn update_from(ctx: DbContext, table: str, assignments: [SetAssignment], so
     if assignments.is_empty() {
         fail ProviderError.new(.QueryTranslation, "execute_update requires at least one assignment")
     }
-    let opts = ctx.options().clone()
+    let opts = ctx.options().to_owned()
+    if opts.enable_retry_on_failure && ctx.in_transaction()? { opts.enable_retry_on_failure = false }
     execute_with_retry(opts) { =>
         try {
             let st = new_sql_build_state(ctx.options())
@@ -745,7 +794,8 @@ pub fn DbContext.execute_delete(
     table: str,
     where_pred: Option<SqlExpr>,
 ) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    let opts = ctx.options().clone()
+    let opts = ctx.options().to_owned()
+    if opts.enable_retry_on_failure && ctx.in_transaction()? { opts.enable_retry_on_failure = false }
     execute_with_retry(opts) { =>
         try {
             let st = new_sql_build_state(ctx.options())

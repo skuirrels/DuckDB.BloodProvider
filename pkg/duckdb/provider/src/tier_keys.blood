@@ -1,0 +1,170 @@
+namespace duckdb.provider
+
+@derive(Eq, Show)
+pub struct TierLinkPart {
+    pub child: str
+    pub foreign_key: str
+    pub parent_key: str
+}
+
+pub fn TierRootConfig.with_key_part(move cfg: TierRootConfig, move column: str) -> TierRootConfig {
+    cfg.additional_keys.push(move column)
+    move cfg
+}
+
+pub fn TierRootConfig.with_link_part(move cfg: TierRootConfig, move part: TierLinkPart) -> TierRootConfig {
+    cfg.child_links.push(move part)
+    move cfg
+}
+
+priv fn tier_keys(cfg: TierRootConfig) -> Vec<str> {
+    let keys: Vec<str> = [cfg.key_column.clone()]
+    for k in cfg.additional_keys { keys.push(k.clone()) }
+    move keys
+}
+
+priv fn link_keys(cfg: TierRootConfig, ch: TierChildConfig, parent: bool) -> Vec<str> {
+    let keys: Vec<str> = [if parent { ch.parent_key_column.clone() } else { ch.parent_fk_column.clone() }]
+    for part in cfg.child_links {
+        if part.child == ch.entity.name {
+            keys.push(if parent { part.parent_key.clone() } else { part.foreign_key.clone() })
+        }
+    }
+    move keys
+}
+
+// Give both sides of a composite relationship the same field names even
+// when the physical names differ. Scalar keys keep their original type.
+priv fn tier_key_sql(keys: Vec<str>, prefix: str) -> str {
+    if keys.len() == 1 { return "${prefix}${quote_ident(keys[0])}" }
+    let fields: Vec<str> = []
+    for i in 0..keys.len() {
+        fields.push("k${i} := ${prefix}${quote_ident(keys[i])}")
+    }
+    "struct_pack(${std.text.join(fields, ", ")})"
+}
+
+priv fn tier_link(cfg: TierRootConfig, ch: TierChildConfig, parent: bool) -> str {
+    tier_key_sql(link_keys(cfg, ch, parent), "")
+}
+
+priv fn validate_tier_identity(entity: EntityMeta, keys: Vec<str>, external: bool) fails { ProviderError } {
+    if keys.is_empty() { fail ProviderError.new(.ModelValidation, "Missing archive key for ${entity.name}") }
+    let seen = Set.new<str>()
+    for key in keys {
+        let found = false
+        for col in entity.columns { if col.name == key { found = true } }
+        if !found || !seen.insert(key.clone()) { fail ProviderError.new(.ModelValidation, "Unknown or repeated archive key on ${entity.name}") }
+    }
+    if external || entity.primary_key_columns() == keys { return }
+    for idx in entity.indexes { if idx.is_unique && idx.columns == keys { return } }
+    fail ProviderError.new(.ModelValidation, "Archive match key on ${entity.name} needs a primary key, unique index or explicit external enforcement")
+}
+
+priv fn check_tier_keys(ctx: DbContext, keys: Vec<str>, source: str)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let cols = std.text.join([quote_ident(k) for k in keys], ", ")
+    let nulls = std.text.join(["${quote_ident(k)} IS NULL" for k in keys], " OR ")
+    let invalid = execute_prepared_rows(ctx.connection(),
+        "SELECT 1 FROM (${source}) AS candidate GROUP BY ${cols} HAVING count(*) > 1 OR ${nulls} LIMIT 1", [])?
+    if !invalid.is_empty() {
+        fail ProviderError.new(.TierConflict, "Archive contains a NULL or duplicate match key")
+    }
+}
+
+priv fn check_tier_graph(ctx: DbContext, cfg: TierRootConfig, gen: i64, predicate: str)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let external = cfg.match_mode is .ExternallyEnforced
+    let keys = tier_keys(cfg)
+    validate_tier_identity(cfg.root_entity, keys, external)?
+    let roots = if gen == 0 {
+        "SELECT * FROM ${entity_qualified_name(cfg.root_entity)?} WHERE ${predicate}"
+    } else {
+        let files = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, gen)}/**/*.parquet"
+        "SELECT * FROM read_parquet(${quote_sql_str(files)})"
+    }
+    check_tier_keys(ctx, keys, roots)?
+    let physical = cfg.root_entity.primary_key_columns()
+    if !physical.is_empty() && physical != keys { check_tier_keys(ctx,physical,roots)? }
+    for ch in cfg.children {
+        let pk = link_keys(cfg, ch, true)
+        if pk != keys {
+            validate_tier_identity(cfg.root_entity, pk, false)?
+            check_tier_keys(ctx, pk, roots)?
+        }
+        let ids = ch.entity.primary_key_columns()
+        validate_tier_identity(ch.entity, ids, false)?
+        let children = if gen == 0 {
+            "SELECT * FROM ${entity_qualified_name(ch.entity)?} WHERE ${tier_child_predicate(cfg,ch,predicate)?}"
+        } else {
+            let files = "${generation_child_parquet(cfg.archive_base_uri,cfg.root_entity.name,gen,ch.entity.name)}/**/*.parquet"
+            "SELECT * FROM read_parquet(${quote_sql_str(files)})"
+        }
+        check_tier_keys(ctx, ids, children)?
+        if gen > 0 {
+            let fk = tier_key_sql(link_keys(cfg,ch,false),"c.")
+            let parent = tier_key_sql(pk,"p.")
+            let missing = execute_prepared_rows(ctx.connection(),
+                "SELECT 1 FROM (${children}) c ANTI JOIN (${roots}) p ON ${fk}=${parent} LIMIT 1", [])?
+            if !missing.is_empty() { fail ProviderError.new(.TierConflict,"Archived child has no matching parent") }
+        }
+    }
+}
+
+priv fn tier_child_predicate(cfg: TierRootConfig, ch: TierChildConfig, predicate: str) -> str fails { ProviderError } {
+    let scope = match ch.shared_root_scope_column {
+        .Some(sc) => " AND ${quote_ident(sc)} = ${quote_sql_str(cfg.root_entity.name)}",
+        .None => "",
+    }
+    "${tier_link(cfg,ch,false)} IN (SELECT ${tier_link(cfg,ch,true)} FROM ${entity_qualified_name(cfg.root_entity)?} WHERE ${predicate})${scope}"
+}
+
+// Relate old and new parents by stable match key. Corrections may use
+// a new physical ID. Carry that ID to every surviving child, even when the
+// previous ID has been reused by a different parent in this generation.
+priv fn retained_children(cfg: TierRootConfig, ch: TierChildConfig, old: str, previous: str, retained: str) -> str {
+    let parent = link_keys(cfg,ch,true)
+    let foreign = link_keys(cfg,ch,false)
+    let keys = tier_keys(cfg)
+    if keys == parent {
+        return "SELECT * FROM ${old} WHERE ${tier_key_sql(foreign,"")} IN (SELECT ${tier_key_sql(parent,"")} FROM ${retained})"
+    }
+    let projection: Vec<str> = []
+    for column in ch.entity.columns {
+        let name = quote_ident(column.name)
+        let expr = "o.${name}"
+        for i in 0..foreign.len() {
+            if column.name == foreign[i] { expr = "r.${quote_ident(parent[i])} AS ${name}" }
+        }
+        projection.push(move expr)
+    }
+    let related = "${tier_key_sql(foreign,"o.")}=${tier_key_sql(parent,"p.")}"
+    let same = "${tier_key_sql(keys,"p.")}=${tier_key_sql(keys,"r.")}"
+    "SELECT ${std.text.join(projection,", ")} FROM ${old} o JOIN ${previous} p ON ${related} JOIN ${retained} r ON ${same}"
+}
+
+// SQL comparison may otherwise convert every stored VARCHAR to a number
+// (making "001" and "1" equal). Convert only the supplied component and
+// refuse narrowing that would silently target a different stored key.
+priv fn tier_component_literal(cfg: TierRootConfig, name: str, val: duckdb.driver.DuckDbValue)
+    -> str fails { ProviderError } {
+    if val is .Null { fail ProviderError.new(.ModelValidation,"NULL component of archive key") }
+    let literal = format_quack_sql_literal(val)?
+    for col in cfg.root_entity.columns {
+        if col.name == name {
+            let typed = "CAST(${literal} AS ${col.store_type})"
+            return "CASE WHEN cast_to_type(${typed}, ${literal}) IS NOT DISTINCT FROM ${literal} THEN ${typed} ELSE error('Lossy archive key conversion') END"
+        }
+    }
+    fail ProviderError.new(.ModelValidation,"Unknown archive key column")
+}
+
+// Generated columns are present in Parquet but DuckDB recomputes them
+// when the base columns are inserted back into the live table.
+priv fn restore_columns(entity: EntityMeta) -> str {
+    let names: Vec<str> = []
+    for col in entity.columns {
+        if !(col.value_gen is .Computed) { names.push(quote_ident(col.name)) }
+    }
+    std.text.join(names,", ")
+}

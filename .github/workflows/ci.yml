@@ -98,9 +98,12 @@ jobs:
       - name: Check provider and local DuckLake host registry
         run: |
           blood check --all-errors
+          # Fail immediately if either regression group drops out of discovery.
+          blood test --list --tag archive-integrity
+          blood test --list --tag write-integrity
           cc -Wall -Wextra -Werror -pthread -fsyntax-only pkg/duckdb/sys/lake_hosts.c
 
-      - name: Run workspace tests including commit, WAL, archive and concurrency regressions
+      - name: Run workspace tests including archive integrity, transaction ownership, computed values and migration guards
         run: blood test --show-output
 
       - name: Run full test suite under AddressSanitizer
@@ -113,20 +116,20 @@ jobs:
           scripts/test-minio.sh distributed
           scripts/test-minio.sh distributed --asan
 
-      - name: Test tiered storage and DuckLake against MinIO
+      - name: Test scoped archive corrections, shared history and DuckLake against MinIO
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: |
           scripts/test-minio.sh
           scripts/test-minio.sh --asan
 
-      - name: Test live Quack transactions, typed transfers, upserts and diagnostics
+      - name: Test live Quack tracked transactions, generated keys, rollback and conflict replay
         timeout-minutes: 10
         run: |
           scripts/run-integration.sh quack
           scripts/run-integration.sh quack --asan
 
-      - name: Migrate historical catalogs and compile a nested STRUCT consumer
+      - name: Migrate historical catalogs and compile generated columns and nested STRUCT updates
         timeout-minutes: 10
         run: |
           scripts/run-integration.sh legacy

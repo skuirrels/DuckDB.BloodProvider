@@ -214,6 +214,8 @@ test "archive failures restart cleanly and reconciliation preserves schema and s
             refresh_shared_child_tiered_view(ctx, peer.children[0].entity, [evolved.clone(), peer.clone()], .None)?
             assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM lines_tiered")? is .Int64(30)
             let _ = reconcile_archive_tier(ctx, evolved, TierReconcileOptions.default().with_tombstones([.Int32(1)]))?
+            // The existing combined view must follow publication without re-registration.
+            assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM lines_tiered")? is .Int64(20)
             refresh_shared_child_tiered_view(ctx, peer.children[0].entity, [peer.clone(), evolved.clone()], .None)?
             assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM lines_tiered")? is .Int64(20)
         }
@@ -345,5 +347,38 @@ test "stale archive plan after later publish" {
         assert (try apply_archive_recovery(ctx,cfg,valid)).is_err()
         assert (try capture_archive_recovery_checkpoint(ctx, cfg)).is_err()
         assert (try ensure_tiered_stores_created(ctx, cfg)).is_err()
+    }
+}
+
+@tag("object-storage")
+test "scoped late archive corrections preserve siblings and rollback before retry" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("corrections_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = storage_test_path(ctx,dir.join("scoped")?,"scoped")?
+        let cfg = history_config("orders",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01'),(2,DATE '2025-01-02')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders'),(20,2,'orders')")?
+        let _ = provide { TierFailureHook.Noop } { archive_tier(ctx,cfg,"2025-02-01")? }
+        let before = capture_archive_recovery_checkpoint(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01'),(2,DATE '2025-02-02')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders'),(11,1,'orders'),(12,1,'returns')")?
+        let opts = TierReconcileOptions.default().allowing_overwrite().with_scope_keys([.Int32(1)])
+        let aborted = try { provide { FailAtStage("reconcile.after_publication") } {
+            reconcile_archive_tier(ctx,cfg,opts)?
+        } }
+        assert aborted is .Err(e) && e.message.contains("reconcile.after_publication")
+        assert capture_archive_recovery_checkpoint(ctx,cfg)? == before
+        assert ctx.connection().query_scalar("SELECT count(*) FROM lines")? is .Int64(3)
+        provide { TierFailureHook.Noop } {
+            let _ = reconcile_archive_tier(ctx,cfg,opts)?
+            assert ctx.connection().query_scalar("SELECT id FROM orders")? is .Int32(2)
+            assert ctx.connection().query_scalar("SELECT id FROM lines")? is .Int32(12)
+            assert ctx.connection().query_scalar("SELECT count(*) FROM orders_lines")? is .Int64(3)
+            assert (try reconcile_archive_tier(ctx,cfg,TierReconcileOptions.default().allowing_overwrite())) is .Err(e) && e.kind is .TierConflict
+        }
     }
 }

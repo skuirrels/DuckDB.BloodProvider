@@ -70,6 +70,7 @@ pub enum SqlExpr {
         is_foreign_key: bool
         is_string: bool
     },
+    StructUpdate { base: Box<SqlExpr>, field: str, value: Box<SqlExpr> },
     StructField {
         base: Box<SqlExpr>
         field: str
