@@ -2,6 +2,7 @@ namespace duckdb.driver
 
 pub linear struct PreparedStatement {
     priv raw: u64
+    priv commit_probe: u64
     priv tx: Option<TxState>
 }
 
@@ -28,7 +29,17 @@ priv fn prepare_in_tx(conn_raw: u64, sql: str, move tx: Option<TxState>) -> Prep
         }
         fail DuckDbError.from_native(duckdb.sys.ERR_BINDER, move msg)
     }
-    PreparedStatement { raw: stmt, tx: move tx }
+    let probe: u64 = 0
+    if is_commit_sql(sql) {
+        provide { std.mem.Arena } {
+            if duckdb.sys.DuckDbApi.prepare(conn_raw, to_cstr("SELECT 1")?, mut probe) != duckdb.sys.DUCKDB_SUCCESS {
+                if probe != 0 { duckdb.sys.DuckDbApi.destroy_prepare(mut probe) }
+                duckdb.sys.DuckDbApi.destroy_prepare(mut stmt)
+                fail DuckDbError.transaction_aborted()
+            }
+        }
+    }
+    PreparedStatement { raw: stmt, commit_probe: probe, tx: move tx }
 }
 
 pub fn PreparedStatement.raw_handle(stmt: PreparedStatement) -> u64 {
@@ -223,7 +234,16 @@ pub fn PreparedStatement.bind_named(mut stmt: PreparedStatement, name: str, val:
 
 // --- Execution ---
 
+priv fn verify_commit(stmt: PreparedStatement) needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {
+    if stmt.commit_probe == 0 { return }
+    let res = duckdb.sys.DuckDbResult.zero()
+    let rc = duckdb.sys.DuckDbApi.execute_prepared(stmt.commit_probe, mut res)
+    duckdb.sys.DuckDbApi.destroy_result(mut res)
+    if rc != duckdb.sys.DUCKDB_SUCCESS { fail DuckDbError.transaction_aborted() }
+}
+
 pub fn PreparedStatement.execute(mut stmt: PreparedStatement) -> QueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    verify_commit(stmt)?
     let res = duckdb.sys.DuckDbResult.zero()
     let rc = duckdb.sys.DuckDbApi.execute_prepared(stmt.raw, mut res)
     if rc != duckdb.sys.DUCKDB_SUCCESS {
@@ -242,6 +262,7 @@ pub fn PreparedStatement.execute(mut stmt: PreparedStatement) -> QueryResult nee
 }
 
 pub fn PreparedStatement.execute_streaming(mut stmt: PreparedStatement) -> QueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    verify_commit(stmt)?
     let res = duckdb.sys.DuckDbResult.zero()
     let rc = duckdb.sys.DuckDbApi.execute_prepared_streaming(stmt.raw, mut res)
     if rc != duckdb.sys.DUCKDB_SUCCESS {
@@ -271,7 +292,9 @@ pub fn PreparedStatement.execute_non_query(mut stmt: PreparedStatement) -> u64 n
 }
 
 pub fn PreparedStatement.close(move stmt: PreparedStatement) needs { duckdb.sys.DuckDbApi } {
-    let PreparedStatement { raw: h, tx } = move stmt
+    let PreparedStatement { raw: h, tx, commit_probe } = move stmt
+    let probe = commit_probe
+    if probe != 0 { duckdb.sys.DuckDbApi.destroy_prepare(mut probe) }
     release_tx_state(move tx)
     if h != 0 {
         duckdb.sys.DuckDbApi.destroy_prepare(mut h)

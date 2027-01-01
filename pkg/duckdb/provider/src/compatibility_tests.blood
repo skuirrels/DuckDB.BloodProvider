@@ -59,3 +59,95 @@ test "tiered keyset pagination, offset, grouping and joined descendants span hot
         assert groups.len() == 3 && groups[0][0] is .Int64(1) && groups[1][0] is .Int64(2) && groups[2][0] is .Int64(1)
     }
 }
+
+test "native storage pins must be canonical and agree with the connection string" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("native_storage_")?
+        defer dir.close()?
+        let path = dir.join("storage.duckdb")?
+        let cs = "Data Source=${path};storage_compatibility_version=v1.5.0"
+        for bad in ["1.5.0", "v1.5", "v1.5.0extra", "newest", "v1.4.0"] {
+            let result = try DbContext.open(ProviderOptions.duckdb(cs.clone()).with_storage_compatibility_version(bad.clone()))
+            match move result { .Ok(ctx) => { ctx.close(); assert false }, .Err(e) => assert e.kind is .InvalidOption }
+        }
+        assert !std.sys.Fs.exists(path)?
+        for profile in [BackendProfile.Quack, BackendProfile.DuckLake] {
+            let result = try DbContext.open(ProviderOptions.in_memory().with_profile(profile).with_storage_compatibility_version("latest"))
+            match move result { .Ok(ctx) => { ctx.close(); assert false }, .Err(e) => assert e.kind is .InvalidOption }
+        }
+        assert canonical_storage_version("LATEST")? == "latest"
+        {
+            let ctx = DbContext.open(ProviderOptions.duckdb(cs.clone()).with_storage_compatibility_version("V1.5.0"))?
+            defer ctx.close()
+            let _ = ctx.execute_sql("CREATE TABLE pinned(x INTEGER)")?
+            assert ctx.connection().query_scalar("SELECT current_setting('storage_compatibility_version')")? is .Varchar("v1.5.0")
+        }
+        let ctx = DbContext.open(ProviderOptions.duckdb("${cs};Access Mode=READ_ONLY"))?
+        defer ctx.close()
+        assert ctx.connection().query_scalar("SELECT count(*) FROM pinned")? is .Int64(0)
+    }
+}
+
+test "DuckLake versions apply only to writable catalogs and duplicate aliases fail before attachment" {
+    let caps = EngineCapabilities.resolve(.DuckLake, EngineVersion.cyanoptera())
+    let opts = DuckLakeOptions.named_secret("a","first").with_ducklake_version("1.1-dev1")
+        .also_attach_named_secret("b","second",false).also_attach_named_secret("c","third",true)
+    let sql = build_secondary_attachments(opts, caps)?
+    assert sql[0].contains("DUCKLAKE_VERSION '1.1-dev1'") && sql[0].contains("CREATE_IF_NOT_EXISTS false")
+    assert sql[1].contains("READ_ONLY") && !sql[1].contains("DUCKLAKE_VERSION")
+    assert (try build_secondary_attachments(opts.clone().also_attach_named_secret("A","duplicate",false),caps)).is_err()
+    assert (try build_ducklake_attach_sql(opts.clone().as_read_only(), caps)).is_err()
+    assert (try build_ducklake_attach_sql(opts.clone().at_snapshot_version(1), caps)).is_err()
+    for invalid in ["0.4","1","v1.0","1.0-dev","1.0';"] {
+        assert (try build_ducklake_attach_sql(opts.clone().with_ducklake_version(invalid.clone()), caps)).is_err()
+    }
+}
+
+test "provider WAL replay preserves tracked and set based updates to text and blobs" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("provider_wal_")?
+        defer dir.close()?
+        let path = dir.join("jobs.duckdb")?
+        let opts = ProviderOptions.duckdb("Data Source=${path}")
+        let models = ModelRegistry.new()
+        models.register(EntityMeta.table("jobs")
+            .with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("queue","INTEGER"))
+            .with_column(ColumnDef.new("status","VARCHAR"))
+            .with_column(ColumnDef.new("note","VARCHAR").as_nullable())
+            .with_column(ColumnDef.new("data","BLOB").as_nullable()))
+        let probe = "SELECT string_agg(status || '/' || note || '/' || hex(data), ',' ORDER BY id) FROM jobs WHERE id IN (2,3)"
+        {
+            let ctx = DbContext.open_with_models(opts.clone(), move models)?
+            defer ctx.close()
+            let _ = ctx.execute_sql("PRAGMA disable_checkpoint_on_shutdown")?
+            let _ = ctx.ensure_created()?
+            let _ = ctx.execute_sql("CREATE INDEX ix_queue ON jobs(queue)")?
+            let _ = ctx.execute_sql("INSERT INTO jobs VALUES (1,1,'done','ok',from_hex('09')),(2,1,'open',NULL,NULL),(3,1,'open',NULL,NULL)")?
+            let _ = ctx.execute_sql("CHECKPOINT")?
+            let _ = ctx.execute_sql("INSERT INTO jobs VALUES (4,1,'open',NULL,NULL)")?
+            let tracker = ChangeTracker.new()
+            let initial = Map.new<str,duckdb.driver.DuckDbValue>()
+            initial.insert("id",.Int32(2))
+            initial.insert("queue",.Int32(1))
+            initial.insert("status",.Varchar("open"))
+            initial.insert("note",.Null)
+            initial.insert("data",.Null)
+            let idx = tracker.attach_unchanged("jobs", move initial)
+            tracker.set_value(idx,"status",.Varchar("done"))?
+            tracker.set_value(idx,"note",.Varchar("tracked"))?
+            tracker.set_value(idx,"data",.Blob([1,2,3]))?
+            let _ = ctx.save_changes(mut tracker)?
+            assert ctx.execute_update("jobs", [
+                SetAssignment { column: "status", expr: lit_str("done") },
+                SetAssignment { column: "note", expr: lit_str("set") },
+                SetAssignment { column: "data", expr: param(.Blob([4,5,6])) },
+            ], .Some(col("id").eq(lit_i64(3))))? == 1
+            assert ctx.connection().query_scalar(probe)? is .Varchar("done/tracked/010203,done/set/040506")
+        }
+        assert std.sys.Fs.read("${path}.wal")?.len() > 0
+        let reopened = DbContext.open(move opts)?
+        defer reopened.close()
+        assert reopened.connection().query_scalar(probe)? is .Varchar("done/tracked/010203,done/set/040506")
+    }
+}

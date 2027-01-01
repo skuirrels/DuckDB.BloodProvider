@@ -1,0 +1,181 @@
+namespace duckdb.provider
+
+priv fn ensure_control_table(ctx: DbContext) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let qctrl = quote_ident(TIER_CONTROL_TABLE)
+    let _ = ctx.execute_sql(
+        "CREATE TABLE IF NOT EXISTS ${qctrl} (\"root_name\" VARCHAR PRIMARY KEY, \"generation_id\" BIGINT NOT NULL, \"watermark_cutoff\" VARCHAR, \"archive_uri\" VARCHAR NOT NULL, \"contract_hash\" VARCHAR NOT NULL, \"updated_at\" TIMESTAMP NOT NULL)",
+    )?
+}
+
+@derive(Eq, Show)
+pub struct ArchiveFile {
+    pub relative_path: str
+    pub bytes: i64
+    pub rows: i64
+    pub sha256: str
+}
+
+@derive(Eq, Show)
+pub struct ArchiveRecoveryCheckpoint {
+    pub root_name: str
+    pub generation_id: i64
+    pub watermark_cutoff: Option<str>
+    pub contract_hash: str
+    pub archive_uri: str
+    pub files: Vec<ArchiveFile>
+    pub fingerprint: str
+}
+
+@derive(Eq, Show)
+pub struct ArchiveRecoveryPlan {
+    pub checkpoint: ArchiveRecoveryCheckpoint
+    pub current_generation_id: i64
+    pub requires_view_refresh: bool
+    pub control_present: bool
+}
+
+priv fn archive_files(ctx: DbContext, cfg: TierRootConfig, gen: i64) -> Vec<ArchiveFile>
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let files: Vec<ArchiveFile> = []
+    if gen == 0 { return files }
+    let base = generation_dir(cfg.archive_base_uri, cfg.root_entity.name, gen)
+    let pattern = "${base}/**/*.parquet"
+    let rows = execute_prepared_rows(ctx.connection(),
+        "SELECT filename, size::BIGINT, num_rows::BIGINT, sha256(content) FROM read_blob(?) LEFT JOIN parquet_file_metadata(?) ON file_name=filename ORDER BY filename",
+        [.Varchar(pattern.clone()), .Varchar(pattern.clone())])?
+    let nodes = Set.new<str>()
+    for row in rows {
+        let .Varchar(path) = row[0] else { fail ProviderError.new(.TierConflict, "Missing archive filename") }
+        let .Int64(size) = row[1] else { fail ProviderError.new(.TierConflict, "Missing archive size") }
+        let .Int64(count) = row[2] else { fail ProviderError.new(.TierConflict, "Missing Parquet metadata") }
+        let .Varchar(hash) = row[3] else { fail ProviderError.new(.TierConflict, "Missing archive checksum") }
+        if !path.starts_with("${base}/") { fail ProviderError.new(.TierConflict, "Unexpected file outside archive prefix") }
+        let name = path[(base.len()+1)..path.len()].clone()
+        let _ = nodes.insert(name.split("/")[0].clone())
+        files.push(ArchiveFile { relative_path: move name, bytes: size, rows: count, sha256: hash.clone() })
+    }
+    if !nodes.contains("root") || nodes.len() != cfg.children.len() + 1 {
+        fail ProviderError.new(.TierConflict, "Missing or unexpected archive nodes")
+    }
+    for child in cfg.children {
+        if !nodes.contains("child_${child.entity.name}") { fail ProviderError.new(.TierConflict, "Missing archive child") }
+    }
+    files
+}
+
+priv fn archive_fingerprint(cfg: TierRootConfig, gen: i64, cutoff: Option<str>, files: Vec<ArchiveFile>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("${compute_tier_contract_hash(cfg)}|${cfg.archive_base_uri}|${gen}|${cutoff}|")
+    for file in files {
+        buf.push_str("${file.relative_path.len()}:${file.relative_path}|${file.bytes}|${file.rows}|${file.sha256}")
+    }
+    std.enc.hex_32(std.hash.blake3(buf.view_of()))
+}
+
+// Length-prefixed paths keep separators in directory names unambiguous.
+priv fn file_catalogue(files: Vec<ArchiveFile>) -> str fails { ProviderError } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for f in files {
+        buf.push_str("${f.relative_path.len()}:${f.relative_path}|${f.bytes}|${f.rows}|${f.sha256}\n")
+    }
+    bytes_to_sql(buf)?
+}
+
+// This ledger commits in the same transaction as the view and hot deletes.
+// A failed COPY can leave files, but cannot mark them as published.
+priv fn record_publication(ctx: DbContext, cfg: TierRootConfig, gen: i64)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "Missing publication")
+    if ctrl.generation_id != gen { fail ProviderError.new(.TierConflict, "Archive generation changed") }
+    let files = archive_files(ctx, cfg, gen)?
+    let hash = archive_fingerprint(cfg, gen, ctrl.watermark_cutoff, files)
+    let _ = ctx.execute_sql("CREATE TABLE IF NOT EXISTS __duckdb_tier_publications(root_name VARCHAR, archive_uri VARCHAR, generation_id BIGINT, fingerprint VARCHAR, catalogue VARCHAR, active BOOLEAN, PRIMARY KEY(root_name, archive_uri, generation_id))")?
+    let _ = execute_prepared_non_query(ctx.connection(), "UPDATE __duckdb_tier_publications SET active=false WHERE root_name=? AND archive_uri=? AND active",
+        [.Varchar(ctrl.root_name.clone()), .Varchar(ctrl.archive_uri.clone())])?
+    let _ = execute_prepared_non_query(ctx.connection(), "INSERT OR REPLACE INTO __duckdb_tier_publications VALUES (?,?,?,?,?,true)",
+        [.Varchar(ctrl.root_name.clone()), .Varchar(ctrl.archive_uri.clone()), .Int64(gen), .Varchar(move hash), .Varchar(file_catalogue(files)?)])?
+}
+
+priv fn active_publication(ctx: DbContext, cfg: TierRootConfig) -> Option<str>
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let exists = execute_prepared_rows(ctx.connection(), "SELECT 1 FROM duckdb_tables() WHERE database_name=current_database() AND schema_name=current_schema() AND table_name='__duckdb_tier_publications'", [])?
+    if exists.is_empty() { return .None }
+    let rows = execute_prepared_rows(ctx.connection(), "SELECT fingerprint FROM __duckdb_tier_publications WHERE root_name=? AND archive_uri=? AND active",
+        [.Varchar(cfg.root_entity.name.clone()), .Varchar(cfg.archive_base_uri.clone())])?
+    if rows.is_empty() { return .None }
+    if rows.len() == 1 && rows[0][0] is .Varchar(hash) { return .Some(hash.clone()) }
+    fail ProviderError.new(.TierConflict, "Ambiguous publication history")
+}
+
+pub fn capture_archive_recovery_checkpoint(ctx: DbContext, cfg: TierRootConfig) -> ArchiveRecoveryCheckpoint
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "No tier control record")
+    if ctrl.contract_hash != compute_tier_contract_hash(cfg) || ctrl.archive_uri != cfg.archive_base_uri {
+        fail ProviderError.new(.TierConflict, "Archive contract or location changed")
+    }
+    let files = archive_files(ctx, cfg, ctrl.generation_id)?
+    let hash = archive_fingerprint(cfg, ctrl.generation_id, ctrl.watermark_cutoff, files)
+    if active_publication(ctx, cfg)? is .Some(expected) && hash != expected {
+        fail ProviderError.new(.TierConflict, "Archive no longer matches publication")
+    }
+    ArchiveRecoveryCheckpoint {
+        root_name: ctrl.root_name
+        generation_id: ctrl.generation_id
+        watermark_cutoff: ctrl.watermark_cutoff
+        contract_hash: ctrl.contract_hash
+        archive_uri: ctrl.archive_uri
+        files: move files
+        fingerprint: move hash
+    }
+}
+
+pub fn plan_archive_recovery(ctx: DbContext, cfg: TierRootConfig, checkpoint: ArchiveRecoveryCheckpoint) -> ArchiveRecoveryPlan
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let gen = checkpoint.generation_id
+    if checkpoint.root_name != cfg.root_entity.name || checkpoint.archive_uri != cfg.archive_base_uri ||
+        checkpoint.contract_hash != compute_tier_contract_hash(cfg) || gen < 0 {
+        fail ProviderError.new(.TierConflict, "Recovery checkpoint target changed")
+    }
+    let current = load_tier_control(ctx, cfg.root_entity.name)?
+    if current is .Some(c) && (c.generation_id != gen || c.watermark_cutoff != checkpoint.watermark_cutoff ||
+        c.contract_hash != checkpoint.contract_hash || c.archive_uri != checkpoint.archive_uri) {
+        fail ProviderError.new(.TierConflict, "Recovery would replace a different publication")
+    }
+    if active_publication(ctx, cfg)? is .Some(hash) && hash != checkpoint.fingerprint {
+        fail ProviderError.new(.TierConflict, "Superseded recovery checkpoint")
+    }
+    let files = archive_files(ctx, cfg, gen)?
+    if checkpoint.files != files || checkpoint.fingerprint != archive_fingerprint(cfg, gen, checkpoint.watermark_cutoff, files) {
+        fail ProviderError.new(.TierConflict, "Recovery evidence changed")
+    }
+    ArchiveRecoveryPlan {
+        checkpoint: checkpoint.clone()
+        current_generation_id: if current.is_some() { gen } else { 0 }
+        requires_view_refresh: true
+        control_present: current.is_some()
+    }
+}
+
+pub fn apply_archive_recovery(ctx: DbContext, cfg: TierRootConfig, plan: ArchiveRecoveryPlan)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    errdefer rollback_best_effort(ctx)
+    if plan_archive_recovery(ctx, cfg, plan.checkpoint)? != plan {
+        fail ProviderError.new(.TierConflict, "Stale archive recovery plan")
+    }
+    if load_tier_control(ctx, cfg.root_entity.name)? is .Some(ctrl) {
+        claim_generation(ctx, cfg, ctrl)?
+    } else {
+        ensure_control_table(ctx)?
+        let wm: duckdb.driver.DuckDbValue = match plan.checkpoint.watermark_cutoff { .Some(s) => .Varchar(s.clone()), .None => .Null }
+        let _ = execute_prepared_non_query(ctx.connection(),
+            "INSERT INTO ${quote_ident(TIER_CONTROL_TABLE)} (root_name,generation_id,watermark_cutoff,archive_uri,contract_hash,updated_at) VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)",
+            [.Varchar(cfg.root_entity.name.clone()), .Int64(plan.checkpoint.generation_id), move wm, .Varchar(cfg.archive_base_uri.clone()), .Varchar(plan.checkpoint.contract_hash.clone())])?
+    }
+    refresh_tiered_views(ctx, cfg, plan.checkpoint.generation_id)?
+    record_publication(ctx, cfg, plan.checkpoint.generation_id)?
+    if active_publication(ctx, cfg)? != .Some(plan.checkpoint.fingerprint.clone()) {
+        fail ProviderError.new(.TierConflict, "Archive changed while publishing recovery")
+    }
+    let _ = ctx.execute_sql("COMMIT")?
+}

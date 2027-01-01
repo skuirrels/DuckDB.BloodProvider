@@ -87,7 +87,7 @@ pub fn DbContext.bulk_insert_with_hilo(
         error_message: .None
     })
 
-    let opts = ctx.options().clone()
+    let opts = bulk_retry_options(ctx)?
     let run_res = try execute_with_retry(opts) { =>
         try bulk_insert_attempt(ctx, ent, mut rows, hilo)
     }
@@ -140,7 +140,7 @@ priv fn bulk_insert_attempt(
     // Reserve AutoIncrement (in 8,192-row chunks) or Hi-Lo keys and write them back onto rows
     reserve_bulk_keys(ctx, ent, schema, table, mut rows, hilo, caps)?
 
-    let wrap_tx = ctx.options().enable_retry_on_failure
+    let wrap_tx = ctx.options().enable_retry_on_failure && !ctx.in_transaction()?
     if wrap_tx {
         let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     }
@@ -254,7 +254,7 @@ pub fn DbContext.upsert(
         error_message: .None
     })
 
-    let opts = ctx.options().clone()
+    let opts = bulk_retry_options(ctx)?
     let run_res = try execute_with_retry(opts) { =>
         try upsert_attempt(ctx, ent, mut rows, upsert_opts)
     }
@@ -409,7 +409,7 @@ priv fn upsert_attempt(
     defer drop_table_best_effort(ctx, drop_stage_sql)
 
     // Wrap multi-chunk upserts or retryable upserts in a provider-owned transaction for atomicity
-    let wrap_tx = ctx.options().enable_retry_on_failure || rows.len() > chunk_size
+    let wrap_tx = (ctx.options().enable_retry_on_failure || rows.len() > chunk_size) && !ctx.in_transaction()?
     if wrap_tx {
         let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     }
@@ -745,20 +745,23 @@ priv fn bulk_insert_typed_attempt<T>(
     }
     let append_cols = validate_bulk_columns(ent)?
 
-    let wrap_tx = ctx.options().enable_retry_on_failure
-    if wrap_tx {
-        let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    let opts = bulk_retry_options(ctx)?
+    let stage = "__blood_insert_${std.sync.next_unique_id()}"
+    let target = qualified_table_name(schema, table)
+    let names = std.text.join([quote_ident(col.name) for col in append_cols], ", ")
+    if opts.enable_retry_on_failure {
+        let _ = ctx.execute_sql("CREATE TEMP TABLE ${stage} AS SELECT ${names} FROM ${target} LIMIT 0")?
     }
-    let committed = false
     defer {
-        if wrap_tx && !committed {
-            rollback_best_effort(ctx)
-        }
+        if opts.enable_retry_on_failure { drop_table_best_effort(ctx, "DROP TABLE IF EXISTS temp.main.${stage}") }
     }
+    let catalog: Option<str> = if opts.enable_retry_on_failure { .Some("temp") } else { .None }
+    let dest_schema: Option<str> = if opts.enable_retry_on_failure { .Some("main") } else { schema.clone() }
+    let dest = if opts.enable_retry_on_failure { stage.clone() } else { table.clone() }
 
     let count: u64 = 0
     {
-        let app = ctx.connection().create_appender_ext(.None, schema, table) catch { e => fail ProviderError.from_driver(e) }
+        let app = ctx.connection().create_appender_ext(catalog, dest_schema, dest) catch { e => fail ProviderError.from_driver(e) }
         let ok = false
         defer {
             if ok {
@@ -779,9 +782,10 @@ priv fn bulk_insert_typed_attempt<T>(
         ok = true
     }
 
-    if wrap_tx {
-        let _ = ctx.execute_sql("COMMIT")?
-        committed = true
+    if opts.enable_retry_on_failure {
+        let _ = execute_with_retry(opts) { =>
+            try ctx.execute_sql("INSERT INTO ${target} (${names}) SELECT ${names} FROM temp.main.${stage}")
+        }?
     }
     count
 }
@@ -906,7 +910,8 @@ pub fn DbContext.upsert_typed<T>(
         }
     }
 
-    let count = upsert_typed_attempt(ctx, ent, rows, upsert_opts, write_row)?
+    let _ = upsert_typed_attempt(ctx, ent, rows, upsert_opts, [], write_row)?
+    let count = rows.len()
     succeeded = true
     let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
     DbDiagnostics.emit(OperationEventData {
@@ -920,19 +925,34 @@ pub fn DbContext.upsert_typed<T>(
     count
 }
 
+// The stage ordinal preserves input order, including duplicate conflict keys.
+pub fn DbContext.upsert_typed_returning<T>(
+    ctx: DbContext,
+    ent: EntityMeta,
+    rows: [T],
+    upsert_opts: UpsertOptions,
+    returning: [str],
+    write_row: (T, mut duckdb.driver.Appender) -> () fails E,
+) -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError, E } {
+    if returning.is_empty() { fail ProviderError.new(.InvalidOption, "Missing readback columns") }
+    upsert_typed_attempt(ctx, ent, rows, upsert_opts, returning, write_row)?
+}
+
 priv fn upsert_typed_attempt<T>(
     ctx: DbContext,
     ent: EntityMeta,
     rows: [T],
     upsert_opts: UpsertOptions,
+    returning: [str],
     write_row: (T, mut duckdb.driver.Appender) -> () fails E,
-) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError, E } {
+) -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError, E } {
     if upsert_opts.batch_size is .Some(0) {
         fail ProviderError.new(.InvalidOption, "Upsert batch_size must be greater than 0")
     }
     if rows.is_empty() {
-        return 0
+        return []
     }
+    let opts = bulk_retry_options(ctx)?
     let caps = ctx.capabilities()
     ent.validate(caps)?
     let (schema, table) = match ent.source {
@@ -1009,17 +1029,7 @@ priv fn upsert_typed_attempt<T>(
     let drop_stage_sql = "DROP TABLE IF EXISTS ${qstage}"
     defer drop_table_best_effort(ctx, drop_stage_sql)
 
-    let wrap_tx = ctx.options().enable_retry_on_failure || rows.len() > chunk_size
-    if wrap_tx {
-        let _ = ctx.execute_sql("BEGIN TRANSACTION")?
-    }
-    let committed = false
-    defer {
-        if wrap_tx && !committed {
-            rollback_best_effort(ctx)
-        }
-    }
-
+    let owned = !ctx.in_transaction()?
     let null_checks = std.text.join(["${quote_ident(c)} IS NULL" for c in conflict_cols], " OR ")
 
     let offset: u64 = 0
@@ -1027,7 +1037,6 @@ priv fn upsert_typed_attempt<T>(
         let rem = rows.len() - offset
         let count = if rem < chunk_size { rem } else { chunk_size }
 
-        let _ = ctx.execute_sql("DELETE FROM ${qstage}")?
         {
             let app = ctx.connection().create_appender_ext(.Some("temp"), .Some("main"), stage_name) catch { e => fail ProviderError.from_driver(e) }
             let app_ok = false
@@ -1047,53 +1056,79 @@ priv fn upsert_typed_attempt<T>(
             app_ok = true
         }
 
-        // Reject NULL conflict keys fail-closed
-        let null_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qstage} WHERE ${null_checks}", [])?
-        if null_rows[0][0] is .Int64(null_cnt) && null_cnt > 0 {
-            fail ProviderError.new(.ModelValidation, "Upsert batch contains $null_cnt row(s) with NULL conflict key")
-        }
-
-        let col_list = std.text.join([quote_ident(c.name) for c in staged_cols], ", ")
-        let conflict_list = std.text.join([quote_ident(c) for c in conflict_cols], ", ")
-        let dedup_order = if update_cols.is_empty() { "ASC" } else { "DESC" }
-        let src_select = if needs_dedup {
-            "SELECT ${col_list} FROM ${qstage} QUALIFY ROW_NUMBER() OVER (PARTITION BY ${conflict_list} ORDER BY ${ord_col} ${dedup_order}) = 1"
-        } else {
-            "SELECT ${col_list} FROM ${qstage}"
-        }
-
-        if use_merge {
-            let join_cond = std.text.join(["\"__t\".${quote_ident(c)} = \"__s\".${quote_ident(c)}" for c in conflict_cols], " AND ")
-            let guard_sql = "SELECT COUNT(*)::BIGINT FROM (SELECT 1 FROM (${src_select}) AS \"__s\" INNER JOIN ${qtbl} AS \"__t\" ON ${join_cond} GROUP BY ${std.text.join(["\"__s\".${quote_ident(c)}" for c in conflict_cols], ", ")} HAVING COUNT(*) > 1) AS \"__dup\""
-            let guard_rows = execute_prepared_rows(ctx.connection(), guard_sql, [])?
-            if guard_rows[0][0] is .Int64(dups) && dups > 0 {
-                fail ProviderError.new(.ConcurrencyConflict, "Upsert MERGE aborted: $dups staged conflict key(s) matched multiple existing target rows")
-            }
-
-            let merge_sql = if update_cols.is_empty() {
-                "MERGE INTO ${qtbl} AS \"__t\" USING (${src_select}) AS \"__s\" ON ${join_cond} WHEN NOT MATCHED THEN INSERT (${col_list}) VALUES (${std.text.join(["\"__s\".${quote_ident(c.name)}" for c in staged_cols], ", ")})"
-            } else {
-                let sets = std.text.join(["${quote_ident(c)} = \"__s\".${quote_ident(c)}" for c in update_cols], ", ")
-                "MERGE INTO ${qtbl} AS \"__t\" USING (${src_select}) AS \"__s\" ON ${join_cond} WHEN MATCHED THEN UPDATE SET ${sets} WHEN NOT MATCHED THEN INSERT (${col_list}) VALUES (${std.text.join(["\"__s\".${quote_ident(c.name)}" for c in staged_cols], ", ")})"
-            }
-            let _ = ctx.execute_sql(merge_sql)?
-        } else {
-            let conflict_action = if update_cols.is_empty() {
-                "DO NOTHING"
-            } else {
-                let sets = std.text.join(["${quote_ident(c)} = EXCLUDED.${quote_ident(c)}" for c in update_cols], ", ")
-                "DO UPDATE SET ${sets}"
-            }
-            let upsert_sql = "INSERT INTO ${qtbl} (${col_list}) ${src_select} ON CONFLICT (${conflict_list}) ${conflict_action}"
-            let _ = ctx.execute_sql(upsert_sql)?
-        }
-
         offset = offset + count
     }
 
-    if wrap_tx {
-        let _ = ctx.execute_sql("COMMIT")?
-        committed = true
+    // Reject NULL conflict keys fail-closed
+    let null_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qstage} WHERE ${null_checks}", [])?
+    if null_rows[0][0] is .Int64(null_cnt) && null_cnt > 0 {
+        fail ProviderError.new(.ModelValidation, "Upsert batch contains $null_cnt row(s) with NULL conflict key")
     }
-    rows.len()
+    // Only deterministic SQL is replayed. The row writer ran once outside the
+    // retry loop. Each attempt reads the same fully materialized stage.
+    execute_with_retry(opts) { =>
+        try {
+            if owned { let _ = ctx.execute_sql("BEGIN TRANSACTION")? }
+            errdefer { if owned { rollback_best_effort(ctx) } }
+            let start = 0u64
+            while start < rows.len() {
+                let count = if rows.len()-start < chunk_size { rows.len()-start } else { chunk_size }
+                let batch = "(SELECT * FROM ${qstage} WHERE ${ord_col} >= ${start} AND ${ord_col} < ${start+count}) AS batch_rows"
+                let col_list = std.text.join([quote_ident(c.name) for c in staged_cols], ", ")
+                let conflict_list = std.text.join([quote_ident(c) for c in conflict_cols], ", ")
+                let dedup_order = if update_cols.is_empty() { "ASC" } else { "DESC" }
+                let src_select = if needs_dedup {
+                    "SELECT ${col_list} FROM ${batch} QUALIFY ROW_NUMBER() OVER (PARTITION BY ${conflict_list} ORDER BY ${ord_col} ${dedup_order}) = 1"
+                } else {
+                    "SELECT ${col_list} FROM ${batch}"
+                }
+
+                if use_merge {
+                    let join_cond = std.text.join(["\"__t\".${quote_ident(c)} = \"__s\".${quote_ident(c)}" for c in conflict_cols], " AND ")
+                    let guard_sql = "SELECT COUNT(*)::BIGINT FROM (SELECT 1 FROM (${src_select}) AS \"__s\" INNER JOIN ${qtbl} AS \"__t\" ON ${join_cond} GROUP BY ${std.text.join(["\"__s\".${quote_ident(c)}" for c in conflict_cols], ", ")} HAVING COUNT(*) > 1) AS \"__dup\""
+                    let guard_rows = execute_prepared_rows(ctx.connection(), guard_sql, [])?
+                    if guard_rows[0][0] is .Int64(dups) && dups > 0 {
+                        fail ProviderError.new(.ConcurrencyConflict, "Upsert MERGE aborted: $dups staged conflict key(s) matched multiple existing target rows")
+                    }
+
+                    let merge_sql = if update_cols.is_empty() {
+                        "MERGE INTO ${qtbl} AS \"__t\" USING (${src_select}) AS \"__s\" ON ${join_cond} WHEN NOT MATCHED THEN INSERT (${col_list}) VALUES (${std.text.join(["\"__s\".${quote_ident(c.name)}" for c in staged_cols], ", ")})"
+                    } else {
+                        let sets = std.text.join(["${quote_ident(c)} = \"__s\".${quote_ident(c)}" for c in update_cols], ", ")
+                        "MERGE INTO ${qtbl} AS \"__t\" USING (${src_select}) AS \"__s\" ON ${join_cond} WHEN MATCHED THEN UPDATE SET ${sets} WHEN NOT MATCHED THEN INSERT (${col_list}) VALUES (${std.text.join(["\"__s\".${quote_ident(c.name)}" for c in staged_cols], ", ")})"
+                    }
+                    let _ = ctx.execute_sql(merge_sql)?
+                } else {
+                    let conflict_action = if update_cols.is_empty() {
+                        "DO NOTHING"
+                    } else {
+                        let sets = std.text.join(["${quote_ident(c)} = EXCLUDED.${quote_ident(c)}" for c in update_cols], ", ")
+                        "DO UPDATE SET ${sets}"
+                    }
+                    let upsert_sql = "INSERT INTO ${qtbl} (${col_list}) ${src_select} ON CONFLICT (${conflict_list}) ${conflict_action}"
+                    let _ = ctx.execute_sql(upsert_sql)?
+                }
+
+                start = start + count
+            }
+            let result: Vec<Vec<duckdb.driver.DuckDbValue>> = []
+            if !returning.is_empty() {
+                let outputs = std.text.join(["t.${quote_ident(c)}" for c in returning], ", ")
+                let on = std.text.join(["t.${quote_ident(c)} = s.${quote_ident(c)}" for c in conflict_cols], " AND ")
+                result = execute_prepared_rows(ctx.connection(), "SELECT ${outputs} FROM ${qstage} s JOIN ${qtbl} t ON ${on} ORDER BY s.${ord_col}", [])?
+                if result.len() != rows.len() { fail ProviderError.new(.ConcurrencyConflict, "Ambiguous upsert readback") }
+            }
+            if owned { let _ = ctx.execute_sql("COMMIT")? }
+            result
+        }
+    }?
+}
+
+priv fn bulk_retry_options(ctx: DbContext) -> ProviderOptions needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if ctx.remote_catalog.is_some() {
+        fail ProviderError.new(.UnsupportedOperation, "Use QuackClient.bulk_insert or QuackClient.upsert for remote writes")
+    }
+    let opts = ctx.options().to_owned()
+    if opts.enable_retry_on_failure && ctx.in_transaction()? { opts.enable_retry_on_failure = false }
+    opts
 }

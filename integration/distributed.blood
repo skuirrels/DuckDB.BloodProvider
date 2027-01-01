@@ -18,15 +18,15 @@ priv fn catalog_setup() -> Vec<str> needs { std.sys.Env } fails { ProviderError,
 priv fn external_catalog(setup: Vec<str>, read_only: bool) -> DbContext
     needs { std.Unsafe, duckdb.sys.DuckDbApi, DbDiagnostics } fails { ProviderError } {
     let opts = ProviderOptions.in_memory().with_profile(.DuckLake).with_threads(2)
-        .with_extension("httpfs", .LoadOnly).with_extension("postgres", .LoadOnly).with_extension("ducklake", .LoadOnly)
-    let ctx = DbContext.open(move opts)?
-    errdefer ctx.close()
-    for sql in setup { let _ = ctx.execute_sql(sql)? }
+        .with_extension("httpfs", .LoadOnly).with_extension("postgres", .LoadOnly)
     let lake = DuckLakeOptions.named_secret("lake", "warehouse")
     lake.read_only = read_only
-    let _ = ctx.execute_sql(build_ducklake_attach_sql(lake, ctx.capabilities())?)?
-    let _ = ctx.execute_sql("USE lake")?
-    move ctx
+    lake.create_if_not_exists = !read_only
+    let models = ModelRegistry.new()
+    models.register(EntityMeta.table("events")
+        .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_hilo())
+        .with_column(ColumnDef.new("body", "VARCHAR")))
+    open_ducklake_with_initializer(move opts, lake, move models, setup)?
 }
 
 priv fn run_worker(role: str, setup: Vec<str>) needs { std.sys.Stdio, std.Unsafe, duckdb.sys.DuckDbApi, DbDiagnostics } fails { ProviderError, std.sys.IoError } {
@@ -36,7 +36,21 @@ priv fn run_worker(role: str, setup: Vec<str>) needs { std.sys.Stdio, std.Unsafe
         let _ = ctx.execute_sql("CREATE TABLE events(id BIGINT, body VARCHAR)")?
         let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'external')")?
         ctx.ducklake("lake")?.flush_inlined_data(ctx)?
+    } else if role == "tracked" {
+        let tracker = ChangeTracker.new()
+        for i in 0..5 {
+            let values = Map.new<str, duckdb.driver.DuckDbValue>()
+            values.insert("body", .Varchar("tracked-${i}"))
+            let _ = tracker.add("events", move values)
+        }
+        let saved = ctx.save_changes(mut tracker)?
+        assert saved.inserted == tracker.entries.len()
+        for entry in tracker.entries {
+            let .Some(.Int64(key)) = entry.get("id") else { fail ProviderError.new(.ModelValidation, "HiLo value was not assigned") }
+            std.sys.Stdio.write_out(std.bytes.of_str("${key}\n").view_of())?
+        }
     } else if role == "read" {
+        assert ctx.sql_query_dynamic_raw("SELECT count(DISTINCT id) FROM events WHERE body LIKE 'tracked-%'", [])?.collect_and_close()?[0][0] is .Int64(5)
         let rows = ctx.sql_query_dynamic_raw("SELECT body FROM events WHERE id=1", [])?.collect_and_close()?
         assert rows.len() == 1 && rows[0][0] is .Varchar("external")
         assert ctx.sql_query_dynamic_raw("SELECT count(*) FROM applied WHERE n=1", [])?.collect_and_close()?[0][0] is .Int64(1)

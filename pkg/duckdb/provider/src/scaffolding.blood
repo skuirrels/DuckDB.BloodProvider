@@ -256,6 +256,11 @@ pub fn render_scaffolded_blood_module(
             buf.push_str("\n")
         }
 
+        for col in st.entity.columns {
+            if inspect_store_type(col.store_type).support is .ComplexProperty {
+                emit_complex_type(mut buf, "${struct_name}${to_pascal_case(col.name)}", col.store_type)?
+            }
+        }
         // 1. Strongly-typed entity struct
         buf.push_str("@derive(Show)\n")
         buf.push_str("pub struct ")
@@ -265,6 +270,7 @@ pub fn render_scaffolded_blood_module(
             let info = inspect_store_type(col.store_type)
             let base_ty = match info.blood_type {
                 .Some(bt) => bt,
+                .None if info.support is .ComplexProperty => "${struct_name}${to_pascal_case(col.name)}",
                 .None => "duckdb.driver.DuckDbValue",
             }
             let field_ty = if col.nullable { "Option<${base_ty}>" } else { base_ty }
@@ -634,4 +640,61 @@ priv fn safe_blood_ident(name: str) -> str {
         | "trait" | "impl" | "break" | "continue" | "self" | "Self" | "namespace" => "r#${sn}",
         _ => sn,
     }
+}
+
+// STRUCT children may be null independently of their enclosing column.
+priv fn emit_complex_type(mut out: std.bytes.Bytes, name: str, store: str) fails { ProviderError } {
+    if store.len() <= 8 || !std.text.ascii_lower_str(store).starts_with("struct(") || !store.ends_with(")") {
+        fail ProviderError.new(.ModelValidation, "Expected named STRUCT fields for ${name}")
+    }
+    let fields = split_sql_csv_top_level(store[7..(store.len()-1)])
+    let members = std.bytes.Bytes.with_capacity(256)
+    let encode = std.bytes.Bytes.with_capacity(256)
+    let decode = std.bytes.Bytes.with_capacity(256)
+    let seen = Set.new<str>()
+    let bad = "duckdb.provider.ProviderError.new(.ModelValidation, \"Unexpected ${name} field\")"
+    for i in 0..fields.len() {
+        let item = fields[i].trim()
+        let token = strip_sort_modifiers(item)
+        let key = unquote_ident(token)
+        let literal = escape_blood_str(key)
+        let id = safe_blood_ident(key)
+        if !seen.insert(id.clone()) || token.len() >= item.len() {
+            fail ProviderError.new(.ModelValidation, "Malformed or ambiguous STRUCT field in ${name}")
+        }
+        let info = inspect_store_type(item[token.len()..item.len()].trim())
+        let nested = info.support is .ComplexProperty
+        let child = "${name}${to_pascal_case(key)}"
+        if nested { emit_complex_type(mut out, child, info.store_type)? }
+        let tag = scalar_variant(info)
+        let ty = if nested { child.clone() } else if tag.is_empty() { "duckdb.driver.DuckDbValue" } else { info.blood_type.clone() ?? fail ProviderError.new(.ModelValidation, "Missing scalar type") }
+        members.push_str("    pub ${id}: Option<${ty}>\n")
+        let value = if nested { "v.to_value()" } else if tag.is_empty() { "v.clone()" } else { ".${tag}(v.clone())" }
+        encode.push_str("        duckdb.driver.StructFieldValue { name: \"${literal}\", value: match obj.${id} { .Some(v) => ${value}, .None => .Null } },\n")
+        let read = if nested { "v => .Some(${child}.from_value(v)?)" } else if tag.is_empty() { "v => .Some(v.clone())" } else { ".${tag}(v) => .Some(v.clone()), _ => fail ${bad}" }
+        decode.push_str("        ${id}: match duckdb.provider.struct_member(value, \"${literal}\")? { .Null => .None, ${read} },\n")
+    }
+    out.push_str("@derive(Show)\npub struct ${name} {\n${bytes_to_sql(members)?}}\n\n")
+    out.push_str("pub fn ${name}.to_value(obj: ${name}) -> duckdb.driver.DuckDbValue {\n    .Struct([\n${bytes_to_sql(encode)?}    ])\n}\n\n")
+    out.push_str("pub fn ${name}.from_value(value: duckdb.driver.DuckDbValue) -> ${name} fails { duckdb.provider.ProviderError } {\n    ${name} {\n${bytes_to_sql(decode)?}    }\n}\n\n")
+}
+
+priv fn scalar_variant(info: StoreTypeMappingInfo) -> str {
+    let .Some(ty) = info.blood_type else { return "" }
+    match ty {
+        "i8" => "Int8", "i16" => "Int16", "i32" => "Int32", "i64" => "Int64",
+        "u8" => "UInt8", "u16" => "UInt16", "u32" => "UInt32", "u64" => "UInt64",
+        "bool" => "Bool", "str" => "Varchar", "f32" => "Float", "f64" => "Double",
+        "Vec<u8>" if info.store_type == "BLOB" => "Blob",
+        "duckdb.driver.DecimalValue" => "Decimal",
+        _ if ty.starts_with("duckdb.driver.") => ty[14..ty.len()].clone(),
+        _ => "",
+    }
+}
+
+pub fn struct_member(value: duckdb.driver.DuckDbValue, key: str) -> duckdb.driver.DuckDbValue fails { ProviderError } {
+    if value is .Struct(fields) {
+        for field in fields { if field.name == key { return field.value.clone() } }
+    }
+    fail ProviderError.new(.ModelValidation, "Missing STRUCT member ${key}")
 }

@@ -346,3 +346,49 @@ test "Provider parity: Connection initialization settings, MAP/LIST/JSON/Tempora
         assert null_dyn[0][1] is .Varchar("fallback")
     }
 }
+
+test "paged split collections share the root snapshot and joined updates bind source columns" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE parents AS SELECT * FROM (VALUES (1,0),(2,0),(3,0),(4,0)) t(id,amount)")?
+        let _ = ctx.execute_sql("CREATE TABLE items AS SELECT * FROM (VALUES (1,5),(2,8),(2,9),(4,1)) t(parent_id,n)")?
+        let _ = ctx.execute_sql("CREATE TABLE totals AS SELECT parent_id,sum(n)::INTEGER AS n FROM items GROUP BY parent_id")?
+        assert ctx.execute_update_from("parents", [SetAssignment { column: "amount", expr: qcol("totals","n") }],
+            "totals", qcol("parents","id").eq(qcol("totals","parent_id")))? == 3
+        let q = QueryBuilder.from_table("parents").order_by(col("id"),false).offset(1).limit(2).as_split_query()
+        let _ = ctx.execute_sql("BEGIN")?
+        let rows = ctx.execute_split_query(q, "id", [
+            SplitCollection { query: QueryBuilder.from_table("items").order_by(col("n"), true), foreign_key: "parent_id" },
+            SplitCollection { query: QueryBuilder.from_table("totals"), foreign_key: "parent_id" },
+        ])?
+        assert rows.len() == 2 && rows[0].root[1] is .Int32(17)
+        assert rows[0].collections[0][0][1] is .Int32(9) && rows[0].collections[0][1][1] is .Int32(8)
+        assert rows[0].collections[0].len() == 2 && rows[0].collections[1].len() == 1
+        assert rows[1].root[0] is .Int32(3) && rows[1].collections[0].is_empty()
+        let filtered = QueryBuilder.from_table("items").filter(col("n").eq(named_param("__blood_page_0", .Int32(9))))
+        let subset = ctx.execute_split_query(q, "id", [SplitCollection { query: move filtered, foreign_key: "parent_id" }])?
+        assert subset[0].collections[0].len() == 1 && subset[0].collections[0][0][1] is .Int32(9)
+        assert ctx.in_transaction()?
+        let _ = ctx.execute_sql("ROLLBACK")?
+    }
+}
+
+test "struct planner preserves nested order, root nullability and migration types" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let x = ColumnDef.new("x","INTEGER").with_struct_path(["point","coords","x"])
+        let y = ColumnDef.new("y","INTEGER").with_struct_path(["point","coords","y"])
+        let conflict = ColumnDef.new("coords","INTEGER").with_struct_path(["point","COORDS"])
+        assert (try plan_struct_column("point",[x.clone(), conflict.clone()],false)).is_err()
+        assert (try plan_struct_column("point",[x.clone(), y.clone().with_default_sql("1")],false)).is_err()
+        let column = plan_struct_column("point", [x.clone(), y.clone()], true)?
+        assert column.nullable
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE points(id INTEGER)")?
+        let _ = ctx.migrate([Migration.new("001", [.AddColumn { schema: .None, table: "points", column: move column }], [])])?
+        let _ = ctx.execute_sql("INSERT INTO points VALUES (1, {'coords':{'x':2,'y':3}})")?
+        let result = ctx.execute_query(QueryBuilder.from_table("points").select([select_expr(col("point").field("coords").field("y"))]))?.collect_and_close()?
+        assert result[0][0] is .Int32(3)
+    }
+}

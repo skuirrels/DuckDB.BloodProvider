@@ -307,7 +307,7 @@ priv fn execute_single_insert(
         sql.push_str(" RETURNING ")
         sql.push_str(std.text.join([quote_ident(c) for c in returning_cols], ", "))
         let sql_str = bytes_to_sql(sql)?
-        let rows = execute_prepared_rows(ctx.connection(), sql_str, params.view_of())?
+        let rows = context_rows(ctx, sql_str, params.view_of())?
         if rows.len() != 1 {
             fail ProviderError.new(.ConcurrencyConflict, "INSERT RETURNING did not return generated row")
         }
@@ -320,7 +320,7 @@ priv fn execute_single_insert(
     }
 
     let sql_str = bytes_to_sql(sql)?
-    let changed = execute_prepared_non_query(ctx.connection(), sql_str, params.view_of())?
+    let changed = context_non_query(ctx, sql_str, params.view_of())?
     if changed == 0 { 1 } else { changed }
 }
 
@@ -378,7 +378,7 @@ priv fn execute_batched_insert(
         sql.push_str(" RETURNING ")
         sql.push_str(std.text.join([quote_ident(c) for c in returning_cols], ", "))
         let sql_str = bytes_to_sql(sql)?
-        let rows = execute_prepared_rows(ctx.connection(), sql_str, params.view_of())?
+        let rows = context_rows(ctx, sql_str, params.view_of())?
         if rows.len() != indices.len() {
             fail ProviderError.new(.ConcurrencyConflict, "Batched INSERT RETURNING row count mismatch")
         }
@@ -393,7 +393,7 @@ priv fn execute_batched_insert(
     }
 
     let sql_str = bytes_to_sql(sql)?
-    let _ = execute_prepared_non_query(ctx.connection(), sql_str, params.view_of())?
+    let _ = context_non_query(ctx, sql_str, params.view_of())?
     indices.len()
 }
 
@@ -440,7 +440,7 @@ priv fn execute_single_update(
     if set_cols.is_empty() && !unchanged_fk_cols.is_empty() {
         let probe_params: Vec<duckdb.driver.DuckDbValue> = []
         let probe_where = std.text.join(build_where_pk_and_tokens(ent, entry, mut probe_params), " AND ")
-        let probe_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qtbl} WHERE ${probe_where}", probe_params.view_of())?
+        let probe_rows = context_rows(ctx, "SELECT COUNT(*)::BIGINT FROM ${qtbl} WHERE ${probe_where}", probe_params.view_of())?
         let matched: i64 = match probe_rows[0][0] {
             .Int64(n) => n,
             _ => 0,
@@ -457,7 +457,7 @@ priv fn execute_single_update(
             let where_sql = std.text.join(where_parts, " AND ")
             let qfk = quote_ident(fk_col)
             let sql = "UPDATE ${qtbl} SET ${qfk} = ? WHERE ${qfk} IS DISTINCT FROM ? AND ${where_sql}"
-            let _ = execute_prepared_non_query(ctx.connection(), sql, params.view_of())?
+            let _ = context_non_query(ctx, sql, params.view_of())?
         }
         return 1
     }
@@ -470,7 +470,7 @@ priv fn execute_single_update(
     if !caps.supports_schema_constraints {
         let chk_params: Vec<duckdb.driver.DuckDbValue> = []
         let chk_where = std.text.join(build_where_pk_and_tokens(ent, entry, mut chk_params), " AND ")
-        let chk_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qtbl} WHERE ${chk_where}", chk_params.view_of())?
+        let chk_rows = context_rows(ctx, "SELECT COUNT(*)::BIGINT FROM ${qtbl} WHERE ${chk_where}", chk_params.view_of())?
         let matched: i64 = match chk_rows[0][0] { .Int64(n) => n, _ => 0 }
         if matched != 1 {
             fail ProviderError.new(.ConcurrencyConflict, "DuckLake concurrency conflict on '${ent.name}': expected 1 matching row, found $matched")
@@ -486,7 +486,7 @@ priv fn execute_single_update(
     let where_parts = build_where_pk_and_tokens(ent, entry, mut params)
     let sql = "UPDATE ${qtbl} SET ${std.text.join(set_parts, ", ")} WHERE ${std.text.join(where_parts, " AND ")}"
 
-    let changed = execute_prepared_non_query(ctx.connection(), sql, params.view_of())?
+    let changed = context_non_query(ctx, sql, params.view_of())?
     if changed != 1 {
         fail ProviderError.new(.ConcurrencyConflict, "Concurrency conflict updating '${ent.name}': expected 1 affected row, got $changed")
     }
@@ -590,7 +590,7 @@ priv fn execute_batched_update(
     let vcols = std.text.join([quote_ident(c.name) for c in all_cols], ", ")
     let qpk = quote_ident(pk_col)
     let sql = "UPDATE ${qtbl} AS \"__t\" SET ${std.text.join(set_clauses, ", ")} FROM (VALUES ${std.text.join(val_rows, ", ")}) AS \"__v\"(${vcols}) WHERE \"__t\".${qpk} = \"__v\".${qpk}"
-    let changed = execute_prepared_non_query(ctx.connection(), sql, params.view_of())?
+    let changed = context_non_query(ctx, sql, params.view_of())?
     if changed != indices.len() {
         fail ProviderError.new(.ConcurrencyConflict, "Batched update on '${ent.name}' expected ${indices.len()} affected rows, got $changed")
     }
@@ -613,7 +613,7 @@ priv fn execute_single_delete(
     let params: Vec<duckdb.driver.DuckDbValue> = []
     let where_parts = build_where_pk_and_tokens(ent, entry, mut params)
     let sql = "DELETE FROM ${qtbl} WHERE ${std.text.join(where_parts, " AND ")}"
-    let changed = execute_prepared_non_query(ctx.connection(), sql, params.view_of())?
+    let changed = context_non_query(ctx, sql, params.view_of())?
     if changed != 1 {
         fail ProviderError.new(.ConcurrencyConflict, "Concurrency conflict deleting '${ent.name}': expected 1 affected row, got $changed")
     }
@@ -651,7 +651,7 @@ priv fn execute_batched_delete(
         params.push(move pk_val)
     }
     let sql = "DELETE FROM ${qtbl} WHERE ${quote_ident(pk_col)} IN (${std.text.join(placeholders, ", ")})"
-    let _ = execute_prepared_non_query(ctx.connection(), sql, params.view_of())?
+    let _ = context_non_query(ctx, sql, params.view_of())?
     indices.len()
 }
 
@@ -674,7 +674,7 @@ priv fn verify_batch_key_matches(
     }
     let in_list = std.text.join(placeholders, ", ")
     let sql = "SELECT COUNT(*)::BIGINT, COUNT(DISTINCT ${qpk})::BIGINT FROM ${qtbl} WHERE ${qpk} IN (${in_list})"
-    let rows = execute_prepared_rows(ctx.connection(), sql, params.view_of())?
+    let rows = context_rows(ctx, sql, params.view_of())?
     let total_rows: i64 = match rows[0][0] { .Int64(n) => n, _ => 0 }
     let distinct_keys: i64 = match rows[0][1] { .Int64(n) => n, _ => 0 }
     let expected = indices.len().to_i64()
@@ -697,6 +697,19 @@ pub fn DbContext.execute_update(
     assignments: [SetAssignment],
     where_pred: Option<SqlExpr>,
 ) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    update_from(ctx, table, assignments, .None, where_pred)?
+}
+
+// A joined update always requires a predicate. Qualify source and target
+// columns with qcol; the normal expression compiler binds all parameters.
+pub fn DbContext.execute_update_from(
+    ctx: DbContext, table: str, assignments: [SetAssignment], source: str, predicate: SqlExpr,
+) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    update_from(ctx, table, assignments, .Some(source.clone()), .Some(predicate.clone()))?
+}
+
+priv fn update_from(ctx: DbContext, table: str, assignments: [SetAssignment], source: Option<str>, where_pred: Option<SqlExpr>)
+    -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     if assignments.is_empty() {
         fail ProviderError.new(.QueryTranslation, "execute_update requires at least one assignment")
     }
@@ -713,12 +726,16 @@ pub fn DbContext.execute_update(
                 st.buf.push_str(" = ")
                 emit_expr(mut st, assignments[i].expr)?
             }
+            if source is .Some(name) {
+                st.buf.push_str(" FROM ")
+                st.buf.push_str(quote_ident(name))
+            }
             if where_pred is .Some(pred) {
                 st.buf.push_str(" WHERE ")
                 emit_expr(mut st, pred)?
             }
             let sql = bytes_to_sql(st.buf)?
-            execute_named_non_query(ctx.connection(), sql, st.params.view_of())?
+            context_named_non_query(ctx, sql, st.params.view_of())?
         }
     }?
 }
@@ -739,7 +756,7 @@ pub fn DbContext.execute_delete(
                 emit_expr(mut st, pred)?
             }
             let sql = bytes_to_sql(st.buf)?
-            execute_named_non_query(ctx.connection(), sql, st.params.view_of())?
+            context_named_non_query(ctx, sql, st.params.view_of())?
         }
     }?
 }

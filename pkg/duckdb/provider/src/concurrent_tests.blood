@@ -36,3 +36,157 @@ test "live competing writer aborts a transaction and retries the whole unit exac
         assert peer.query_scalar("SELECT n FROM counters WHERE id=2")? is .Int32(1)
     }
 }
+
+test "native direct and prepared commits reject an aborted transaction and permit rollback" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE commit_probe (id INTEGER)")?
+        let stmt = ctx.connection().prepare("COMMIT")?
+        defer stmt.close()
+        for mode in 0..2 {
+            let _ = ctx.execute_sql("BEGIN")?
+            let _ = ctx.execute_sql("INSERT INTO commit_probe VALUES (1)")?
+            assert (try ctx.execute_sql("SELECT CAST('x' AS INTEGER)")).is_err()
+            if mode == 0 {
+                assert (try ctx.execute_sql("-- end\n /* a /* nested */ comment */ CoMmIt TRANSACTION;")).is_err()
+            } else { assert (try stmt.execute_non_query()).is_err() }
+            let _ = ctx.execute_sql("ROLLBACK")?
+        }
+        let _ = ctx.execute_sql("BEGIN")?
+        let _ = ctx.execute_sql("INSERT INTO commit_probe VALUES (2)")?
+        let _ = ctx.execute_sql("COMMIT")?
+        assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM commit_probe")? is .Int64(2)
+    }
+}
+
+test "typed retries stage callbacks once and caller transaction retains rollback ownership" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory().with_retry_on_failure(2, 1))?
+        defer ctx.close()
+        let meta = EntityMeta.table("records")
+            .with_column(ColumnDef.new("id", "INTEGER").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("code", "VARCHAR"))
+            .with_column(ColumnDef.new("amount", "DOUBLE"))
+        let _ = ctx.execute_sql("CREATE SEQUENCE generated")?
+        let _ = ctx.execute_sql("CREATE TABLE records(id INTEGER PRIMARY KEY DEFAULT nextval('generated'), code VARCHAR UNIQUE, amount DOUBLE)")?
+        let input: Vec<str> = ["x", "y", "x"]
+        let options = UpsertOptions.by_columns(["code"]).with_batch_size(1)
+        let keys = ctx.upsert_typed_returning(meta, input.view_of(), options, ["id", "code"]) { value, mut app =>
+            app.append_str(value)?
+            app.append_f64(1.0)?
+        }?
+        assert keys.len() == 3 && keys[0][0] is .Int32(x) && keys[2][0] is .Int32(z) && x == z
+        assert keys[1][1] is .Varchar("y")
+        let peer = ctx.connection().duplicate()?
+        defer peer.close()
+        let _ = peer.execute("BEGIN")?
+        let _ = peer.execute("UPDATE records SET amount=4 WHERE code='x'")?
+        let calls = 0u64
+        let rejected: Option<u64> = try ctx.upsert_typed(meta, input.view_of(), options) { value, mut app =>
+            calls = calls + 1
+            app.append_str(value)?
+            app.append_f64(2.0)?
+        }
+        assert rejected.is_none() && calls == input.len()
+        assert !ctx.in_transaction()?
+        let _ = peer.execute("COMMIT")?
+        let _ = ctx.execute_sql("BEGIN")?
+        let batch: Vec<i32> = [50]
+        assert ctx.bulk_insert_typed(meta, batch.view_of()) { id, mut app =>
+            app.append_i32(id)?
+            app.append_str("caller")?
+            app.append_f64(3.0)?
+        }? == 1
+        assert ctx.upsert_typed(meta, input.view_of(), options) { value, mut app =>
+            app.append_str(value)?
+            app.append_f64(7.0)?
+        }? == 3
+        assert ctx.in_transaction()?
+        let _ = ctx.execute_sql("ROLLBACK")?
+        assert peer.query_scalar("SELECT count(*) FROM records")? is .Int64(2)
+        assert peer.query_scalar("SELECT amount FROM records WHERE code='x'")? is .Double(v) && v == 4.0
+    }
+}
+
+priv fn concurrent_open(path: str, marker: str, ready: std.sync.Latch) -> bool needs { std.Unsafe, duckdb.sys.DuckDbApi } fails { ProviderError } {
+    provide { DbDiagnostics.Noop } {
+        let lake = DuckLakeOptions.local("shared_lake", path.clone(), .None)
+        let ctx = open_ducklake(ProviderOptions.in_memory(), lake, ModelRegistry.new())?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE memory.main.${quote_ident(marker)}(x INTEGER)")?
+        ready.count_down()
+        if !ready.wait_timeout(std.time.seconds(15)) { return false }
+        let rows = ctx.sql_query_dynamic_raw("SELECT count(*) FROM duckdb_tables() WHERE database_name='memory' AND table_name IN ('first_marker','second_marker')", [])?.collect_and_close()?
+        rows[0][0] is .Int64(2)
+    }
+}
+
+test "simultaneous first DuckLake opens share a host" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("concurrent_lake_")?
+        defer dir.close()?
+        let path = dir.join("shared.ducklake")?
+        let ready = std.sync.Latch.new(2)
+        scope {
+            let other = fork { concurrent_open(path, "first_marker", ready)? }
+            let opened = try concurrent_open(path, "second_marker", ready)
+            assert std.tasks.Task.join(move other)?
+            assert opened?
+        }
+    }
+}
+
+test "writable DuckLake secondary catalogs exclude independent hosts until last close" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("secondary_lake_")?
+        defer dir.close()?
+        let path = dir.join("secondary.ducklake")?
+        let primary = DuckLakeOptions.local("a", dir.join("primary.ducklake")?, .None)
+            .also_attach("b", path.clone(), .None, false)
+        let secondary = DuckLakeOptions.local("b", path.clone(), .None)
+        {
+            let ctx = open_ducklake(ProviderOptions.in_memory(), primary, ModelRegistry.new())?
+            defer ctx.close()
+            let _ = ctx.execute_sql("CREATE TABLE b.main.counter(n INTEGER)")?
+            let separate = try open_ducklake(ProviderOptions.in_memory(), secondary, ModelRegistry.new())
+            match move separate {
+                .Ok(other) => { other.close(); assert false },
+                .Err(e) => assert e.kind is .InvalidOption | .Driver,
+            }
+        }
+        let reopened = open_ducklake(ProviderOptions.in_memory(), secondary, ModelRegistry.new())?
+        defer reopened.close()
+        assert reopened.connection().query_scalar("SELECT count(*) FROM counter")? is .Int64(0)
+    }
+}
+
+test "remote positional replay handles Unicode dollar quotes without slicing code points" {
+    assert render_remote_raw(r#"SELECT $1, ?"#, [.Int32(1), .Int32(2)])? == "SELECT CAST('1' AS INTEGER), CAST('2' AS INTEGER)"
+    let sql = r#"SELECT $tag$東京🌍?$tag$, ?"#
+    assert render_remote_raw(sql, [.Int32(42)])? == r#"SELECT $tag$東京🌍?$tag$, CAST('42' AS INTEGER)"#
+}
+
+test "DuckLake initializer failures redact statement contents and release the host" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("lake_setup_")?
+        defer dir.close()?
+        let opts = DuckLakeOptions.local("lake", dir.join("local.ducklake")?, .None)
+        let sink = DiagnosticsSink.new()
+        defer sink.close()
+        provide { DbDiagnostics.Capture(sink) } {
+            let marker = "private-setup-literal"
+            let failed = try open_ducklake_with_initializer(ProviderOptions.in_memory(), opts, ModelRegistry.new(),
+                ["SELECT CAST(${quote_sql_str(marker)} AS INTEGER)"])
+            match move failed {
+                .Ok(ctx) => { ctx.close(); assert false },
+                .Err(e) => assert !e.message.contains(marker),
+            }
+            for event in sink.snapshot() {
+                if event.error_message is .Some(msg) { assert !msg.contains(marker) }
+            }
+            let next = open_ducklake(ProviderOptions.in_memory(), opts, ModelRegistry.new())?
+            next.close()
+        }
+    }
+}

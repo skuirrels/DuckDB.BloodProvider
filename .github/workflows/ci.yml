@@ -95,16 +95,18 @@ jobs:
             "$TMP_DIR/duckdb" -c "INSTALL httpfs; INSTALL postgres; INSTALL azure;"
           fi
 
-      - name: Typecheck workspace
-        run: blood check --all-errors
+      - name: Check provider and local DuckLake host registry
+        run: |
+          blood check --all-errors
+          cc -Wall -Wextra -Werror -pthread -fsyntax-only pkg/duckdb/sys/lake_hosts.c
 
-      - name: Run full test suite
+      - name: Run workspace tests including commit, WAL, archive and concurrency regressions
         run: blood test --show-output
 
       - name: Run full test suite under AddressSanitizer
-        run: blood test --asan
+        run: blood test --asan --show-output
 
-      - name: Race DuckLake writers and migrators against PostgreSQL and MinIO
+      - name: Check concurrent reservations, tracked writes and migrations against PostgreSQL and MinIO
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: |
@@ -118,13 +120,13 @@ jobs:
           scripts/test-minio.sh
           scripts/test-minio.sh --asan
 
-      - name: Exercise live Quack sessions
+      - name: Test live Quack transactions, typed transfers, upserts and diagnostics
         timeout-minutes: 10
         run: |
           scripts/run-integration.sh quack
           scripts/run-integration.sh quack --asan
 
-      - name: Open historical catalogs and build isolated consumers
+      - name: Migrate historical catalogs and compile a nested STRUCT consumer
         timeout-minutes: 10
         run: |
           scripts/run-integration.sh legacy
