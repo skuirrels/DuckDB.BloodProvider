@@ -209,6 +209,16 @@ test "archive failures restart cleanly and reconciliation preserves schema and s
     }
 }
 
+// Surface the same driver error as cancellation of an in-flight COPY, at
+// the point where objects already exist but publication has not begun.
+layer CancelRetentionCopy: TierFailureHook {
+    fn checkpoint(stage: str) fails { ProviderError } {
+        if stage == "retention.after_copy" {
+            fail ProviderError.from_driver(duckdb.driver.DuckDbError.new(.Interrupt, "Cancelled after COPY"))
+        }
+    }
+}
+
 @tag("object-storage")
 test "retention interrupted at every phase leaves a restartable, complete archive" {
     provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
@@ -216,7 +226,7 @@ test "retention interrupted at every phase leaves a restartable, complete archiv
         defer dir.close()?
         let file = dir.join("hot.duckdb")?
         let local = dir.join("retention")?
-        let stages = ["before_claim", "after_claim", "before_copy", "after_copy", "before_verify",
+        let stages = ["cancel", "before_claim", "after_claim", "before_copy", "after_copy", "before_verify",
                       "after_verify", "before_publication", "after_publication", "before_refresh", "after_refresh"]
         for i in 0..=stages.len() {
             let ctx = DbContext.open(ProviderOptions.file(file.clone(), false))?
@@ -233,7 +243,25 @@ test "retention interrupted at every phase leaves a restartable, complete archiv
             assert ctx.connection().query_scalar("SELECT count(*) FROM orders_lines")? is .Int64(2)
             let plan = plan_archive_retention(ctx, cfg, "2025-02-01")?
             assert plan.rows_to_drop == 1
-            if i < stages.len() {
+            if i == 0 {
+                if is_remote_uri(cfg.archive_base_uri) {
+                    let purge = try purge_archive_older_than(ctx, cfg, "2025-02-01")
+                    assert purge is .Err(e) && e.kind is .UnsupportedOperation && e.message.contains("plan_archive_retention")
+                }
+                let cancelled = try { provide { CancelRetentionCopy } {
+                    publish_archive_retention_with_hook(ctx, cfg, plan)?
+                } }
+                assert cancelled is .Err(e) && e.driver_kind is .Some(.Interrupt)
+                assert capture_archive_recovery_checkpoint(ctx, cfg)?.generation_id == 1
+                let abandoned = plan_archive_generation_cleanup(ctx, cfg)?
+                assert revalidate_archive_generation_cleanup_plan(ctx, cfg, abandoned)?
+                if is_remote_uri(cfg.archive_base_uri) {
+                    // Never infer that an unregistered remote object can be deleted.
+                    assert abandoned.obsolete_generations.is_empty()
+                } else {
+                    assert abandoned.obsolete_generations.len() == 1 && abandoned.obsolete_generations[0] == 2
+                }
+            } else if i < stages.len() {
                 let stage = "retention.${stages[i]}"
                 let failed = try { provide { FailAtStage(stage.clone()) } {
                     publish_archive_retention_with_hook(ctx, cfg, plan)?
@@ -242,6 +270,8 @@ test "retention interrupted at every phase leaves a restartable, complete archiv
             } else {
                 let gen = publish_archive_retention(ctx, cfg, plan)?
                 assert gen > 2
+                let cancelled_files = "${cfg.archive_base_uri}/orders/gen_2/root/**/*.parquet"
+                assert ctx.sql_query_dynamic_raw("SELECT id FROM read_parquet(?)", [.Varchar(cancelled_files)])?.collect_and_close()?[0][0] is .Int32(2)
                 assert (try publish_archive_retention(ctx, cfg, plan)).is_err()
                 assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM orders_tiered")? is .Int64(2)
                 assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM orders_lines")? is .Int64(20)
