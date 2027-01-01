@@ -123,7 +123,7 @@ pub fn Database.open_with_connection_string(cs: ConnectionString) -> Database ne
         duckdb.sys.DuckDbApi.free(err_ptr)
     }
     let owner = std.sync.Shared.new_mutex(SharedDbHandle { raw: db, refs: 1 })
-    Database { raw: db, owner: .Some(move owner) }
+    configure_storage(Database { raw: db, owner: .Some(move owner) }, cs)?
 }
 
 pub fn Database.open_cached(cache: InstanceCache, cs: ConnectionString) -> Database needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
@@ -166,7 +166,30 @@ pub fn Database.open_cached(cache: InstanceCache, cs: ConnectionString) -> Datab
         duckdb.sys.DuckDbApi.free(err_ptr)
     }
     let owner = std.sync.Shared.new_mutex(SharedDbHandle { raw: db, refs: 1 })
-    Database { raw: db, owner: .Some(move owner) }
+    configure_storage(Database { raw: db, owner: .Some(move owner) }, cs)?
+}
+
+// duckdb/duckdb#30811: a DICT_FSST checkpoint followed by an insert can
+// lose nullable updates on WAL replay. On these releases the compression
+// registry needs SET after open. Connection config alone has no effect.
+priv fn configure_storage(move db: Database, cs: ConnectionString) -> Database
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let version = library_version()
+    if version == "v2.0.0" || version == "v2.0.1" {
+        let conn = db.connect() catch { err => {
+            db.close()
+            fail err
+        } }
+        let disabled = cs.config.get_cloned("disabled_compression_methods") ?? ""
+        let methods = if disabled.is_empty() { "dict_fsst" } else { "${disabled},dict_fsst" }
+        let result = try conn.execute("SET disabled_compression_methods = '${methods.replace("'", "''")}'")
+        conn.close()
+        if result is .Err(err) {
+            db.close()
+            fail err
+        }
+    }
+    move db
 }
 
 pub fn Database.connect(db: Database) -> Connection needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {

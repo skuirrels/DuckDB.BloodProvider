@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      cloud:
+        description: Optional live storage target on main
+        type: choice
+        options: [none, s3, gcs, azure]
+        default: none
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,6 +21,9 @@ jobs:
   verify:
     name: ${{ matrix.os_label }} (DuckDB ${{ matrix.duckdb_version }})
     runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_EXPECT_DUCKDB_VERSION: v${{ matrix.duckdb_version }}
+      BLOOD_NO_VERDICT_CACHE: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -80,9 +89,10 @@ jobs:
             sudo ldconfig
             echo "LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           fi
-          "$TMP_DIR/duckdb" -c "INSTALL spatial; INSTALL ducklake;"
+          echo "DUCKDB_CLI=$TMP_DIR/duckdb" >> "$GITHUB_ENV"
+          "$TMP_DIR/duckdb" -c "INSTALL spatial; INSTALL ducklake; INSTALL quack;"
           if [[ "${{ runner.os }}" == "Linux" ]]; then
-            "$TMP_DIR/duckdb" -c "INSTALL httpfs;"
+            "$TMP_DIR/duckdb" -c "INSTALL httpfs; INSTALL postgres; INSTALL azure;"
           fi
 
       - name: Typecheck workspace
@@ -94,12 +104,76 @@ jobs:
       - name: Run full test suite under AddressSanitizer
         run: blood test --asan
 
+      - name: Race DuckLake writers and migrators against PostgreSQL and MinIO
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          scripts/test-minio.sh distributed
+          scripts/test-minio.sh distributed --asan
+
       - name: Test tiered storage and DuckLake against MinIO
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: |
           scripts/test-minio.sh
           scripts/test-minio.sh --asan
+
+      - name: Exercise live Quack sessions
+        timeout-minutes: 10
+        run: |
+          scripts/run-integration.sh quack
+          scripts/run-integration.sh quack --asan
+
+      - name: Open historical catalogs and build isolated consumers
+        timeout-minutes: 10
+        run: |
+          scripts/run-integration.sh legacy
+          scripts/run-integration.sh legacy --asan
+          scripts/test-consumer.sh
+          scripts/test-consumer.sh --asan
+
+      - name: Exercise GCS paths on MinIO and Azure Blob on Azurite
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        run: |
+          scripts/test-minio.sh gcs
+          scripts/test-minio.sh gcs --asan
+          scripts/test-azurite.sh
+          scripts/test-azurite.sh --asan
+
+      - name: Test live AWS S3
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/main' && inputs.cloud == 's3'
+        timeout-minutes: 25
+        env:
+          DUCKDB_AWS_S3_TEST_BUCKET: ${{ vars.DUCKDB_AWS_S3_TEST_BUCKET }}
+          DUCKDB_AWS_S3_TEST_REGION: ${{ vars.DUCKDB_AWS_S3_TEST_REGION }}
+          DUCKDB_AWS_S3_TEST_KEY: ${{ secrets.DUCKDB_AWS_S3_TEST_KEY }}
+          DUCKDB_AWS_S3_TEST_SECRET: ${{ secrets.DUCKDB_AWS_S3_TEST_SECRET }}
+          DUCKDB_AWS_S3_TEST_SESSION_TOKEN: ${{ secrets.DUCKDB_AWS_S3_TEST_SESSION_TOKEN }}
+        run: |
+          scripts/test-cloud.sh s3
+          scripts/test-cloud.sh s3 --asan
+
+      - name: Test live Google Cloud Storage
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/main' && inputs.cloud == 'gcs'
+        timeout-minutes: 25
+        env:
+          DUCKDB_GCS_TEST_BUCKET: ${{ vars.DUCKDB_GCS_TEST_BUCKET }}
+          DUCKDB_GCS_TEST_KEY: ${{ secrets.DUCKDB_GCS_TEST_KEY }}
+          DUCKDB_GCS_TEST_SECRET: ${{ secrets.DUCKDB_GCS_TEST_SECRET }}
+        run: |
+          scripts/test-cloud.sh gcs
+          scripts/test-cloud.sh gcs --asan
+
+      - name: Test live Azure Blob
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/main' && inputs.cloud == 'azure'
+        timeout-minutes: 25
+        env:
+          DUCKDB_AZURE_TEST_CONTAINER: ${{ vars.DUCKDB_AZURE_TEST_CONTAINER }}
+          DUCKDB_AZURE_TEST_CONNECTION_STRING: ${{ secrets.DUCKDB_AZURE_TEST_CONNECTION_STRING }}
+        run: |
+          scripts/test-cloud.sh azure
+          scripts/test-cloud.sh azure --asan
 
       - name: Run zero-finding linter
         run: blood lint

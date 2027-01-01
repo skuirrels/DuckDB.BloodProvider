@@ -371,25 +371,15 @@ test "Experimental Quack profile: server guard, literal CommandPlan replay, stra
         // Auth token NEVER appears in cache key
         assert !good_srv.safe_cache_key().contains("super-secret-quack-token")
 
-        // 2. Linear server handle lifecycle + diagnostics
+        // 2. Snapshot forwarding. Startup and shutdown run in the live suite.
         let sink = DiagnosticsSink.new()
         defer sink.close()
-
         provide { DbDiagnostics.Capture(sink) } {
-            let handle = start_quack_server(good_srv)?
-            assert handle.is_running()
-            assert handle.endpoint() == "0.0.0.0:9999"
-
             let snap = capture_quack_diagnostics("qconn", "quack-user", ["srv1"], 1, 450, ["BEGIN", "COMMIT"])
             assert snap.whoami == "quack-user"
-            handle.stop()
         }
-
-        let evs = sink.snapshot()
-        assert evs.len() == 3
-        assert evs[0].event_id is .QuackServerStarting
-        assert evs[1].event_id is .QuackDiagnosticsCaptured
-        assert evs[2].event_id is .QuackServerStopped
+        let events = sink.snapshot()
+        assert events.len() == 1 && events[0].event_id is .QuackDiagnosticsCaptured
 
         // 3. Quack 1.5 vs 2.0 sequence bootstrap & remote bulk insert strategy
         let q15 = EngineCapabilities.resolve(.Quack, EngineVersion.parse("v1.5.6"))

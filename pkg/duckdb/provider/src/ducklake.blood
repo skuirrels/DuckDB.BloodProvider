@@ -29,6 +29,7 @@ pub struct DuckLakeOptions {
     pub attach_mode: DuckLakeAttachMode
     pub create_if_not_exists: bool
     pub read_only: bool
+    pub override_data_path: bool
     pub automatic_migration: bool
     pub ducklake_version: Option<str>
     pub snapshot_version: Option<i64>
@@ -43,6 +44,7 @@ pub fn DuckLakeOptions.local(move catalog_name: str, move metadata_path: str, mo
         attach_mode: .LocalMetadata { metadata_path, data_path }
         create_if_not_exists: true
         read_only: false
+        override_data_path: false
         automatic_migration: false
         ducklake_version: .None
         snapshot_version: .None
@@ -58,6 +60,7 @@ pub fn DuckLakeOptions.named_secret(move catalog_name: str, move secret_name: st
         attach_mode: .NamedSecret(move secret_name)
         create_if_not_exists: false
         read_only: false
+        override_data_path: false
         automatic_migration: false
         ducklake_version: .None
         snapshot_version: .None
@@ -73,6 +76,7 @@ pub fn DuckLakeOptions.default_secret(move catalog_name: str) -> DuckLakeOptions
         attach_mode: .DefaultSecret
         create_if_not_exists: false
         read_only: false
+        override_data_path: false
         automatic_migration: false
         ducklake_version: .None
         snapshot_version: .None
@@ -84,6 +88,10 @@ pub fn DuckLakeOptions.default_secret(move catalog_name: str) -> DuckLakeOptions
 
 pub fn DuckLakeOptions.as_read_only(move o: DuckLakeOptions) -> DuckLakeOptions {
     DuckLakeOptions { read_only: true, ..o }
+}
+
+pub fn DuckLakeOptions.with_data_path_override(move o: DuckLakeOptions) -> DuckLakeOptions {
+    DuckLakeOptions { override_data_path: true, ..o }
 }
 
 pub fn DuckLakeOptions.with_automatic_migration(move o: DuckLakeOptions) -> DuckLakeOptions {
@@ -140,6 +148,7 @@ pub fn build_ducklake_attach_sql(
         lake_opts.attach_mode,
         lake_opts.read_only,
         lake_opts.automatic_migration,
+        lake_opts.override_data_path,
         lake_opts.ducklake_version,
         lake_opts.snapshot_version,
         lake_opts.snapshot_time,
@@ -152,6 +161,7 @@ priv fn build_ducklake_attach_sql_parts(
     attach_mode: DuckLakeAttachMode,
     read_only: bool,
     automatic_migration: bool,
+    override_data_path: bool,
     ducklake_version: Option<str>,
     snapshot_version: Option<i64>,
     snapshot_time: Option<str>,
@@ -201,6 +211,12 @@ priv fn build_ducklake_attach_sql_parts(
 
     if read_only {
         extra_opts.push("READ_ONLY")
+    }
+    if override_data_path {
+        if !(attach_mode is .LocalMetadata { data_path: .Some(_), .. }) {
+            fail ProviderError.new(.InvalidOption, "OVERRIDE_DATA_PATH requires an explicit data path")
+        }
+        extra_opts.push("OVERRIDE_DATA_PATH true")
     }
     if automatic_migration {
         extra_opts.push("AUTOMATIC_MIGRATION true")
@@ -270,6 +286,7 @@ pub fn open_ducklake(
                 sec.catalog_name,
                 sec.attach_mode,
                 sec.read_only,
+                false,
                 false,
                 .None,
                 .None,

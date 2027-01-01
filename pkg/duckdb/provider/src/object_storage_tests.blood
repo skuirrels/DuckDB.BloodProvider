@@ -4,14 +4,40 @@ namespace duckdb.provider
 // endpoint in scripts/test-minio.sh. Secrets live only in this DuckDB instance.
 priv fn storage_test_path(ctx: DbContext, local_path: str, prefix: str) -> str
     needs { std.sys.Env, std.Unsafe, duckdb.sys.DuckDbApi } fails { ProviderError, NotFound } {
+    if (try std.os.env("BLOOD_TEST_CLOUD_URI")) is .Ok(uri) {
+        let base = "${uri}/${prefix}"
+        let scope = quote_sql_str(base)
+        if uri.starts_with("az://") {
+            let connection = std.os.env("DUCKDB_AZURE_TEST_CONNECTION_STRING")?
+            let _ = ctx.execute_sql("LOAD azure")?
+            let _ = ctx.execute_sql("CREATE TEMPORARY SECRET fixture (TYPE azure, CONNECTION_STRING ${quote_sql_str(connection)}, SCOPE ${scope})")?
+        } else if uri.starts_with("gcs://") {
+            let key = std.os.env("DUCKDB_GCS_TEST_KEY")?
+            let secret = std.os.env("DUCKDB_GCS_TEST_SECRET")?
+            let _ = ctx.execute_sql("LOAD httpfs")?
+            let _ = ctx.execute_sql("CREATE TEMPORARY SECRET fixture (TYPE gcs, KEY_ID ${quote_sql_str(key)}, SECRET ${quote_sql_str(secret)}, SCOPE ${scope})")?
+        } else if uri.starts_with("s3://") {
+            let key = std.os.env("DUCKDB_AWS_S3_TEST_KEY")?
+            let secret = std.os.env("DUCKDB_AWS_S3_TEST_SECRET")?
+            let aws_region = std.os.env("DUCKDB_AWS_S3_TEST_REGION")?
+            let token = std.os.env("DUCKDB_AWS_S3_TEST_SESSION_TOKEN") ?? ""
+            let session = if token.is_empty() { "" } else { ", SESSION_TOKEN ${quote_sql_str(token)}" }
+            let _ = ctx.execute_sql("LOAD httpfs")?
+            let _ = ctx.execute_sql("CREATE TEMPORARY SECRET fixture (TYPE s3, KEY_ID ${quote_sql_str(key)}, SECRET ${quote_sql_str(secret)}, REGION ${quote_sql_str(aws_region)}${session}, SCOPE ${scope})")?
+        } else {
+            fail ProviderError.new(.InvalidOption, "Unsupported object store")
+        }
+        return base
+    }
     let .Ok(endpoint) = try std.os.env("BLOOD_TEST_MINIO_ENDPOINT") else { return local_path.clone() }
     let bucket = std.os.env("BLOOD_TEST_BUCKET")?
     let key = std.os.env("BLOOD_TEST_MINIO_USER")?
     let secret = std.os.env("BLOOD_TEST_MINIO_PASSWORD")?
-    let base = "s3://${bucket}/${prefix}"
+    let scheme = if (std.os.env("BLOOD_TEST_MINIO_SCHEME") ?? "s3") == "gcs" { "gcs" } else { "s3" }
+    let base = "${scheme}://${bucket}/${prefix}"
     let _ = ctx.execute_sql("LOAD httpfs")?
     let _ = ctx.execute_sql(
-        "CREATE TEMPORARY SECRET fixture (TYPE S3, KEY_ID ${quote_sql_str(key)}, SECRET ${quote_sql_str(secret)}, ENDPOINT ${quote_sql_str(endpoint)}, URL_STYLE 'path', USE_SSL false, SCOPE ${quote_sql_str(base)})",
+        "CREATE TEMPORARY SECRET fixture (TYPE ${scheme}, KEY_ID ${quote_sql_str(key)}, SECRET ${quote_sql_str(secret)}, ENDPOINT ${quote_sql_str(endpoint)}, URL_STYLE 'path', USE_SSL false, SCOPE ${quote_sql_str(base)})",
     )?
     base
 }
@@ -90,6 +116,143 @@ test "DuckLake flushes Parquet and reads it through a freshly attached catalog" 
                 let rows = ctx.sql_query_dynamic_raw("SELECT body FROM lake.messages WHERE id = 7", [])?.collect_and_close()?
                 assert rows.len() == 1
                 assert rows[0][0] is .Varchar("persisted")
+            }
+        }
+    }
+}
+
+priv fn history_config(name: str, base: str) -> TierRootConfig {
+    let root = EntityMeta.table(name.clone())
+        .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+        .with_column(ColumnDef.new("day", "DATE"))
+    let child = EntityMeta.table("lines")
+        .with_column(ColumnDef.new("id", "INTEGER").as_primary_key())
+        .with_column(ColumnDef.new("parent_id", "INTEGER"))
+        .with_column(ColumnDef.new("kind", "VARCHAR"))
+    TierRootConfig.new(move root, "id", "day", base.clone())
+        .with_partition(TierPartitionColumn.by_month("day", "ym"))
+        .including(TierChildConfig {
+            entity: move child
+            parent_fk_column: "parent_id"
+            parent_key_column: "id"
+            shared_root_scope_column: .Some("kind")
+            view_name: .Some("${name}_lines")
+        })
+}
+
+@tag("object-storage")
+test "archive failures restart cleanly and reconciliation preserves schema and shared children" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("blood_archive_")?
+        defer dir.close()?
+        let file = dir.join("hot.duckdb")?
+        let local = dir.join("history")?
+        let stages = ["archive.before_parquet_write", "archive.before_control_publish", "archive.before_view_refresh", "archive.before_hot_delete", "archive.after_child_delete"]
+        for i in 0..stages.len() {
+            let ctx = DbContext.open(ProviderOptions.file(file.clone(), false))?
+            defer ctx.close()
+            let base = storage_test_path(ctx, local, "history")?
+            let cfg = history_config("orders", base)
+            ensure_tiered_stores_created(ctx, cfg)?
+            if i == 0 {
+                let _ = ctx.execute_sql("INSERT INTO orders VALUES (1, DATE '2025-01-01')")?
+                let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders'),(20,1,'returns')")?
+            }
+            let stage = stages[i]
+            let failed = try { provide { FailAtStage(stage.clone()) } {
+                archive_tier(ctx, cfg, "2025-02-01")?
+            } }
+            assert failed is .Err(e) && e.message.contains(stage)
+            assert capture_archive_recovery_checkpoint(ctx, cfg)?.generation_id == 0
+            assert ctx.connection().query_scalar("SELECT count(*) FROM orders")? is .Int64(1)
+            assert ctx.connection().query_scalar("SELECT count(*) FROM lines")? is .Int64(2)
+        }
+        let ctx = DbContext.open(ProviderOptions.file(file, false))?
+        defer ctx.close()
+        let base = storage_test_path(ctx, local, "history")?
+        let cfg = history_config("orders", base)
+        let peer = history_config("returns", base)
+        ensure_tiered_stores_created(ctx, peer)?
+        let _ = ctx.execute_sql("INSERT INTO returns VALUES (1, DATE '2025-01-01')")?
+        provide { TierFailureHook.Noop } {
+            let archived = archive_tier(ctx, cfg, "2025-02-01")?
+            assert archived.archived_child_rows == 1
+            assert ctx.connection().query_scalar("SELECT id FROM lines")? is .Int32(20)
+            let _ = archive_tier(ctx, peer, "2025-02-01")?
+        }
+        let before = capture_archive_recovery_checkpoint(ctx, cfg)?
+        let aborted = try { provide { FailAtStage("reconcile.after_publication") } {
+            restore_archive_tier(ctx, cfg, [.Int32(1)])?
+        } }
+        assert aborted is .Err(e) && e.message.contains("reconcile.after_publication")
+        assert capture_archive_recovery_checkpoint(ctx, cfg)? == before
+        assert ctx.connection().query_scalar("SELECT count(*) FROM orders")? is .Int64(0)
+        assert ctx.connection().query_scalar("SELECT count(*) FROM lines")? is .Int64(0)
+        let failed_change = try { provide { FailAtStage("reconcile.after_publication") } {
+            add_nullable_archive_column(ctx, cfg, "note", "VARCHAR")?
+        } }
+        assert failed_change is .Err(e) && e.message.contains("reconcile.after_publication")
+        assert capture_archive_recovery_checkpoint(ctx, cfg)? == before
+        provide { TierFailureHook.Noop } {
+            assert (try add_nullable_archive_column(ctx, cfg, "note", "VARCHAR DEFAULT 'bad'")).is_err()
+            let evolved = add_nullable_archive_column(ctx, cfg, "note", "VARCHAR")?
+            let _ = ctx.execute_sql("INSERT INTO orders VALUES (2, DATE '2025-02-01', 'new')")?
+            let _ = archive_tier(ctx, evolved, "2025-03-01")?
+            let rows = ctx.sql_query_dynamic_raw("SELECT note FROM orders_tiered ORDER BY id", [])?.collect_and_close()?
+            assert rows.len() == 2 && rows[0][0] is .Null && rows[1][0] is .Varchar("new")
+            refresh_shared_child_tiered_view(ctx, peer.children[0].entity, [evolved.clone(), peer.clone()], .None)?
+            assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM lines_tiered")? is .Int64(30)
+            let _ = reconcile_archive_tier(ctx, evolved, TierReconcileOptions.default().with_tombstones([.Int32(1)]))?
+            refresh_shared_child_tiered_view(ctx, peer.children[0].entity, [peer.clone(), evolved.clone()], .None)?
+            assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM lines_tiered")? is .Int64(20)
+        }
+    }
+}
+
+@tag("object-storage")
+test "retention interrupted at every phase leaves a restartable, complete archive" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("blood_retention_")?
+        defer dir.close()?
+        let file = dir.join("hot.duckdb")?
+        let local = dir.join("retention")?
+        let stages = ["before_claim", "after_claim", "before_copy", "after_copy", "before_verify",
+                      "after_verify", "before_publication", "after_publication", "before_refresh", "after_refresh"]
+        for i in 0..=stages.len() {
+            let ctx = DbContext.open(ProviderOptions.file(file.clone(), false))?
+            defer ctx.close()
+            let cfg = history_config("orders", storage_test_path(ctx, local, "retention")?)
+            ensure_tiered_stores_created(ctx, cfg)?
+            if i == 0 {
+                let _ = ctx.execute_sql("INSERT INTO orders VALUES (1, DATE '2025-01-12'),(2, DATE '2025-02-12')")?
+                let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders'),(20,2,'orders')")?
+                let _ = provide { TierFailureHook.Noop } { archive_tier(ctx, cfg, "2025-03-01")? }
+            }
+            assert capture_archive_recovery_checkpoint(ctx, cfg)?.generation_id == 1
+            assert ctx.connection().query_scalar("SELECT count(*) FROM orders_tiered")? is .Int64(2)
+            assert ctx.connection().query_scalar("SELECT count(*) FROM orders_lines")? is .Int64(2)
+            let plan = plan_archive_retention(ctx, cfg, "2025-02-01")?
+            assert plan.rows_to_drop == 1
+            if i < stages.len() {
+                let stage = "retention.${stages[i]}"
+                let failed = try { provide { FailAtStage(stage.clone()) } {
+                    publish_archive_retention_with_hook(ctx, cfg, plan)?
+                } }
+                assert failed is .Err(e) && e.message.contains(stage)
+            } else {
+                let gen = publish_archive_retention(ctx, cfg, plan)?
+                assert gen > 2
+                assert (try publish_archive_retention(ctx, cfg, plan)).is_err()
+                assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM orders_tiered")? is .Int64(2)
+                assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM orders_lines")? is .Int64(20)
+                let original = "${cfg.archive_base_uri}/orders/gen_1/root/**/*.parquet"
+                assert ctx.sql_query_dynamic_raw("SELECT count(*) FROM read_parquet(?)", [.Varchar(original)])?.collect_and_close()?[0][0] is .Int64(2)
+                let cleanup = plan_archive_generation_cleanup(ctx, cfg)?
+                let _ = ctx.execute_sql("DELETE FROM ${quote_ident(TIER_CONTROL_TABLE)} WHERE root_name='orders'")?
+                assert !revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup)?
+                assert (try plan_archive_generation_cleanup(ctx, cfg)) is .Err(e) && e.kind is .TierConflict
+                assert (try ensure_tiered_stores_created(ctx, cfg)) is .Err(e) && e.kind is .TierConflict
+                assert ctx.connection().query_scalar("SELECT id FROM orders_tiered")? is .Int32(2)
             }
         }
     }
