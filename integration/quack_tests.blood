@@ -1,0 +1,68 @@
+namespace duckdb.provider
+
+priv fn remote_roundtrip(port: u16) needs { duckdb.sys.DuckDbApi, std.Unsafe, DbDiagnostics } fails { ProviderError } {
+    let server = start_quack_server(QuackServerOptions.loopback("integration", port))?
+    defer server.stop()?
+    assert server.is_running()
+    let config = server.client_options("remote")
+    {
+        let client = QuackClient.open(config)?
+        defer client.close()
+        let exact = client.execute_plan(CommandPlan {
+            command_text: r#"SELECT CAST($Wide AS VARCHAR), epoch_ns($ns)"#
+            parameters: [
+                CommandParameter { name: "wide", value: .HugeInt(duckdb.driver.HugeInt.from_i64(-1)) },
+                CommandParameter { name: "ns", value: .TimestampNs(duckdb.driver.TimestampNs { nanos: 1700000000123456789 }) },
+            ]
+        })?
+        assert exact[0][0] is .Varchar("-1") && exact[0][1] is .Int64(1700000000123456789)
+        let _ = client.query("CREATE SEQUENCE ids START 1")?
+        let _ = client.query("CREATE TABLE events(id BIGINT PRIMARY KEY DEFAULT nextval('ids'), label VARCHAR UNIQUE)")?
+        let batch: Vec<Vec<duckdb.driver.DuckDbValue>> = []
+        for i in 0..4097 { batch.push([.Varchar("item-${i}")]) }
+        let _ = client.query("BEGIN")?
+        client.bulk_insert("events", ["label"], batch.view_of())?
+        let _ = client.query("ROLLBACK")?
+        assert client.query("SELECT count(*) FROM events")?[0][0] is .Int64(0)
+        let _ = client.query("BEGIN")?
+        client.bulk_insert("events", ["label"], batch.view_of())?
+        let _ = client.query("COMMIT")?
+        let plan = CommandPlan {
+            command_text: r#"INSERT INTO events(label) VALUES ($value) ON CONFLICT(label) DO UPDATE SET label=excluded.label RETURNING id"#
+            parameters: [CommandParameter { name: "value", value: .Varchar("O'Brien") }]
+        }
+        let key = client.execute_plan(plan)?
+        let repeated = client.execute_plan(plan)?
+        assert key[0][0] is .Int64(k) && repeated[0][0] is .Int64(r) && k == r
+    }
+    let fresh = QuackClient.open(config)?
+    defer fresh.close()
+    assert fresh.query("SELECT count(DISTINCT id) FROM events")?[0][0] is .Int64(4098)
+    let _ = fresh.query("BEGIN")?
+    let _ = fresh.query("INSERT INTO events(label) VALUES ('rolled back')")?
+    assert (try fresh.query("INSERT INTO events(label) VALUES ('item-1')")).is_err()
+    let _ = try fresh.query("ROLLBACK")
+    assert fresh.query("SELECT count(*) FROM events WHERE label='rolled back'")?[0][0] is .Int64(0)
+}
+
+@tag("quack")
+test "live Quack sessions preserve transactions and generated keys across connections" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        let port = std.num.parse_u64(std.os.env("BLOOD_QUACK_PORT")?)?
+        let sink = DiagnosticsSink.new()
+        defer sink.close()
+        provide { DbDiagnostics.Capture(sink) } {
+            remote_roundtrip(port.to_u16()) catch { e => {
+                std.sys.Stdio.eprintln(e.message)
+                fail e
+            } }
+        }
+        let events = sink.snapshot()
+        let starts: u64 = 0
+        for event in events {
+            if event.event_id is .QuackServerStarting { starts = starts + 1 }
+        }
+        assert starts == 1
+        assert events[events.len()-1].event_id is .QuackServerStopped
+    }
+}

@@ -1,0 +1,61 @@
+namespace duckdb.provider
+
+test "encrypted migrations persist in the attached catalog and concurrent readers see the same history" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, StaticKeyVault("integration-key-for-encrypted-fixture") } {
+        let dir = std.r#test.TempDir.with_prefix("encrypted_migration_")?
+        defer dir.close()?
+        let file = dir.join("encrypted.duckdb")?
+        let opts = EncryptedDatabaseOptions.new(file.clone(), "vault").with_storage_compatibility_version("v1.5.0")
+        let migration = Migration.new("001_private", [.RawSql("CREATE TABLE notes(value VARCHAR)")], [])
+        {
+            let registry = KeyFingerprintRegistry.new()
+            defer registry.close()
+            let ctx = open_encrypted_duckdb(ProviderOptions.in_memory(), opts, ModelRegistry.new(), registry)?
+            defer ctx.close()
+            let report = ctx.migrate([migration.clone()])?
+            assert report.applied.len() == 1
+            let _ = ctx.execute_sql("INSERT INTO notes VALUES ('encrypted fixture payload')")?
+            assert ctx.connection().query_scalar("SELECT count(*) FROM duckdb_tables() WHERE database_name='vault' AND table_name IN ('__blood_migrations_history','__blood_migrations_lock')")? is .Int64(2)
+        }
+        let raw = try duckdb.driver.Connection.open("Data Source=${file};Access Mode=READ_ONLY")
+        match move raw {
+            .Ok(c) => { c.close(); assert false },
+            .Err(_) => (),
+        }
+        let registry = KeyFingerprintRegistry.new()
+        defer registry.close()
+        let ro = opts.as_read_only()
+        let first = open_encrypted_duckdb(ProviderOptions.in_memory(), ro, ModelRegistry.new(), registry)?
+        defer first.close()
+        let second = open_encrypted_duckdb(ProviderOptions.in_memory(), ro, ModelRegistry.new(), registry)?
+        defer second.close()
+        assert first.connection().query_scalar("SELECT migration_id FROM __blood_migrations_history")? is .Varchar("001_private")
+        assert second.connection().query_scalar("SELECT value FROM notes")? is .Varchar("encrypted fixture payload")
+        assert (try second.execute_sql("DELETE FROM notes")).is_err()
+    }
+}
+
+test "tiered keyset pagination, offset, grouping and joined descendants span hot and cold rows" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("tier_queries_")?
+        defer dir.close()?
+        let cfg = history_config("orders", dir.join("cold")?)
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        ensure_tiered_stores_created(ctx, cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2024-12-31'),(2,DATE '2025-01-01'),(3,DATE '2025-01-01'),(4,DATE '2025-02-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (11,1,'orders'),(12,2,'orders'),(13,3,'orders'),(14,4,'orders')")?
+        let _ = archive_tier(ctx, cfg, "2025-02-01")?
+        let page = build_pruned_tiered_query(cfg, col("day").ge(lit_str("2024-12-31")))
+            .filter(col("id").gt(lit_i64(1))).select([select_expr(col("id"))])
+            .order_by(col("id"), false).offset(1).limit(2)
+        let rows = ctx.execute_query(page)?.collect_and_close()?
+        assert rows.len() == 2 && rows[0][0] is .Int32(3) && rows[1][0] is .Int32(4)
+        let joined = QueryBuilder.from_table("orders_tiered").with_alias("o")
+            .join(.Inner, .Table { schema: .None, name: "orders_lines" }, .Some("l"), .Some(qcol("o","id").eq(qcol("l","parent_id"))))
+            .group_by([qcol("o","day")]).order_by(qcol("o","day"), false)
+            .select([select_as(fn_count_all(), "n")])
+        let groups = ctx.execute_query(joined)?.collect_and_close()?
+        assert groups.len() == 3 && groups[0][0] is .Int64(1) && groups[1][0] is .Int64(2) && groups[2][0] is .Int64(1)
+    }
+}

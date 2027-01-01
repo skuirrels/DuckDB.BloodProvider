@@ -1,7 +1,7 @@
 namespace duckdb.provider
 
 // Experimental Quack Profile replicating DuckDB.EFCoreProvider Quack remote server/client support:
-// - `QuackServerOptions` (defaults to loopback 127.0.0.1; non-loopback requires `allow_other_hostname: true`;
+// - `QuackServerOptions` (the built-in server binds only to loopback;
 //   auth token kept strictly out of logs and cache keys)
 // - `linear QuackServerHandle` managing server lifecycle + `DbDiagnostics` events
 // - Stateful `quack_query_by_name` transport & remote transaction framing (`BEGIN`/`COMMIT`/`ROLLBACK`)
@@ -93,22 +93,43 @@ pub fn QuackServerOptions.safe_cache_key(o: QuackServerOptions) -> str {
 pub linear struct QuackServerHandle {
     priv server_name: str
     priv endpoint: str
-    priv running: bool
+    priv token: str
+    priv host: DbContext
 }
 
 pub fn QuackServerHandle.endpoint(h: QuackServerHandle) -> str {
     h.endpoint.clone()
 }
 
-pub fn QuackServerHandle.is_running(h: QuackServerHandle) -> bool {
-    h.running
+pub fn QuackServerHandle.is_running(h: QuackServerHandle) -> bool needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    match try h.host.connection().query_scalar("SELECT count(*) FROM quack_server_list()") {
+        .Ok(.Int64(n)) => n > 0,
+        _ => false,
+    }
 }
 
-pub fn start_quack_server(
-    opts: QuackServerOptions,
-) -> QuackServerHandle needs { DbDiagnostics } fails { ProviderError } {
+pub fn QuackServerHandle.client_options(h: QuackServerHandle, move name: str) -> QuackClientOptions {
+    QuackClientOptions.new(move name, "quack:${h.endpoint}").with_auth_token(h.token.clone())
+}
+
+pub fn start_quack_server(opts: QuackServerOptions) -> QuackServerHandle
+    needs { DbDiagnostics, duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     opts.validate()?
+    if !is_loopback_host(opts.hostname) {
+        fail ProviderError.new(.InvalidOption, "The local Quack transport only supports loopback")
+    }
     let ep = format_host_port(opts.hostname, opts.port)
+    let host = DbContext.open(ProviderOptions.in_memory().with_extension("quack", .LoadOnly))?
+    errdefer host.close()
+    let uri = "quack:${ep}"
+    let rows = match opts.auth_token {
+        .Some(t) => execute_prepared_rows(host.connection(), "CALL quack_serve(?, token => ?, disable_ssl => true)", [.Varchar(uri), .Varchar(t.clone())])?,
+        .None => execute_prepared_rows(host.connection(), "CALL quack_serve(?, disable_ssl => true)", [.Varchar(uri)])?,
+    }
+    if rows.len() != 1 || rows[0].len() < 3 {
+        fail ProviderError.new(.Driver, "Quack did not return a server identity")
+    }
+    let .Varchar(token) = rows[0][2] else { fail ProviderError.new(.Driver, "Missing Quack token") }
     DbDiagnostics.emit(OperationEventData {
         event_id: .QuackServerStarting
         operation: "QuackServerStart"
@@ -117,15 +138,14 @@ pub fn start_quack_server(
         rows_affected: .None
         error_message: .None
     })
-    QuackServerHandle {
-        server_name: opts.server_name.clone()
-        endpoint: move ep
-        running: true
-    }
+    QuackServerHandle { server_name: opts.server_name.clone(), endpoint: move ep, token: token.clone(), host: move host }
 }
 
-pub fn QuackServerHandle.stop(move h: QuackServerHandle) needs { DbDiagnostics } {
-    let QuackServerHandle { server_name, .. } = move h
+pub fn QuackServerHandle.stop(move h: QuackServerHandle)
+    needs { DbDiagnostics, duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let QuackServerHandle { server_name, endpoint, host, .. } = move h
+    defer host.close()
+    let _ = execute_prepared_rows(host.connection(), "CALL quack_stop(?)", [.Varchar("quack:${endpoint}")])?
     DbDiagnostics.emit(OperationEventData {
         event_id: .QuackServerStopped
         operation: "QuackServerStop"
@@ -134,6 +154,90 @@ pub fn QuackServerHandle.stop(move h: QuackServerHandle) needs { DbDiagnostics }
         rows_affected: .None
         error_message: .None
     })
+}
+
+pub linear struct QuackClient {
+    priv catalog: str
+    priv host: DbContext
+}
+
+// The connection owns a stateful attachment. DDL, writes, reads and
+// transaction control must all go through the same remote session.
+pub fn QuackClient.open(opts: QuackClientOptions) -> QuackClient
+    needs { DbDiagnostics, duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let .Some(token) = opts.auth_token else { fail ProviderError.new(.InvalidOption, "Missing Quack token") }
+    let endpoint = opts.endpoint
+    if !endpoint.starts_with("quack:") || opts.connection_name.trim().is_empty() || token.is_empty() {
+        fail ProviderError.new(.InvalidOption, "Invalid Quack client configuration")
+    }
+    let host = DbContext.open(ProviderOptions.in_memory().with_profile(.Quack).with_extension("quack", .LoadOnly))?
+    errdefer host.close()
+    let catalog = quote_ident(opts.connection_name)
+    // Only an exact loopback host and numeric port may use plaintext.
+    let parts = endpoint.split(":")
+    let last = parts[parts.len()-1]
+    let port = std.num.parse_u64(last) ?? 0
+    if parts.len() < 3 || port == 0 || port > 65535 || last != "${port}" {
+        fail ProviderError.new(.InvalidOption, "Quack requires an explicit port")
+    }
+    let address = endpoint[6..endpoint.len()-last.len()-1]
+    let disable_ssl = if is_loopback_host(address) { "true" } else { "false" }
+    if build_quack_sequence_bootstrap_sql(host.capabilities()) is .Some(discovery) {
+        let rows = execute_prepared_rows(host.connection(),
+            "FROM quack_query(?, ?, token := ?, disable_ssl := ${disable_ssl})",
+            [.Varchar(endpoint.clone()), .Varchar(discovery), .Varchar(token.clone())])?
+        let _ = host.execute_sql("ATTACH ':memory:' AS ${catalog}")?
+        for row in rows {
+            if row[0] is .Varchar(schema) && row[1] is .Varchar(seq) {
+                let target = "${catalog}.${quote_ident(schema)}"
+                if schema != "main" { let _ = host.execute_sql("CREATE SCHEMA IF NOT EXISTS ${target}")? }
+                let _ = host.execute_sql("CREATE SEQUENCE ${target}.${quote_ident(seq)}")?
+            }
+        }
+    }
+    let sql = "ATTACH OR REPLACE ${quote_sql_str(endpoint)} AS ${catalog} (TYPE quack, TOKEN ${quote_sql_str(token)}, DISABLE_SSL ${disable_ssl})"
+    let _ = host.execute_sql(sql) catch { err => {
+        fail ProviderError.new(err.kind, redact_secret(err.message, token))
+    } }
+    QuackClient { catalog: opts.connection_name.clone(), host: move host }
+}
+
+pub fn QuackClient.query(c: QuackClient, sql: str) -> Vec<Vec<duckdb.driver.DuckDbValue>>
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    execute_prepared_rows(c.host.connection(), "FROM quack_query_by_name(?, ?)", [.Varchar(c.catalog.clone()), .Varchar(sql.clone())])?
+}
+
+pub fn QuackClient.execute_plan(c: QuackClient, plan: CommandPlan) -> Vec<Vec<duckdb.driver.DuckDbValue>>
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    c.query(render_quack_literal_sql(plan)?)?
+}
+
+// A single remote statement is atomic and participates in any transaction
+// already held by this client. Omitted columns retain their remote defaults.
+pub fn QuackClient.bulk_insert(
+    c: QuackClient,
+    table: str,
+    columns: [str],
+    rows: [Vec<duckdb.driver.DuckDbValue>],
+) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if rows.is_empty() { return }
+    if columns.is_empty() { fail ProviderError.new(.InvalidOption, "Missing remote columns") }
+    let names = std.text.join([quote_ident(col) for col in columns], ", ")
+    let tuples: Vec<str> = []
+    for row in rows {
+        if row.len() != columns.len() {
+            fail ProviderError.new(.ModelValidation, "Remote insert row width differs from column count")
+        }
+        let values: Vec<str> = []
+        for value in row { values.push(format_quack_sql_literal(value)?) }
+        tuples.push("(${std.text.join(values, ", ")})")
+    }
+    let _ = c.query("INSERT INTO ${quote_ident(table)} (${names}) VALUES ${std.text.join(tuples, ", ")}")?
+}
+
+pub fn QuackClient.close(move c: QuackClient) needs { duckdb.sys.DuckDbApi } {
+    let QuackClient { host, .. } = move c
+    host.close()
 }
 
 // --- Client Options & Transport Envelope ---
@@ -168,7 +272,7 @@ pub fn build_quack_sequence_bootstrap_sql(caps: EngineCapabilities) -> Option<st
         return .None
     }
     if !caps.engine_version.at_least(EngineVersion.cyanoptera()) {
-        .Some("SELECT sequence_name FROM duckdb_sequences() LIMIT 0")
+        .Some("SELECT schema_name, sequence_name FROM duckdb_sequences()")
     } else {
         .None
     }
@@ -211,7 +315,11 @@ pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError 
         } else {
             p.name.clone()
         }
-        param_map.insert(move key, move lit)
+        let normalized = std.text.ascii_lower_str(key)
+        if param_map.get_cloned(normalized).is_some() {
+            fail ProviderError.new(.QueryTranslation, "Duplicate Quack parameter '${key}'")
+        }
+        param_map.insert(move normalized, move lit)
     }
 
     let src = plan.command_text
@@ -356,7 +464,7 @@ pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError 
                 end = end + 1
             }
             let pname = src[start..end].clone()
-            let lit = param_map.get_cloned(pname) ?? fail ProviderError.new(
+            let lit = param_map.get_cloned(std.text.ascii_lower_str(pname)) ?? fail ProviderError.new(
                 .QueryTranslation,
                 "Quack literal replay failed: unbound parameter '$$${pname}'",
             )
@@ -413,8 +521,8 @@ pub fn format_quack_sql_literal(val: duckdb.driver.DuckDbValue) -> str fails { P
         .UInt16(v) => "CAST('${v}' AS USMALLINT)",
         .UInt32(v) => "CAST('${v}' AS UINTEGER)",
         .UInt64(v) => "CAST('${v}' AS UBIGINT)",
-        .HugeInt(h) => "((CAST('${h.upper}' AS HUGEINT) << 64) + CAST('${h.lower}' AS HUGEINT))",
-        .UHugeInt(h) => "((CAST('${h.upper}' AS UHUGEINT) << 64) + CAST('${h.lower}' AS UHUGEINT))",
+        .HugeInt(h) => "CAST('${h.to_decimal_str()}' AS HUGEINT)",
+        .UHugeInt(h) => "CAST('${h.to_decimal_str()}' AS UHUGEINT)",
         .Float(v) => {
             if v != v {
                 fail ProviderError.new(.QueryTranslation, "Quack literal replay rejects NaN float parameters")
@@ -443,11 +551,16 @@ pub fn format_quack_sql_literal(val: duckdb.driver.DuckDbValue) -> str fails { P
         .Uuid(u) => "UUID '${u.to_canonical_str()}'",
         .Date(d) => "(DATE '1970-01-01' + INTERVAL (${d.days}) DAY)::DATE",
         .Time(t) => "(TIME '00:00:00' + INTERVAL (${t.micros}) MICROSECOND)::TIME",
-        .TimeNs(t) => "make_time(0, 0, 0)::TIME_NS + INTERVAL (${t.nanos}) NANOSECOND",
+        .TimeNs(t) => {
+            if t.nanos < 0 || t.nanos >= 86400000000000 {
+                fail ProviderError.new(.QueryTranslation, "TIME_NS parameter is outside a single day")
+            }
+            "make_timestamp_ns(${t.nanos})::TIME_NS"
+        },
         .Timestamp(ts) => "make_timestamp(${ts.micros})",
-        .TimestampS(ts) => "to_timestamp(${ts.seconds})::TIMESTAMP_S",
-        .TimestampMs(ts) => "(TIMESTAMP '1970-01-01 00:00:00' + INTERVAL (${ts.millis}) MILLISECOND)::TIMESTAMP_MS",
-        .TimestampNs(ts) => "(TIMESTAMP '1970-01-01 00:00:00' + INTERVAL (${ts.nanos}) NANOSECOND)::TIMESTAMP_NS",
+        .TimestampS(ts) => "make_timestamp(CAST('${ts.seconds}' AS BIGINT) * 1000000)::TIMESTAMP_S",
+        .TimestampMs(ts) => "make_timestamp_ms(${ts.millis})::TIMESTAMP_MS",
+        .TimestampNs(ts) => "make_timestamp_ns(${ts.nanos})",
         .TimestampTz(ts) => "make_timestamptz(${ts.micros})",
         .Interval(iv) => "(INTERVAL (${iv.months}) MONTH + INTERVAL (${iv.days}) DAY + INTERVAL (${iv.micros}) MICROSECOND)",
         .List(items) => {

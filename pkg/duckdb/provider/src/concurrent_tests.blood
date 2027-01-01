@@ -1,0 +1,38 @@
+namespace duckdb.provider
+
+test "live competing writer aborts a transaction and retries the whole unit exactly once" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let opts = ProviderOptions.in_memory().with_retry_on_failure(2, 1)
+        let ctx = DbContext.open(opts.clone())?
+        defer ctx.close()
+        let peer = ctx.connection().duplicate()?
+        defer peer.close()
+        let _ = ctx.execute_sql("CREATE TABLE counters(id INTEGER PRIMARY KEY, n INTEGER)")?
+        let _ = ctx.execute_sql("INSERT INTO counters VALUES (1, 0), (2, 0)")?
+        let _ = peer.execute("BEGIN")?
+        let _ = peer.execute("UPDATE counters SET n=10 WHERE id=1")?
+        let attempts: u32 = 0
+        let changed = execute_with_retry<u64>(opts) { =>
+            attempts = attempts + 1
+            try {
+                let _ = ctx.execute_sql("BEGIN")?
+                let _ = ctx.execute_sql("UPDATE counters SET n=n+1 WHERE id=2")?
+                let result = try ctx.execute_sql("UPDATE counters SET n=n+1 WHERE id=1")
+                if attempts == 1 {
+                    let _ = peer.execute("COMMIT") catch { e => fail ProviderError.from_driver(e) }
+                }
+                if result is .Err(err) {
+                    rollback_best_effort(ctx)
+                    fail err.clone()
+                }
+                let n = result?
+                let _ = ctx.execute_sql("COMMIT")?
+                n
+            }
+        } catch { e => { std.sys.Stdio.eprintln(e.message); fail e } }
+        assert changed == 1
+        assert attempts == 2
+        assert peer.query_scalar("SELECT n FROM counters WHERE id=1")? is .Int32(11)
+        assert peer.query_scalar("SELECT n FROM counters WHERE id=2")? is .Int32(1)
+    }
+}

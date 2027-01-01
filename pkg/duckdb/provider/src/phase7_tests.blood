@@ -119,6 +119,8 @@ test "DuckLake profile: live local catalog, Hi-Lo writes, time travel, commit me
         // Capability check: ducklake_version rejected on DuckDB 1.5, allowed on 2.0
         let caps15 = EngineCapabilities.resolve(.DuckLake, EngineVersion.parse("v1.5.6"))
         let caps20 = EngineCapabilities.resolve(.DuckLake, EngineVersion.parse("v2.0.1"))
+        let blank = DuckLakeOptions.local("lake", meta_path.clone(), .Some(" ")).with_data_path_override()
+        assert (try build_ducklake_attach_sql(blank, caps20)) is .Err(e) && e.kind is .InvalidOption
         let ver_opts = DuckLakeOptions.default_secret("lake")
             .with_automatic_migration()
             .with_ducklake_version("1.0")
@@ -371,25 +373,15 @@ test "Experimental Quack profile: server guard, literal CommandPlan replay, stra
         // Auth token NEVER appears in cache key
         assert !good_srv.safe_cache_key().contains("super-secret-quack-token")
 
-        // 2. Linear server handle lifecycle + diagnostics
+        // 2. Snapshot forwarding. Startup and shutdown run in the live suite.
         let sink = DiagnosticsSink.new()
         defer sink.close()
-
         provide { DbDiagnostics.Capture(sink) } {
-            let handle = start_quack_server(good_srv)?
-            assert handle.is_running()
-            assert handle.endpoint() == "0.0.0.0:9999"
-
             let snap = capture_quack_diagnostics("qconn", "quack-user", ["srv1"], 1, 450, ["BEGIN", "COMMIT"])
             assert snap.whoami == "quack-user"
-            handle.stop()
         }
-
-        let evs = sink.snapshot()
-        assert evs.len() == 3
-        assert evs[0].event_id is .QuackServerStarting
-        assert evs[1].event_id is .QuackDiagnosticsCaptured
-        assert evs[2].event_id is .QuackServerStopped
+        let events = sink.snapshot()
+        assert events.len() == 1 && events[0].event_id is .QuackDiagnosticsCaptured
 
         // 3. Quack 1.5 vs 2.0 sequence bootstrap & remote bulk insert strategy
         let q15 = EngineCapabilities.resolve(.Quack, EngineVersion.parse("v1.5.6"))
@@ -431,5 +423,34 @@ test "Experimental Quack profile: server guard, literal CommandPlan replay, stra
             parameters: []
         }
         assert (try render_quack_literal_sql(unbound_plan)).is_err()
+    }
+}
+
+test "Quack command replay preserves signed integers, nanoseconds and timezone-free timestamps" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let _ = ctx.execute_sql("SET TimeZone='America/New_York'")?
+        let plan = CommandPlan {
+            command_text: r#"SELECT $wide, $clock, $seconds, $millis, $nanos, $WIDE"#
+            parameters: [
+                CommandParameter { name: "wide", value: .HugeInt(duckdb.driver.HugeInt.from_i64(-1)) },
+                CommandParameter { name: "clock", value: .TimeNs(duckdb.driver.TimeNs { nanos: 45296123456789 }) },
+                CommandParameter { name: "seconds", value: .TimestampS(duckdb.driver.TimestampS { seconds: 0 }) },
+                CommandParameter { name: "millis", value: .TimestampMs(duckdb.driver.TimestampMs { millis: -123 }) },
+                CommandParameter { name: "nanos", value: .TimestampNs(duckdb.driver.TimestampNs { nanos: 1700000000123456789 }) },
+            ]
+        }
+        let sql = render_quack_literal_sql(plan)?
+        let rows = ctx.sql_query_dynamic_raw(sql, [])?.collect_and_close()?
+        assert rows[0][0] is .HugeInt(a) && a.to_i64() == .Some(-1)
+        assert rows[0][1] is .TimeNs(b) && b.nanos == 45296123456789
+        assert rows[0][2] is .TimestampS(c) && c.seconds == 0
+        assert rows[0][3] is .TimestampMs(d) && d.millis == -123
+        assert rows[0][4] is .TimestampNs(e) && e.nanos == 1700000000123456789
+        assert rows[0][5] is .HugeInt(f) && f.to_i64() == .Some(-1)
+        let duplicate = plan.clone()
+        duplicate.parameters.push(CommandParameter { name: "WIDE", value: .Int32(7) })
+        assert (try render_quack_literal_sql(duplicate)).is_err()
     }
 }

@@ -1,0 +1,49 @@
+namespace duckdb.driver
+
+test "WAL replay preserves committed updates to nullable text and binary columns" {
+    provide { std.sys.Host, std.Unsafe, duckdb.sys.DuckDbApi } {
+        if (try std.os.env("BLOOD_EXPECT_DUCKDB_VERSION")) is .Ok(expected) {
+            assert library_version() == expected
+        }
+        let dir = std.r#test.TempDir.with_prefix("blood_wal_probe_")?
+        defer dir.close()?
+        let path = dir.join("jobs.duckdb")?
+        let q = "SELECT concat_ws('/',Status,coalesce(Note,'NULL'),coalesce(hex(Data),'NULL')) FROM Jobs WHERE Id=2"
+        {
+            let c = Connection.open("Data Source=${path}")?
+            defer c.close()
+            let _ = c.execute("PRAGMA disable_checkpoint_on_shutdown")?
+            let _ = c.execute("CREATE TABLE Jobs(Id INTEGER PRIMARY KEY, Queue INTEGER NOT NULL, Status VARCHAR NOT NULL, Note VARCHAR, Data BLOB)")?
+            let _ = c.execute("CREATE INDEX IX_Jobs_Queue ON Jobs(Queue)")?
+            let _ = c.execute("INSERT INTO Jobs VALUES (1,1,'done','ok',from_hex('09')),(2,1,'open',NULL,NULL),(3,1,'open',NULL,NULL)")?
+            let _ = c.execute("CHECKPOINT")?
+            let _ = c.execute("INSERT INTO Jobs VALUES (4,1,'open',NULL,NULL)")?
+            let _ = c.execute("UPDATE Jobs SET Status='done', Note='shipped', Data=from_hex('010203') WHERE Id=2")?
+            assert c.query_scalar(q)? is .Varchar("done/shipped/010203")
+        }
+        assert std.sys.Fs.read("${path}.wal")?.len() > 0
+        let c = Connection.open("Data Source=${path}")?
+        defer c.close()
+        let after = c.query_scalar(q)?
+        assert after is .Varchar("done/shipped/010203")
+    }
+}
+
+test "WAL protection preserves compression exclusions set on a live cached instance" {
+    provide { std.sys.Host, std.Unsafe, duckdb.sys.DuckDbApi } {
+        let dir = std.r#test.TempDir.with_prefix("blood_wal_cached_")?
+        defer dir.close()?
+        let source = "Data Source=${dir.join("cache.duckdb")?}"
+        let cache = InstanceCache.new()
+        defer cache.close()
+        let first = Connection.open_cached(cache, source)?
+        defer first.close()
+        let affected = library_version() == "v2.0.0" || library_version() == "v2.0.1"
+        let exclusions = if affected { "rle,dict_fsst" } else { "rle" }
+        let _ = first.execute("SET disabled_compression_methods = '${exclusions}'")?
+        let second = Connection.open_cached(cache, source)?
+        defer second.close()
+        let value = second.query_scalar("SELECT current_setting('disabled_compression_methods')")?
+        assert value is .Varchar(s) && s.contains("RLE") && s.contains("DICT_FSST") == affected
+    }
+}

@@ -10,7 +10,7 @@ namespace duckdb.provider
 
 pub const MIGRATIONS_HISTORY_TABLE: str = "__blood_migrations_history"
 pub const MIGRATIONS_LOCK_TABLE: str = "__blood_migrations_lock"
-pub const MIGRATIONS_PRODUCT_VERSION: str = "duckdb-blood-provider-2.0.3"
+pub const MIGRATIONS_PRODUCT_VERSION: str = "duckdb-blood-provider-2.1.0"
 
 @derive(Eq, Show)
 pub enum MigrationOp {
@@ -147,9 +147,11 @@ pub fn DbContext.acquire_migration_lock(
             }
         },
         .ConditionalUpdate => {
-            let _ = ctx.execute_sql(
-                "CREATE TABLE IF NOT EXISTS ${qtbl} (\"id\" INTEGER, \"owner\" VARCHAR, \"acquired_at\" TIMESTAMP)",
-            )?
+            // DuckLake has no unique constraint. Publish the single guard
+            // row with the table so racing creators cannot both seed it.
+            ensure_coordination_table(ctx.connection(),
+                "CREATE TABLE IF NOT EXISTS ${qtbl} AS SELECT 1 AS id, ''::VARCHAR AS owner, TIMESTAMP '1970-01-01 00:00:00' AS acquired_at")?
+            // Also support empty tables created by older versions.
             let _ = ctx.execute_sql(
                 "INSERT INTO ${qtbl} (\"id\", \"owner\", \"acquired_at\") SELECT 1, '', TIMESTAMP '1970-01-01 00:00:00' WHERE NOT EXISTS (SELECT 1 FROM ${qtbl} WHERE \"id\" = 1)",
             )?

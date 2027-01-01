@@ -3,6 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+unset BLOOD_TEST_CLOUD_URI BLOOD_TEST_MINIO_SCHEME
+if [[ ${1:-} == gcs ]]; then
+    export BLOOD_TEST_MINIO_SCHEME=gcs
+    shift
+fi
 server=pgsty/minio:RELEASE.2026-08-04T00-00-00Z
 client=pgsty/mc:RELEASE.2026-09-16T00-00-00Z
 export BLOOD_TEST_MINIO_USER=bloodtest
@@ -28,9 +33,16 @@ curl -fs --max-time 3 --retry 20 --retry-delay 1 --retry-all-errors \
     exit 1
 }
 run_mc mb "fixture/$BLOOD_TEST_BUCKET"
+if [[ ${1:-} == distributed ]]; then
+    shift
+    scripts/test-distributed.sh "$@"
+    run_mc find "fixture/$BLOOD_TEST_BUCKET/distributed/" --name "*.parquet" | grep -E "\.parquet$"
+    exit 0
+fi
+if [[ -n ${BLOOD_DUCKDB_LIB_DIR:-} ]]; then export DYLD_LIBRARY_PATH="$BLOOD_DUCKDB_LIB_DIR"; fi
 BLOOD_NO_VERDICT_CACHE=1 blood test --tag object-storage --timeout 120 --show-output "$@"
 
 # Also verify via the S3 API, independently of DuckDB and its caches.
-for prefix in tiered/events/gen_1 tiered/events/gen_2 lake; do
+for prefix in tiered/events/gen_1 tiered/events/gen_2 lake history retention; do
     run_mc find "fixture/$BLOOD_TEST_BUCKET/$prefix/" --name '*.parquet' | grep -E '\.parquet$'
 done

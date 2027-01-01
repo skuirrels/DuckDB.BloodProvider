@@ -123,7 +123,7 @@ pub fn Database.open_with_connection_string(cs: ConnectionString) -> Database ne
         duckdb.sys.DuckDbApi.free(err_ptr)
     }
     let owner = std.sync.Shared.new_mutex(SharedDbHandle { raw: db, refs: 1 })
-    Database { raw: db, owner: .Some(move owner) }
+    configure_storage(Database { raw: db, owner: .Some(move owner) }, cs)?
 }
 
 pub fn Database.open_cached(cache: InstanceCache, cs: ConnectionString) -> Database needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
@@ -166,7 +166,45 @@ pub fn Database.open_cached(cache: InstanceCache, cs: ConnectionString) -> Datab
         duckdb.sys.DuckDbApi.free(err_ptr)
     }
     let owner = std.sync.Shared.new_mutex(SharedDbHandle { raw: db, refs: 1 })
-    Database { raw: db, owner: .Some(move owner) }
+    configure_storage(Database { raw: db, owner: .Some(move owner) }, cs)?
+}
+
+// duckdb/duckdb#30811: a DICT_FSST checkpoint followed by an insert can
+// lose nullable updates on WAL replay. On these releases the compression
+// registry needs SET after open. Connection config alone has no effect.
+priv fn configure_storage(move db: Database, cs: ConnectionString) -> Database
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    let version = library_version()
+    if version == "v2.0.0" || version == "v2.0.1" {
+        let conn = db.connect() catch { err => {
+            db.close()
+            fail err
+        } }
+        // A cached instance may already have exclusions set by another
+        // connection. Merge those with config before updating the registry.
+        let result = try {
+            let current = conn.query_scalar("SELECT current_setting('disabled_compression_methods')")?
+            let disabled = match current { .Varchar(s) => s.clone(), _ => "" }
+            let requested = cs.config.get_cloned("disabled_compression_methods") ?? ""
+            let methods: Vec<str> = []
+            let seen = Set.new<str>()
+            for part in "${disabled},${requested},dict_fsst".split(",") {
+                let method = std.text.ascii_lower_str(part.trim())
+                if !method.is_empty() && !seen.contains(method) {
+                    let _ = seen.insert(method.clone())
+                    methods.push(move method)
+                }
+            }
+            let value = std.text.join(methods, ",").replace("'", "''")
+            conn.execute("SET disabled_compression_methods = '${value}'")?
+        }
+        conn.close()
+        if result is .Err(err) {
+            db.close()
+            fail err
+        }
+    }
+    move db
 }
 
 pub fn Database.connect(db: Database) -> Connection needs { duckdb.sys.DuckDbApi } fails { DuckDbError } {

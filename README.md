@@ -8,7 +8,7 @@
 [![Lint: 0 Findings](https://img.shields.io/badge/Lint-0%20findings-2EA043)](#verification--testing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-`DuckDB.BloodProvider` brings full feature parity with [`skuirrels/DuckDB.EFCoreProvider`](https://github.com/skuirrels/DuckDB.EFCoreProvider) and `Skuirrels.DuckDB.NET` to Blood — combining zero-overhead columnar C-API bindings, Apache Arrow C Data Interface interop, Blood-authored Scalar/Table/Aggregate UDFs & native `cdylib` DuckDB extensions, a strongly typed analytical query compiler, tracked writes, migrations, database-first scaffolding, spatial geometry, encryption at rest, DuckLake lakehouse catalogs, and hot/cold Parquet tiered storage.
+`DuckDB.BloodProvider` brings features from [`skuirrels/DuckDB.EFCoreProvider`](https://github.com/skuirrels/DuckDB.EFCoreProvider) and `Skuirrels.DuckDB.NET` to Blood — combining zero-overhead columnar C-API bindings, Apache Arrow C Data Interface interop, Blood-authored Scalar/Table/Aggregate UDFs & native `cdylib` DuckDB extensions, a strongly typed analytical query compiler, tracked writes, migrations, database-first scaffolding, spatial geometry, encryption at rest, DuckLake lakehouse catalogs, and hot/cold Parquet tiered storage.
 
 ---
 
@@ -462,17 +462,20 @@ Prefer `bulk_insert_typed` / `upsert_typed` over the `Map`-based overloads for h
 ## Compatibility & Limitations
 
 - **DuckDB 1.5.6 vs 2.0.x:** `EngineCapabilities` detects the loaded `libduckdb` version at runtime (`duckdb_library_version()`). DuckDB 2.0-only C API symbols (`duckdb_create_timestamp_tz_ns`) are resolved dynamically via `dlsym`, so binaries link and run cleanly on both DuckDB 1.5.6 and DuckDB 2.0.x.
-- **DuckDB 2.0.0 / 2.0.1 note:** Always close `DbContext` / `Connection` handles cleanly (enforced at compile time by Blood's `linear` handles) — see [duckdb/duckdb#30811](https://github.com/duckdb/duckdb/issues/30811) regarding unclosed process exits on DuckDB 2.0.0–2.0.1.
-- **Single-writer embedded engine:** Multiple read connections can share one in-process database via `InstanceCache` / `Connection.duplicate()`, while write transactions serialize on DuckDB's single writer.
+- **WAL recovery on DuckDB 2.0.0 and 2.0.1** — [duckdb/duckdb#30811](https://github.com/duckdb/duckdb/issues/30811) can lose committed updates to nullable text and binary columns on replay. The driver disables DICT_FSST compression after opening a database on these two releases, including cached opens. This affects new checkpoints and can increase storage use. It cannot repair existing compressed segments or restore previously lost data.
+- **Concurrent writers** — Connections to the same database can update different rows concurrently. Competing writes to the same row can abort a transaction. Roll it back and retry the whole operation.
+- **Historical DuckLake catalogs** — Use `with_automatic_migration()` for an intentional upgrade. When relocating a local catalog, supply the new data directory and opt in with `with_data_path_override()`.
+- **Archive recovery** — If Parquet generations survive but the control record is missing, initialization and cleanup planning fail. Restore the control metadata before continuing. Use `add_nullable_archive_column` with a simple type name to evolve the hot table and publish a new cold generation together.
+- **Upgrading to 2.1.0** — Regenerate pending retention plans because fingerprints now include the archive URI. Cleanup revalidation compares the exact inventory and requires `std.sys.Fs`. If you construct `DuckLakeOptions` directly, set the new `override_data_path` field to `false` for the previous behavior.
 - **DuckLake profile:** Does not physically enforce PK/FK/UNIQUE/CHECK/INDEX constraints and does not support sequences, `RETURNING`, `ensure_deleted`, or tiered storage; use `HiLoAllocator` for client-side integer keys.
 - **Migrations scripts:** `--idempotent` SQL scripts are explicitly rejected because DuckDB does not provide procedural `IF` blocks; use `ctx.migrate(...)` for idempotent upgrades.
-- **Experimental Quack profile:** Non-loopback bindings require explicit `allow_other_hostname: true`; remote `CommandPlan` replay uses SQL-aware literal rendering and fails closed on unsupported types.
+- **Experimental Quack profile** — `start_quack_server` starts a real loopback-only server with the installed Quack extension. Its plaintext listener rejects external hosts even when `allow_other_hostname` is set. Use `QuackClient.open(server.client_options("remote"))?` for a stateful session. Close clients before calling `server.stop()?`. Startup and shutdown now require the DuckDB runtime and can fail.
 
 ---
 
 ## Verification & Testing
 
-Every package, parity suite, CLI command, and runnable sample is verified against live `libduckdb` with AddressSanitizer enabled and strict zero-finding lint enforcement:
+CI runs the workspace tests against DuckDB 1.5.6 and 2.0.1 on macOS and Linux. The default suite includes WAL replay, competing transactions, encrypted migrations, tiered queries and local file-backed storage tests.
 
 ```sh
 blood check --all-errors
@@ -483,24 +486,53 @@ blood build blood_duckdb_cli.main -o target/blood_duckdb_cli
 blood build blood_ext --emit cdylib -o target/libblood_ext.dylib
 ```
 
-### S3 integration tests
+### Integration tests
 
-The `object-storage` tests use temporary local directories during `blood test`.
-Both Linux CI jobs also run them against a disposable [PGSTY MinIO fork](https://github.com/pgsty/silo)
-using the [same pinned images as DuckDB.EFCoreProvider](https://github.com/skuirrels/DuckDB.EFCoreProvider/blob/main/test/tiered-storage-s3.compose.yml).
-To reproduce these runs, start Docker and use the DuckDB CLI matching your linked library.
+Use the DuckDB CLI matching the linked library. Set `DUCKDB_CLI` if the executable is outside PATH.
+CI runs each command below normally and again with `--asan`. The service containers run only on the Linux jobs.
 
 ```sh
-duckdb -c "INSTALL httpfs; INSTALL ducklake;"
-scripts/test-minio.sh
-scripts/test-minio.sh --asan
+duckdb -c "INSTALL spatial; INSTALL ducklake; INSTALL quack; INSTALL icu;"
+scripts/run-integration.sh quack   # live loopback server, transactions and generated keys
+scripts/run-integration.sh legacy  # upgrade a fresh copy of a DuckLake v0.3 catalog
+scripts/test-consumer.sh           # migrate, scaffold, compile and run a separate application
+
+# Docker, Python 3 and the Azure CLI (az) are required for the complete matrix.
+duckdb -c "INSTALL httpfs; INSTALL postgres; INSTALL azure;"
+scripts/test-minio.sh distributed # PostgreSQL metadata, six HiLo writers and four migrators
+scripts/test-minio.sh             # S3 paths
+scripts/test-minio.sh gcs         # GCS paths against the same S3-compatible service
+scripts/test-azurite.sh           # Azure Blob paths
 ```
 
-The script creates a private bucket on a random loopback port with temporary
-credentials. It tests retry and restore after an interrupted partitioned archive,
-and verifies that a fresh DuckLake connection can read data stored in S3 with
-a local metadata catalog. The MinIO client checks for Parquet objects under both
-prefixes. The container and its data are removed on exit. No cloud account is required.
+The Docker scripts use disposable credentials and random loopback ports. MinIO uses
+[the PGSTY images pinned by DuckDB.EFCoreProvider](https://github.com/skuirrels/DuckDB.EFCoreProvider/blob/main/test/tiered-storage-s3.compose.yml).
+Storage tests inject failures during archiving, restore, schema evolution and retention publication.
+They reopen the database, verify old generations, retry operations and check shared child rows.
+The MinIO client and Azure CLI independently check the uploaded Parquet objects.
+
+Linux Azure runs under AddressSanitizer use [one LeakSanitizer suppression](integration/azure.lsan)
+for `curl_share_init` in DuckDB's Azure extension. Both tested versions report a leaked
+curl share handle. A standalone DuckDB 2.0.1 C program that writes and reads one Parquet
+file reproduces it after disconnect and close, even with `azure_context_caching=false`.
+Run `scripts/test-azurite.sh --asan` on Linux without `LSAN_OPTIONS` to recheck it.
+All other jobs and storage protocols run without this exception.
+
+### Optional live cloud tests
+
+On the CI workflow's **Run workflow** screen, select `main` and a cloud target.
+The default is `none`. Pull requests run with disposable services only. For local runs, export the
+same variables and secrets, then run `scripts/test-cloud.sh s3`, `gcs` or `azure` with the chosen target.
+
+| Target | Repository variables | Actions secrets |
+| --- | --- | --- |
+| AWS S3 | `DUCKDB_AWS_S3_TEST_BUCKET`, `DUCKDB_AWS_S3_TEST_REGION` | `DUCKDB_AWS_S3_TEST_KEY`, `DUCKDB_AWS_S3_TEST_SECRET`, optional `DUCKDB_AWS_S3_TEST_SESSION_TOKEN` |
+| Google Cloud Storage | `DUCKDB_GCS_TEST_BUCKET` | HMAC credentials `DUCKDB_GCS_TEST_KEY`, `DUCKDB_GCS_TEST_SECRET` |
+| Azure Blob | `DUCKDB_AZURE_TEST_CONTAINER` | `DUCKDB_AZURE_TEST_CONNECTION_STRING` |
+
+Use a dedicated bucket or container with read, write and list access. Each invocation writes to
+`blood-integration/<random-id>/` and leaves the objects available for inspection. Configure an
+expiration rule for this prefix to bound storage costs.
 
 ---
 

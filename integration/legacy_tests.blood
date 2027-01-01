@@ -1,0 +1,23 @@
+namespace duckdb.provider
+
+@tag("legacy")
+test "DuckLake v0.3 requires an upgrade and can reopen the migrated catalog without automatic migration" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let path = std.os.env("BLOOD_LEGACY_CATALOG")?
+        let opts = DuckLakeOptions.local("legacy", path.clone(), .Some("${path}.files")).with_data_path_override()
+        let plain = try open_ducklake(ProviderOptions.in_memory(), opts, ModelRegistry.new())
+        match move plain {
+            .Ok(ctx) => { ctx.close(); assert false },
+            .Err(e) => assert std.text.ascii_lower_str(e.message).contains("migrat"),
+        }
+        {
+            let ctx = open_ducklake(ProviderOptions.in_memory(), opts.clone().with_automatic_migration(), ModelRegistry.new()) catch { e => { std.sys.Stdio.eprintln(e.message); fail e } }
+            defer ctx.close()
+            assert ctx.connection().query_scalar("SELECT count(*) FROM test")? is .Int64(0)
+            let _ = ctx.execute_sql("INSERT INTO test(i) VALUES (42)")?
+        }
+        let ctx = open_ducklake(ProviderOptions.in_memory(), opts, ModelRegistry.new()) catch { e => { std.sys.Stdio.eprintln(e.message); fail e } }
+        defer ctx.close()
+        assert ctx.connection().query_scalar("SELECT i::BIGINT FROM test")? is .Int64(42)
+    }
+}
