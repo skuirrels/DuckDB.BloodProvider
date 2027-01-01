@@ -102,6 +102,9 @@ test "Encrypted DuckDB profile: AES-256-GCM attach, KeyVault, SHA-256 fingerprin
         // Safe detach + file deletion
         ensure_encrypted_deleted(ctx, enc_opts, reg)?
         assert !(std.sys.Fs.exists(db_file)?)
+        // Deletion remains idempotent even on DuckDB 1.5, which lacks DETACH IF EXISTS.
+        ensure_encrypted_deleted(ctx, enc_opts, reg)?
+        assert !(std.sys.Fs.exists(db_file)?)
     }
 }
 
