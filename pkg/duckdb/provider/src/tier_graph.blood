@@ -1,0 +1,84 @@
+namespace duckdb.provider
+
+// Children are declared in parent-first order. Existing including() calls
+// remain direct children of the root. The same order drives publication,
+// restore and (in reverse) live deletes.
+@derive(Eq, Show)
+pub struct TierParent {
+    pub child: str
+    pub parent: str
+}
+
+pub fn TierRootConfig.including_under(move cfg: TierRootConfig, move parent: str, move child: TierChildConfig) -> TierRootConfig {
+    cfg.parents.push(TierParent { child: child.entity.name.clone(), parent })
+    cfg.including(move child)
+}
+
+priv fn validate_tier_parents(cfg: TierRootConfig) fails { ProviderError } {
+    let seen = Set.new<str>()
+    for link in cfg.parents {
+        let found = false
+        let prior = false
+        for ch in cfg.children {
+            if ch.entity.name == link.child { found = prior }
+            if ch.entity.name == link.parent { prior = true }
+        }
+        if !found || !seen.insert(link.child.clone()) {
+            fail ProviderError.new(.ModelValidation,"A nested child requires one previously declared parent")
+        }
+    }
+    for ch in cfg.children {
+        if ch.entity.name == cfg.root_entity.name {
+            fail ProviderError.new(.ModelValidation,"An archive root cannot also be its own descendant")
+        }
+    }
+}
+
+priv fn parent_index(cfg: TierRootConfig, ch: TierChildConfig) -> Option<u64> {
+    for link in cfg.parents {
+        if link.child == ch.entity.name {
+            for i in 0..cfg.children.len() {
+                if cfg.children[i].entity.name == link.parent { return .Some(i) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parent_identity(cfg: TierRootConfig, ch: TierChildConfig) -> Vec<str> {
+    if parent_index(cfg,ch) is .Some(i) { return child_keys(cfg,cfg.children[i]) }
+    tier_keys(cfg)
+}
+
+priv fn archived_node(cfg: TierRootConfig, ch: TierChildConfig, gen: i64) -> str {
+    let files = "${generation_child_parquet(cfg.archive_base_uri,cfg.root_entity.name,gen,ch.entity.name)}/**/*.parquet"
+    "read_parquet(${quote_sql_str(files)})"
+}
+
+// Walk back to the root, then restrict each intermediate table by its
+// immediate parent. Never compare a grandchild FK directly with a root ID.
+priv fn tier_parent_rows(cfg: TierRootConfig, ch: TierChildConfig, gen: i64, roots: str) -> str fails { ProviderError } {
+    let path: Vec<u64> = []
+    let next = parent_index(cfg,ch)
+    while next is .Some(i) {
+        if path.len() >= cfg.children.len() { fail ProviderError.new(.ModelValidation,"Cyclic archive graph") }
+        path.push(i)
+        next = parent_index(cfg,cfg.children[i])
+    }
+    let rows = roots.clone()
+    for i in 0..path.len() {
+        let node = cfg.children[path[path.len()-1-i]]
+        let source = if gen == 0 { entity_qualified_name(node.entity)? } else { archived_node(cfg,node,gen) }
+        let pred = tier_membership(cfg,node,rows)
+        rows = "(SELECT * FROM ${source} WHERE ${pred})"
+    }
+    rows
+}
+
+priv fn tier_membership(cfg: TierRootConfig, ch: TierChildConfig, parents: str) -> str {
+    let scope = match ch.shared_root_scope_column {
+        .Some(sc) => " AND ${quote_ident(sc)} = ${quote_sql_str(cfg.root_entity.name)}",
+        .None => "",
+    }
+    "${tier_link(cfg,ch,false)} IN (SELECT ${tier_link(cfg,ch,true)} FROM ${parents})${scope}"
+}

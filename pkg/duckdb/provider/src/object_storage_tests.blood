@@ -426,3 +426,52 @@ test "partition retention and restore keep sibling histories through restart" {
         }
     }
 }
+
+@tag("object-storage")
+test "nested archive follows each parent during correction, replay, retention and restore" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("deep_archive_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let path = storage_test_path(ctx,dir.join("archive")?,"nested_graph")?
+        let details = EntityMeta.table("details")
+            .with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("line_id","INTEGER"))
+            .with_column(ColumnDef.new("qty","INTEGER"))
+        let cfg = history_config("orders",path).including_under("lines",TierChildConfig {
+            entity: move details, parent_fk_column: "line_id", parent_key_column: "id",
+            shared_root_scope_column: .None, view_name: .None
+        }).with_child_match("lines",["code"])
+        let lines = cfg.children[0].clone()
+        lines.entity = lines.entity.clone().with_column(ColumnDef.new("code","VARCHAR"))
+            .with_index(IndexDef { name:"ux_code",columns:["code"],is_unique:true })
+        vec_set(mut cfg.children,0,move lines)?
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-01'),(2,'2025-02-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders','X'),(1,2,'orders','Y')")?
+        let _ = ctx.execute_sql("INSERT INTO details VALUES (101,10,8),(102,1,9)")?
+        assert archive_tier(ctx,cfg,"2025-02-01")?.archived_child_rows == 2
+        assert ctx.connection().query_scalar("SELECT id FROM details")? is .Int32(102)
+        assert ctx.connection().query_scalar("SELECT count(*) FROM details_tiered")? is .Int64(2)
+        let _ = ctx.execute_sql("INSERT INTO details VALUES (103,10,1)")?
+        let unseen = get_archive_detached_descendants(ctx,cfg,1,5)?
+        assert unseen.len() == 1 && unseen[0] is .Int32(103)
+        let _ = ctx.execute_sql("DELETE FROM details WHERE id=103")?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (11,1,'orders','X')")?
+        let _ = reconcile_archive_tier(ctx,cfg,TierReconcileOptions.default().allowing_overwrite())?
+        assert ctx.connection().query_scalar("SELECT line_id FROM details_tiered WHERE id=101")? is .Int32(11)
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (12,1,'orders','X')")?
+        let _ = ctx.execute_sql("INSERT INTO details VALUES (101,12,8)")?
+        let _ = archive_tier(ctx,cfg,"2025-03-01")?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM details")? is .Int64(0)
+        let trim = plan_archive_retention(ctx,cfg,"2025-02-01")?
+        let _ = publish_archive_retention(ctx,cfg,trim)?
+        assert ctx.connection().query_scalar("SELECT id FROM details_tiered")? is .Int32(102)
+        assert restore_archive_tier(ctx,cfg,[.Int32(2)])? == 1
+        assert ctx.connection().query_scalar("SELECT qty FROM details WHERE line_id=1")? is .Int32(9)
+        assert capture_archive_recovery_checkpoint(ctx,cfg)?.generation_id == 0
+    }
+}

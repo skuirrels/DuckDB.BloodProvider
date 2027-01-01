@@ -130,3 +130,89 @@ test "explicit upsert limits never override the cell budget" {
     assert upsert_batch_rows(50,.Some(100000)) == 2000
     assert upsert_batch_rows(100001,.Some(100000)) == 1
 }
+
+@tag("release-regressions")
+test "schema changes cannot redirect the archive or conflict checks" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("bound_archive_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let cfg = archive_events("id",dir.join("cold")?)
+        cfg.root_entity.source = .Physical { schema: .Some("west"), table:"events" }
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO west.events VALUES (1,'2025-01-01',1)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let other = cfg.clone()
+        other.root_entity.source = .Physical { schema: .Some("east"), table:"events" }
+        let _ = ctx.ensure_entity_created(other.root_entity)?
+        let _ = ctx.execute_sql("INSERT INTO east.events VALUES (2,'2025-02-15',2)")?
+        assert (try archive_tier(ctx,other,"2025-03-01")) is .Err(e) && e.kind is .TierConflict
+        assert (try get_archive_conflicts(ctx,other,5)) is .Err(e) && e.kind is .TierConflict
+        assert ctx.connection().query_scalar("SELECT count(*) FROM east.events")? is .Int64(1)
+        assert ctx.connection().query_scalar("SELECT id FROM events_tiered")? is .Int32(1)
+    }
+}
+
+@tag("release-regressions")
+test "paged conflicts do not block an unrelated restore" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("scoped_restore_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let cfg = archive_events("id",dir.join("cold")?).with_partition(TierPartitionColumn.by_month("day","ym"))
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (3,'2025-02-20',3),(1,'2025-01-01',1),(2,'2025-02-15',2)")?
+        let _ = archive_tier(ctx,cfg,"2025-03-01")?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (3,'2025-02-20',30),(2,'2025-02-15',20)")?
+        assert get_archive_conflicts_page(ctx,cfg,1,0)?[0] is .Int32(2)
+        assert get_archive_conflicts_page(ctx,cfg,1,1)?[0] is .Int32(3)
+        assert (try restore_archive_tier(ctx,cfg,[.Int32(2)])) is .Err(e) && e.kind is .TierConflict
+        assert restore_archive_partition(ctx,cfg,[TierPartitionValue {alias:"ym",value:.Varchar("2025-01")}])? == 1
+        assert get_archive_conflicts(ctx,cfg,5)?.len() == 2
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events WHERE v IN (1,20,30)")? is .Int64(3)
+    }
+}
+
+@tag("release-regressions")
+test "logical aliases cannot bypass physical child ownership" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("physical_ownership_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let cfg = history_config("orders",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let other = history_config("returns",base)
+        let child = other.children[0].clone()
+        child.entity.name = "other_lines"
+        child.entity.source = .Physical { schema:.Some("main"), table:"LINES" }
+        child.shared_root_scope_column = .None
+        other.children = [child]
+        assert (try preflight_tiered_storage(ctx,[cfg.clone(),other.clone()])).is_err()
+        assert (try ensure_tiered_stores_created(ctx,other)) is .Err(e) && e.kind is .TierConflict
+    }
+}
+
+@tag("release-regressions")
+test "root unique values cannot be reused across cold generations" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("root_uniqueness_")?
+        defer dir.close()?
+        let cfg = archive_events("id",dir.join("archive")?)
+        cfg.root_entity.indexes.push(IndexDef {name:"ux_event_value",columns:["v"],is_unique:true})
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-31',12),(2,'2025-01-30',NULL)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (3,'2025-02-10',12),(4,'2025-02-20',NULL)")?
+        assert (try archive_tier(ctx,cfg,"2025-03-01")) is .Err(e) && e.kind is .TierConflict
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events")? is .Int64(2)
+        let _ = ctx.execute_sql("UPDATE events SET v=13 WHERE id=3")?
+        let _ = archive_tier(ctx,cfg,"2025-03-01")?
+        assert restore_archive_tier(ctx,cfg,[.Int32(1),.Int32(2),.Int32(3),.Int32(4)])? == 4
+    }
+}
