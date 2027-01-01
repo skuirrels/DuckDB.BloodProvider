@@ -10,7 +10,7 @@ namespace duckdb.provider
 
 pub const MIGRATIONS_HISTORY_TABLE: str = "__blood_migrations_history"
 pub const MIGRATIONS_LOCK_TABLE: str = "__blood_migrations_lock"
-pub const MIGRATIONS_PRODUCT_VERSION: str = "duckdb-blood-provider-2.2.0"
+pub const MIGRATIONS_PRODUCT_VERSION: str = "duckdb-blood-provider-2.3.0"
 
 @derive(Eq, Show)
 pub enum MigrationOp {
@@ -266,12 +266,50 @@ pub fn DbContext.pending_migrations(
 
 // --- Capability-Gated Migration SQL Generator ---
 
+// DuckDB 2.0 supports these alterations in place, except when a
+// different table already depends on the principal.
+priv fn guarded_alteration(op: MigrationOp, caps: EngineCapabilities) -> Option<(str,str)> {
+    match op {
+        .AddColumn { schema,table,column } if !column.nullable && !column.is_primary_key && caps.supports_add_column_constraints =>
+            .Some(((schema ?? "main").clone(),table.clone())),
+        .AddUniqueConstraint { schema,table,.. } if caps.supports_add_unique_constraint =>
+            .Some(((schema ?? "main").clone(),table.clone())),
+        _ => .None,
+    }
+}
+
+priv fn guard_principal(op: MigrationOp, caps: EngineCapabilities, models: ModelRegistry, future: [MigrationOp])
+    fails { ProviderError } {
+    let .Some((schema,table)) = guarded_alteration(op,caps) else { return }
+    for entity in models.entities {
+        let .Physical { schema: child_schema, table: child } = entity.source else { continue }
+        if std.text.ascii_lower_str(child_schema ?? "main") != std.text.ascii_lower_str(schema)
+            || std.text.ascii_lower_str(child) == std.text.ascii_lower_str(table) { continue }
+        let pending = false
+        for later in future {
+            if later is .CreateTable(created) && created.source == entity.source { pending = true }
+        }
+        if pending { continue }
+        for fk in entity.foreign_keys {
+            if !fk.is_struct_fk && std.text.ascii_lower_str(fk.principal_table) == std.text.ascii_lower_str(table) {
+                fail ProviderError.new(.UnsupportedOperation, "Cannot alter '${table}' because '${child}' references it through foreign key '${fk.name}'")
+            }
+        }
+    }
+}
+
 pub fn generate_migration_op_sql(
     op: MigrationOp,
     caps: EngineCapabilities,
     opts: ProviderOptions,
     models: ModelRegistry,
 ) -> Vec<str> fails { ProviderError } {
+    guard_principal(op,caps,models,[])?
+    render_migration_op(op,caps,opts,models)?
+}
+
+priv fn render_migration_op(op: MigrationOp, caps: EngineCapabilities, opts: ProviderOptions, models: ModelRegistry)
+    -> Vec<str> fails { ProviderError } {
     match op {
         .CreateSchema(name) => ["CREATE SCHEMA IF NOT EXISTS ${quote_ident(name)}"],
         .DropSchema { name, cascade } => {
@@ -290,6 +328,9 @@ pub fn generate_migration_op_sql(
             "Schema transfer requires live catalog metadata. Use DbContext.migrate() or provide explicit DDL.",
         ),
         .AddColumn { schema, table, column } => {
+            if column.value_gen is .Computed {
+                fail ProviderError.new(.UnsupportedOperation, "Adding a computed column requires a table rebuild")
+            }
             if column.is_primary_key {
                 fail ProviderError.new(
                     .UnsupportedOperation,
@@ -724,7 +765,15 @@ priv fn run_migration_in_tx(
                 }
             }
         }
-        let stmts = generate_migration_op_sql(op, ctx.capabilities(), ctx.options(), ctx.models())?
+        if guarded_alteration(op,ctx.capabilities()) is .Some((schema,table)) {
+            let refs = execute_prepared_rows(ctx.connection(),
+                "SELECT table_name, constraint_name FROM duckdb_constraints() WHERE database_name=current_database() AND lower(schema_name)=lower(?) AND constraint_type='FOREIGN KEY' AND lower(referenced_table)=lower(?) AND lower(table_name)<>lower(?) LIMIT 1",
+                [.Varchar(schema),.Varchar(table.clone()),.Varchar(table.clone())])?
+            if !refs.is_empty() && refs[0][0] is .Varchar(child) && refs[0][1] is .Varchar(fk) {
+                fail ProviderError.new(.UnsupportedOperation, "Cannot alter '${table}' because '${child}' references it through foreign key '${fk}'")
+            }
+        }
+        let stmts = render_migration_op(op, ctx.capabilities(), ctx.options(), ctx.models())?
         for sql in stmts {
             let _ = ctx.execute_sql(sql)?
             count = count + 1
@@ -799,8 +848,10 @@ pub fn generate_migration_script(
             buf.push_str("-- Migration: ")
             buf.push_str(m.id)
             buf.push_str("\nBEGIN TRANSACTION;\n")
-            for op in m.up {
-                let stmts = generate_migration_op_sql(op, caps, opts, models)?
+            for j in 0..m.up.len() {
+                let op = m.up[j]
+                guard_principal(op,caps,models,m.up[(j+1)..m.up.len()])?
+                let stmts = render_migration_op(op, caps, opts, models)?
                 for s in stmts {
                     buf.push_str(s)
                     buf.push_str(";\n")
@@ -823,8 +874,10 @@ pub fn generate_migration_script(
             buf.push_str("-- Revert Migration: ")
             buf.push_str(m.id)
             buf.push_str("\nBEGIN TRANSACTION;\n")
-            for op in m.down {
-                let stmts = generate_migration_op_sql(op, caps, opts, models)?
+            for j in 0..m.down.len() {
+                let op = m.down[j]
+                guard_principal(op,caps,models,m.down[(j+1)..m.down.len()])?
+                let stmts = render_migration_op(op, caps, opts, models)?
                 for s in stmts {
                     buf.push_str(s)
                     buf.push_str(";\n")

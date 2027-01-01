@@ -98,6 +98,17 @@ priv fn introspect_single_table(
         }
     }
 
+    // 1.5 exposes the expression as a default. Its canonical CREATE TABLE
+    // still distinguishes generated columns from genuine defaults.
+    if gen_set.is_empty() && !keyless {
+        let ddl = execute_prepared_rows(ctx.connection(),
+            "SELECT sql FROM duckdb_tables() WHERE database_name=current_database() AND schema_name=? AND table_name=?",
+            [.Varchar(schema.clone()), .Varchar(table.clone())])?
+        if !ddl.is_empty() && ddl[0][0] is .Varchar(sql) {
+            collect_generated_names(sql,mut gen_set)
+        }
+    }
+
     // 2. Constraints (PK, FK, UNIQUE) unless in DuckLake keyless mode
     let pk_set = Set.new<str>()
     let fk_col_set = Set.new<str>()
@@ -201,7 +212,8 @@ priv fn introspect_single_table(
             col = col.as_foreign_key()
         }
         if gen_set.contains(cname) {
-            col = ColumnDef { value_gen: .Computed, ..col }
+            let expr = cdef ?? fail ProviderError.new(.ModelValidation, "Missing generated expression for ${cname}")
+            col = col.with_computed_sql(expr)
         } else if cdef is .Some(def_expr) {
             let low = std.text.ascii_lower_str(def_expr.trim())
             if low.starts_with("nextval(") {
@@ -316,7 +328,13 @@ pub fn render_scaffolded_blood_module(
             match col.value_gen {
                 .AutoIncrement => buf.push_str(".with_auto_increment()"),
                 .HiLo => buf.push_str(".with_hilo()"),
-                .Computed => buf.push_str(".as_computed()"),
+                .Computed => {
+                    if col.computed_sql is .Some(expr) {
+                        buf.push_str(".with_computed_sql(\"")
+                        buf.push_str(escape_blood_str(expr))
+                        buf.push_str("\")")
+                    } else { buf.push_str(".as_computed()") }
+                },
                 .DefaultSql => {
                     if col.default_sql is .Some(ds) {
                         buf.push_str(".with_default_sql(\"")
@@ -697,4 +715,28 @@ pub fn struct_member(value: duckdb.driver.DuckDbValue, key: str) -> duckdb.drive
         for field in fields { if field.name == key { return field.value.clone() } }
     }
     fail ProviderError.new(.ModelValidation, "Missing STRUCT member ${key}")
+}
+
+// Match only column-level tokens outside quoted strings and identifiers.
+// Commas in type arguments, defaults or nested expressions are not separators.
+priv fn collect_generated_names(sql: str, mut names: Set<str>) {
+    let depth = 0u64
+    let quote = 0u8
+    let start = 0u64
+    let i = 0u64
+    while i < sql.len() {
+        let c = sql.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 34 || c == 39 { quote = c }
+        else if c == 40 {
+            depth = depth + 1
+            if depth == 1 { start = i+1 }
+        } else if c == 41 && depth > 0 { depth = depth-1 }
+        else if depth == 1 && c == 44 { start = i+1 }
+        else if depth == 1 && c == 32 && sql[i..sql.len()].starts_with(" GENERATED ALWAYS AS") {
+            let _ = names.insert(unquote_ident(strip_sort_modifiers(sql[start..i])))
+        }
+        i = i+1
+    }
 }

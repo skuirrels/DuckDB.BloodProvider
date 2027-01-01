@@ -1,0 +1,135 @@
+namespace duckdb.provider
+
+@tag("write-integrity")
+test "native save in caller transaction" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let models = ModelRegistry.new()
+        models.register(EntityMeta.table("records").with_column(ColumnDef.new("id","INTEGER").as_primary_key()))
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory().with_retry_on_failure(2,1),move models)?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE records(id INTEGER PRIMARY KEY)")?
+        let _ = ctx.execute_sql("BEGIN")?
+        let ct = ChangeTracker.new()
+        let row = Map.new<str,duckdb.driver.DuckDbValue>()
+        row.insert("id",.Int32(2))
+        let _ = ct.add("records",move row)
+        assert ctx.save_changes(mut ct)?.inserted == 1
+        assert ctx.in_transaction()?
+        let _ = ctx.execute_sql("ROLLBACK")?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM records")? is .Int64(0)
+        let _ = ctx.execute_sql("BEGIN")?
+        let again = Map.new<str,duckdb.driver.DuckDbValue>()
+        again.insert("id",.Int32(3))
+        let _ = ct.add("records",move again)
+        assert ctx.save_changes(mut ct)?.inserted == 1
+        let _ = ctx.execute_sql("COMMIT")?
+        assert ctx.connection().query_scalar("SELECT id FROM records")? is .Int32(3)
+        let _ = ctx.execute_sql("BEGIN")?
+        let duplicate = Map.new<str,duckdb.driver.DuckDbValue>()
+        duplicate.insert("id",.Int32(3))
+        let _ = ct.add("records",move duplicate)
+        assert (try ctx.save_changes(mut ct)).is_err()
+        // The error must leave rollback to the original owner.
+        let _ = ctx.execute_sql("ROLLBACK")?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM records")? is .Int64(1)
+    }
+}
+
+@tag("write-integrity")
+test "scaffold generated column round trip" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE amounts(id INTEGER PRIMARY KEY, amount INTEGER, doubled INTEGER GENERATED ALWAYS AS (amount*2) VIRTUAL)")?
+        let opts = ScaffoldOptions.default("consumer")
+        let tables = ctx.introspect_schema(opts)?
+        let code = render_scaffolded_blood_module(tables.view_of(),opts)?
+        assert code.contains(".with_computed_sql(")
+        let target = DbContext.open(ProviderOptions.in_memory())?
+        defer target.close()
+        let _ = target.ensure_entity_created(tables[0].entity)?
+        let _ = target.execute_sql("INSERT INTO amounts(id,amount) VALUES (1,3)")?
+        assert target.connection().query_scalar("SELECT doubled FROM amounts")? is .Int32(6)
+    }
+}
+
+@tag("write-integrity")
+test "nested assignment preserves sibling" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE items(payload STRUCT(x BIGINT, y BIGINT))")?
+        let _ = ctx.execute_sql("INSERT INTO items VALUES ({'x':1, 'y':2})")?
+        let patch = SetAssignment.struct_field("payload",["x"],param(.Int64(9)))?
+        assert ctx.execute_update("items",[move patch],.None)? == 1
+        assert ctx.connection().query_scalar("SELECT count(*) FROM items WHERE payload.x=9 AND payload.y=2")? is .Int64(1)
+        let _ = ctx.execute_sql("INSERT INTO items VALUES (NULL)")?
+        let clear = SetAssignment.struct_field("payload",["x"],param(.Null))?
+        let _ = ctx.execute_update("items",[move clear],.Some(col("payload").field("y").eq(lit_i64(2))))?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM items WHERE payload.x IS NULL AND payload.y=2")? is .Int64(1)
+        assert ctx.connection().query_scalar("SELECT count(*) FROM items WHERE payload IS NULL")? is .Int64(1)
+        let bad = SetAssignment.struct_field("payload",["missing"],lit_i64(7))?
+        assert (try ctx.execute_update("items",[move bad],.None)).is_err()
+    }
+}
+
+@tag("write-integrity")
+test "save refreshes computed field after update" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let models = ModelRegistry.new()
+        models.register(EntityMeta.table("amounts")
+            .with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("amount","INTEGER"))
+            .with_column(ColumnDef.new("doubled","INTEGER").as_computed()))
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(), move models)?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE amounts(id INTEGER PRIMARY KEY, amount INTEGER, doubled INTEGER GENERATED ALWAYS AS (amount*2) VIRTUAL)")?
+        let _ = ctx.execute_sql("CREATE TABLE children(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES amounts(id))")?
+        let _ = ctx.execute_sql("INSERT INTO amounts(id,amount) VALUES (1,3)")?
+        let _ = ctx.execute_sql("INSERT INTO children VALUES (1,1)")?
+        let ct = ChangeTracker.new()
+        let row = Map.new<str,duckdb.driver.DuckDbValue>()
+        row.insert("id",.Int32(1))
+        row.insert("amount",.Int32(3))
+        row.insert("doubled",ctx.connection().query_scalar("SELECT doubled FROM amounts")?)
+        let idx = ct.attach_unchanged("amounts",move row)
+        ct.set_value(idx,"amount",.Int32(5))?
+        let _ = ctx.save_changes(mut ct)?
+        assert ct.entry(idx).current.get_cloned("doubled") is .Some(.Int32(10))
+    }
+}
+
+
+@tag("write-integrity")
+test "referenced principal alterations fail before execution and identify the FK" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let models = ModelRegistry.new()
+        let child = EntityMeta.table("children")
+            .with_column(ColumnDef.new("pid","INTEGER"))
+            .with_foreign_key(ForeignKeyDef {
+                name: "fk_child_parent", columns: ["pid"], principal_table: "parents", principal_columns: ["id"], is_struct_fk: false
+            })
+        models.register(child.clone())
+        let ops: Vec<MigrationOp> = [
+            .AddColumn { schema: .None, table: "parents", column: ColumnDef.new("rank","INTEGER").with_default_sql("0") },
+            .AddUniqueConstraint { schema: .None, table: "parents", name: "uk_code", columns: ["code"] },
+        ]
+        let opts = ProviderOptions.in_memory()
+        let caps = EngineCapabilities.resolve(.Native,EngineVersion.cyanoptera())
+        let ctx = DbContext.open(opts.clone())?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE parents(id INTEGER PRIMARY KEY, code INTEGER)")?
+        let _ = ctx.execute_sql("CREATE TABLE children(pid INTEGER REFERENCES parents(id))")?
+        for op in ops {
+            let result = try generate_migration_op_sql(op,caps,opts,models)
+            assert result is .Err(e) && e.kind is .UnsupportedOperation && e.message.contains("fk_child_parent")
+            guard_principal(op,caps,models,[.CreateTable(child.clone())])?
+            if ctx.capabilities().supports_add_unique_constraint {
+                let applied = try ctx.migrate([Migration.new("alter_parent",[op.clone()],[])])
+                assert applied is .Err(e) && e.kind is .UnsupportedOperation && e.message.contains("children")
+            }
+        }
+        let nullable = MigrationOp.AddColumn { schema: .None, table: "parents", column: ColumnDef.new("extra","INTEGER").as_nullable() }
+        assert generate_migration_op_sql(nullable,caps,opts,models)?.len() == 1
+    }
+}

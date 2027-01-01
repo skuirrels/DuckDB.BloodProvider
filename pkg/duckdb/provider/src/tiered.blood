@@ -67,6 +67,8 @@ pub struct TierChildConfig {
 pub struct TierRootConfig {
     pub root_entity: EntityMeta
     pub key_column: str
+    pub additional_keys: Vec<str>
+    pub child_links: Vec<TierLinkPart>
     pub watermark_column: str
     pub granularity: TierGranularity
     pub match_mode: TierMatchMode
@@ -87,6 +89,8 @@ pub fn TierRootConfig.new(
     TierRootConfig {
         root_entity
         key_column
+        additional_keys: []
+        child_links: []
         watermark_column
         granularity: .Day
         match_mode: .UniqueIndex
@@ -140,6 +144,10 @@ pub fn TierRootConfig.resolved_view_name(c: TierRootConfig) -> str {
 pub fn compute_tier_contract_hash(cfg: TierRootConfig) -> str {
     let buf = std.bytes.Bytes.with_capacity(256)
     buf.push_str("root:${cfg.root_entity.name}|key:${cfg.key_column}|wm:${cfg.watermark_column}|gran:${cfg.granularity}|")
+    for key in cfg.additional_keys { buf.push_str("key:${key.len()}:${key}|") }
+    for part in cfg.child_links {
+        buf.push_str("link:${part.child}:${part.foreign_key}->${part.parent_key}|")
+    }
     for col in cfg.root_entity.columns {
         buf.push_str("col:${col.name}:${col.store_type};")
     }
@@ -376,21 +384,34 @@ pub fn refresh_tiered_views(
         }
         let hot_select = if cfg.include_hot_child_filter {
             // Semijoin crash guard prevents surfacing orphan hot children whose root was already archived
-            "SELECT ${ch_cols} FROM ${qch} WHERE ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot})${scope_pred}"
+            "SELECT ${ch_cols} FROM ${qch} WHERE ${tier_link(cfg,ch,false)} IN (SELECT ${tier_link(cfg,ch,true)} FROM ${qroot})${scope_pred}"
         } else if !scope_pred.is_empty() {
             let sc_name = ch.shared_root_scope_column ?? ""
             "SELECT ${ch_cols} FROM ${qch} WHERE ${quote_ident(sc_name)} = ${quote_sql_str(cfg.root_entity.name)}"
         } else {
             "SELECT ${ch_cols} FROM ${qch}"
         }
+        let component = if ch.shared_root_scope_column.is_some() { shared_component(cfg,ch) } else { qchv.clone() }
         let ch_sql = if gen_id <= 0 {
-            "CREATE OR REPLACE VIEW ${qchv} AS /* blood_tier_contract:${hash} */ ${hot_select}"
+            "CREATE OR REPLACE VIEW ${component} AS /* blood_tier_contract:${hash} */ ${hot_select}"
         } else {
             let cold_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, gen_id, ch.entity.name)}/**/*.parquet"
-            "CREATE OR REPLACE VIEW ${qchv} AS /* blood_tier_contract:${hash} */ ${hot_select} UNION ALL SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(cold_glob)})"
+            "CREATE OR REPLACE VIEW ${component} AS /* blood_tier_contract:${hash} */ ${hot_select} UNION ALL SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(cold_glob)})"
         }
         let _ = ctx.execute_sql(ch_sql)?
+        if ch.shared_root_scope_column.is_some() {
+            // A public name can itself already be the combined view.
+            let bound = execute_prepared_rows(ctx.connection(),
+                "SELECT 1 FROM duckdb_views() WHERE database_name=current_database() AND schema_name=current_schema() AND view_name=? AND contains(sql, '__blood_tier_arm_') AND contains(upper(sql), 'UNION ALL')",
+                [.Varchar(ch_view_name.clone())])?
+            if bound.is_empty() { let _ = ctx.execute_sql("CREATE OR REPLACE VIEW ${qchv} AS SELECT * FROM ${component}")? }
+        }
     }
+}
+
+priv fn shared_component(cfg: TierRootConfig, ch: TierChildConfig) -> str {
+    let key = "${cfg.root_entity.name.len()}:${cfg.root_entity.name}:${ch.entity.name}"
+    quote_ident("__blood_tier_arm_${std.enc.hex_32(std.hash.blake3(std.bytes.of_str(key).view_of()))}")
 }
 
 // Refresh a combined `*_tiered` view for a shared child table bound by multiple independent tiered roots.
@@ -435,47 +456,26 @@ pub fn refresh_shared_child_tiered_view(
     }
     let combined_hash = std.enc.hex_32(std.hash.blake3(hash_buf.view_of()))
 
-    let qch = quote_ident(child_entity.name)
-    let ch_cols = std.text.join([quote_ident(c.name) for c in child_entity.columns], ", ")
-    let resolved_view = view_name ?? "${child_entity.name}_tiered"
-    let qview = quote_ident(resolved_view)
-
-    let hot_guards: Vec<str> = []
+    let qview = quote_ident(view_name ?? "${child_entity.name}_tiered")
+    // Persist the union over per-root views. Their definitions follow
+    // publication and rollback, including after the database is reopened.
     let arms: Vec<str> = []
     for i in 0..matched_roots.len() {
         let r = matched_roots[i]
         let ch = matched_children[i]
-        let qroot = quote_ident(r.root_entity.name)
-        let guard = match ch.shared_root_scope_column {
-            .Some(sc) => {
-                if r.include_hot_child_filter {
-                    "(${quote_ident(sc)} = ${quote_sql_str(r.root_entity.name)} AND ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot}))"
-                } else {
-                    "(${quote_ident(sc)} = ${quote_sql_str(r.root_entity.name)})"
-                }
-            },
-            .None => {
-                if r.include_hot_child_filter {
-                    "(${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot}))"
-                } else {
-                    "(TRUE)"
-                }
-            },
+        let rec = load_tier_control(ctx,r.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "Shared root is not registered")
+        if rec.contract_hash != compute_tier_contract_hash(r) || rec.archive_uri != r.archive_base_uri {
+            fail ProviderError.new(.TierConflict, "Shared root binding drift")
         }
-        hot_guards.push(move guard)
-
-        if load_tier_control(ctx, r.root_entity.name)? is .Some(rec) && rec.generation_id > 0 {
-            let cold_glob = "${generation_child_parquet(r.archive_base_uri, r.root_entity.name, rec.generation_id, child_entity.name)}/**/*.parquet"
-            arms.push("SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(cold_glob)})")
+        refresh_tiered_views(ctx,r,rec.generation_id)?
+        if ch.shared_root_scope_column.is_none() {
+            let single = quote_ident(ch.view_name ?? "${child_entity.name}_tiered")
+            if single != qview { let _ = ctx.execute_sql("CREATE OR REPLACE VIEW ${qview} AS SELECT * FROM ${single}")? }
+            return
         }
+        arms.push("SELECT * FROM ${shared_component(r,ch)}")
     }
-
-    let hot_arm = "SELECT ${ch_cols} FROM ${qch} WHERE ${std.text.join(hot_guards, " OR ")}"
-    let all_arms: Vec<str> = [move hot_arm]
-    for a in arms {
-        all_arms.push(a.clone())
-    }
-    let view_sql = "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_shared_contract:${combined_hash} */ ${std.text.join(all_arms, " UNION ALL ")}"
+    let view_sql = "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_shared_contract:${combined_hash} */ ${std.text.join(arms, " UNION ALL ")}"
     let _ = ctx.execute_sql(view_sql)?
 }
 
@@ -667,7 +667,8 @@ priv fn archive_tier_range(
                 target: cfg.root_entity.name.clone()
                 duration_us: elapsed_us
                 rows_affected: .None
-                error_message: .Some(err.message.clone())
+                // Engine messages can contain signed URLs, SQL and paths.
+                error_message: .Some("Archive failed (${err.kind})")
             })
             fail err
         },
@@ -769,29 +770,47 @@ priv fn archive_tier_inner(
 
     let qroot = entity_qualified_name(cfg.root_entity)?
     let qwm = quote_ident(cfg.watermark_column)
-    let pred = match from_inclusive {
+    let qctrl = quote_ident(TIER_CONTROL_TABLE)
+    let lower = if from_inclusive.is_some() { from_inclusive.clone() } else { ctrl.watermark_cutoff.clone() }
+    let pred = match lower {
         .Some(lo) => "${qwm} IS NOT NULL AND ${qwm} >= ${quote_sql_str(lo)} AND ${qwm} < ${quote_sql_str(cutoff_exclusive)}",
         .None => "${qwm} IS NOT NULL AND ${qwm} < ${quote_sql_str(cutoff_exclusive)}",
     }
+    // Compare in the lifecycle column's type, never by lexical date order.
+    let persisted = if ctrl.watermark_cutoff is .Some(previous) {
+        let sample = "(SELECT ${qwm} FROM ${qroot} LIMIT 1)"
+        let cmp = execute_prepared_rows(ctx.connection(),
+            "SELECT cast_to_type(?, ${sample}) <= cast_to_type(?, ${sample})",
+            [.Varchar(cutoff_exclusive.clone()), .Varchar(previous.clone())])?
+        if cmp[0][0] is .Bool(true) { previous.clone() } else { cutoff_exclusive.clone() }
+    } else { cutoff_exclusive.clone() }
 
+    validate_tier_identity(cfg.root_entity,tier_keys(cfg),cfg.match_mode is .ExternallyEnforced)?
+    if !get_archive_conflicts(ctx, cfg, 1)?.is_empty() {
+        fail ProviderError.new(.TierConflict, "Resolve conflicting hot and cold keys before archiving '${cfg.root_entity.name}'")
+    }
     let cnt_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qroot} WHERE ${pred}", [])?
     let to_archive = match cnt_rows[0][0] { .Int64(n) if n > 0 => n.to_u64(), _ => 0u64 }
     if to_archive == 0 {
+        if ctrl.watermark_cutoff != .Some(persisted.clone()) {
+            claim_generation(ctx,cfg,ctrl)?
+            let _ = execute_prepared_non_query(ctx.connection(),
+                "UPDATE ${qctrl} SET watermark_cutoff=?, updated_at=CURRENT_TIMESTAMP WHERE root_name=?",
+                [.Varchar(persisted.clone()), .Varchar(cfg.root_entity.name.clone())])?
+            record_publication(ctx,cfg,prev_gen)?
+        }
         let _ = ctx.execute_sql("COMMIT")?
         return TierArchiveResult {
             generation_id: prev_gen
             archived_root_rows: 0
             archived_child_rows: 0
             deleted_hot_rows: 0
-            watermark_cutoff: cutoff_exclusive.clone()
+            watermark_cutoff: move persisted
         }
     }
 
-    if !get_archive_conflicts(ctx, cfg, 1)?.is_empty() {
-        fail ProviderError.new(.TierConflict, "Resolve conflicting hot and cold keys before archiving '${cfg.root_entity.name}'")
-    }
+    check_tier_graph(ctx,cfg,0,pred)?
     // Claim this root before allocating a generation or writing any files.
-    let qctrl = quote_ident(TIER_CONTROL_TABLE)
     claim_generation(ctx, cfg, ctrl)?
     let new_gen = allocate_next_generation_id(ctx, cfg, prev_gen)?
 
@@ -817,11 +836,7 @@ priv fn archive_tier_inner(
         ensure_local_dir_if_path(ch_out_dir)?
         let qch = entity_qualified_name(ch.entity)?
         let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
-        let scope_pred = match ch.shared_root_scope_column {
-            .Some(sc) => " AND ${quote_ident(sc)} = ${quote_sql_str(cfg.root_entity.name)}",
-            .None => "",
-        }
-        let ch_pred = "${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot} WHERE ${pred})${scope_pred}"
+        let ch_pred = tier_child_predicate(cfg,ch,pred)?
         child_deletes.push("DELETE FROM ${qch} WHERE ${ch_pred}")
         let ch_cnt = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qch} WHERE ${ch_pred}", [])?
         if ch_cnt[0][0] is .Int64(n) && n > 0 {
@@ -842,7 +857,7 @@ priv fn archive_tier_inner(
     let _ = execute_prepared_non_query(
         ctx.connection(),
         "UPDATE ${qctrl} SET \"generation_id\" = ?, \"watermark_cutoff\" = ?, \"updated_at\" = CURRENT_TIMESTAMP WHERE \"root_name\" = ?",
-        [.Int64(new_gen), .Varchar(cutoff_exclusive.clone()), .Varchar(cfg.root_entity.name.clone())],
+        [.Int64(new_gen), .Varchar(persisted.clone()), .Varchar(cfg.root_entity.name.clone())],
     )?
 
     // Stage 3: Refresh views to point at new generation
@@ -868,7 +883,7 @@ priv fn archive_tier_inner(
         archived_root_rows: to_archive
         archived_child_rows: archived_children
         deleted_hot_rows: deleted_hot
-        watermark_cutoff: cutoff_exclusive.clone()
+        watermark_cutoff: persisted.clone()
     }
 }
 
@@ -914,12 +929,13 @@ pub fn get_archive_conflicts(
         return []
     }
     let qroot = entity_qualified_name(cfg.root_entity)?
-    let qkey = quote_ident(cfg.key_column)
+    let qkey = tier_key_sql(tier_keys(cfg), "h.")
+    let cold_key = tier_key_sql(tier_keys(cfg), "c.")
     let cold_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, gen_id)}/**/*.parquet"
     let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
     let rows = execute_prepared_rows(
         ctx.connection(),
-        "SELECT h.${qkey} FROM ${qroot} AS h INNER JOIN read_parquet(${quote_sql_str(cold_glob)}${hive_opt}) AS c ON h.${qkey} = c.${qkey} LIMIT ${limit}",
+        "SELECT ${qkey} FROM ${qroot} AS h INNER JOIN read_parquet(${quote_sql_str(cold_glob)}${hive_opt}) AS c ON ${qkey} = ${cold_key} LIMIT ${limit}",
         [],
     )?
     let out: Vec<duckdb.driver.DuckDbValue> = []
@@ -940,8 +956,8 @@ pub fn get_archive_detached_descendants(
     }
     let ch = cfg.children[child_index]
     let qch = entity_qualified_name(ch.entity)?
-    let qfk = quote_ident(ch.parent_fk_column)
-    let qpk = quote_ident(ch.parent_key_column)
+    let qfk = tier_key_sql(link_keys(cfg,ch,false), "c.")
+    let qpk = tier_key_sql(link_keys(cfg,ch,true), "r.")
     let qroot = entity_qualified_name(cfg.root_entity)?
     let scope_pred = match ch.shared_root_scope_column {
         .Some(sc) => " AND c.${quote_ident(sc)} = ${quote_sql_str(cfg.root_entity.name)}",
@@ -949,7 +965,7 @@ pub fn get_archive_detached_descendants(
     }
     let rows = execute_prepared_rows(
         ctx.connection(),
-        "SELECT c.${qfk} FROM ${qch} AS c WHERE NOT EXISTS (SELECT 1 FROM ${qroot} AS r WHERE r.${qpk} = c.${qfk})${scope_pred} LIMIT ${limit}",
+        "SELECT ${qfk} FROM ${qch} AS c WHERE NOT EXISTS (SELECT 1 FROM ${qroot} AS r WHERE ${qpk} = ${qfk})${scope_pred} LIMIT ${limit}",
         [],
     )?
     let out: Vec<duckdb.driver.DuckDbValue> = []
@@ -965,7 +981,7 @@ pub fn reconcile_archive_tier(
     let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     errdefer rollback_best_effort(ctx)
     let _ = capture_archive_recovery_checkpoint(ctx, cfg)?
-    let published = rewrite_archive(ctx, cfg, opts, .None)?
+    let published = rewrite_archive(ctx, cfg, opts, .None, true)?
     let _ = ctx.execute_sql("COMMIT")?
     published
 }
@@ -1035,7 +1051,7 @@ pub fn apply_archive_column(ctx: DbContext, cfg: TierRootConfig, plan: ArchiveCo
         "UPDATE ${qctrl} SET contract_hash = ? WHERE root_name = ?",
         [.Varchar(compute_tier_contract_hash(next)), .Varchar(cfg.root_entity.name.clone())])?
     if ctrl.generation_id > 0 {
-        let _ = rewrite_archive(ctx, next, TierReconcileOptions.default(), .Some(name.clone()))?
+        let _ = rewrite_archive(ctx, next, TierReconcileOptions.default(), .Some(name.clone()), false)?
     } else {
         record_publication(ctx, next, 0)?
         refresh_tiered_views(ctx, next, 0)?
@@ -1049,22 +1065,11 @@ priv fn rewrite_archive(
     cfg: TierRootConfig,
     opts: TierReconcileOptions,
     added_column: Option<str>,
+    reconcile_hot: bool,
 ) -> i64 needs { duckdb.sys.DuckDbApi, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
     let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "No tier control record for '${cfg.root_entity.name}'")
     claim_generation(ctx, cfg, ctrl)?
-    if ctrl.generation_id <= 0 {
-        return 0
-    }
-    if !opts.allow_overwrite_conflicts {
-        let conflicts = get_archive_conflicts(ctx, cfg, 1)?
-        if !conflicts.is_empty() {
-            fail ProviderError.new(
-                .TierConflict,
-                "Reconcile aborted: hot and cold tiers share conflicting key(s) on '${cfg.root_entity.name}'; resolve conflicts or enable allow_overwrite_conflicts",
-            )
-        }
-    }
-
+    if ctrl.generation_id <= 0 && (!reconcile_hot || ctrl.watermark_cutoff.is_none()) { return 0 }
     TierFailureHook.checkpoint("reconcile.before_write")?
 
     let new_gen = allocate_next_generation_id(ctx, cfg, ctrl.generation_id)?
@@ -1079,28 +1084,46 @@ priv fn rewrite_archive(
         }
     }
     let col_list = std.text.join(projection, ", ")
-    let qkey = quote_ident(cfg.key_column)
+    let qkey = tier_key_sql(tier_keys(cfg), "")
 
     // Filter out explicit tombstones (and respect scope_keys when supplied) into immutable Hive-partitioned generation
     let tomb_lits: Vec<str> = []
     for v in opts.tombstones {
-        tomb_lits.push(sql_literal_for_tier(v)?)
+        tomb_lits.push(sql_literal_for_tier(cfg,v)?)
     }
     let scope_lits: Vec<str> = []
     for v in opts.scope_keys {
-        scope_lits.push(sql_literal_for_tier(v)?)
+        scope_lits.push(sql_literal_for_tier(cfg,v)?)
     }
 
-    let where_clause = if tomb_lits.is_empty() {
-        ""
-    } else if scope_lits.is_empty() {
-        " WHERE ${qkey} NOT IN (${std.text.join(tomb_lits, ", ")})"
-    } else {
-        " WHERE NOT (${qkey} IN (${std.text.join(scope_lits, ", ")}) AND ${qkey} IN (${std.text.join(tomb_lits, ", ")}))"
+    let qroot = entity_qualified_name(cfg.root_entity)?
+    let qwm = quote_ident(cfg.watermark_column)
+    let scope = if scope_lits.is_empty() { "TRUE" } else { "${qkey} IN (${std.text.join(scope_lits, ", ")})" }
+    let tomb = if tomb_lits.is_empty() { "FALSE" } else { "(${scope} AND ${qkey} IN (${std.text.join(tomb_lits, ", ")}))" }
+    let cold = if ctrl.generation_id > 0 {
+        "read_parquet(${quote_sql_str(prev_glob)}${hive_opt})"
+    } else { "(SELECT * FROM ${qroot} WHERE FALSE)" }
+    let selected = if reconcile_hot && ctrl.watermark_cutoff is .Some(cutoff) {
+        "${scope} AND NOT ${tomb} AND ${qwm} < ${quote_sql_str(cutoff)}"
+    } else { "FALSE" }
+    let incoming = "SELECT * FROM ${qroot} WHERE ${selected}"
+    if reconcile_hot {
+        check_tier_graph(ctx,cfg,0,selected)?
+        let key_h = tier_key_sql(tier_keys(cfg),"h.")
+        let key_c = tier_key_sql(tier_keys(cfg),"c.")
+        let blocked = if opts.allow_overwrite_conflicts {
+            "h.${qwm} IS DISTINCT FROM c.${qwm} OR h.${qwm} IS NULL OR NOT h.__tier_approved"
+        } else { "TRUE" }
+        let overlaps = execute_prepared_rows(ctx.connection(),
+            "SELECT 1 FROM (SELECT (${selected}) AS __tier_approved, * FROM ${qroot} WHERE ${scope}) h JOIN ${cold} c ON ${key_h}=${key_c} WHERE ${blocked} LIMIT 1", [])?
+        if !overlaps.is_empty() {
+            fail ProviderError.new(.TierConflict, "Unapproved, reopened or moved archive key")
+        }
     }
-
     let out_dir = generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen)
-    let src_sql = "SELECT ${col_list} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt})${where_clause}"
+    let keep = "NOT ${tomb} AND ${qkey} NOT IN (SELECT ${qkey} FROM (${incoming}))"
+    let names = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
+    let src_sql = "SELECT ${col_list} FROM ${cold} WHERE ${keep} UNION ALL SELECT ${names} FROM (${incoming})"
     let written = write_cold_root_parquet(ctx, cfg, src_sql, out_dir, opts.writer.sql()?)?
     let published_gen = if written == 0 { 0i64 } else { new_gen }
 
@@ -1109,12 +1132,26 @@ priv fn rewrite_archive(
         for ch in cfg.children {
             let prev_ch_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id, ch.entity.name)}/**/*.parquet"
             let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
-            let ch_where = " WHERE ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM read_parquet(${quote_sql_str(retained)}${hive_opt}))"
+            let table = entity_qualified_name(ch.entity)?
+            let old = if ctrl.generation_id > 0 { "read_parquet(${quote_sql_str(prev_ch_glob)})" } else { "(SELECT * FROM ${table} WHERE FALSE)" }
+            let parents = "read_parquet(${quote_sql_str(retained)}${hive_opt})"
+            let retained_rows = retained_children(cfg,ch,old,cold,parents)
+            let ids = ch.entity.primary_key_columns()
+            let fresh = "SELECT ${ch_cols} FROM ${table} WHERE ${tier_child_predicate(cfg,ch,selected)?}"
+            let old_id = tier_key_sql(ids,"o.")
+            let new_id = tier_key_sql(ids,"n.")
+            let old_link = tier_key_sql(link_keys(cfg,ch,false),"o.")
+            let new_link = tier_key_sql(link_keys(cfg,ch,false),"n.")
+            let moved = execute_prepared_rows(ctx.connection(),
+                "SELECT 1 FROM (${retained_rows}) o JOIN (${fresh}) n ON ${old_id}=${new_id} WHERE ${old_link} IS DISTINCT FROM ${new_link} LIMIT 1", [])?
+            if !moved.is_empty() { fail ProviderError.new(.TierConflict, "Replayed child belongs to another parent") }
+            let id = tier_key_sql(ids,"")
+            let child_sql = "SELECT ${ch_cols} FROM (${retained_rows}) WHERE ${id} NOT IN (SELECT ${id} FROM (${fresh})) UNION ALL ${fresh}"
             let ch_out_dir = generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen, ch.entity.name)
             ensure_local_dir_if_path(ch_out_dir)?
             let ch_out_file = "${ch_out_dir}/data.parquet"
             let _ = ctx.execute_sql(
-                "COPY (SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)})${ch_where}) TO ${quote_sql_str(ch_out_file)} (FORMAT PARQUET, ${opts.writer.sql()?})",
+                "COPY (${child_sql}) TO ${quote_sql_str(ch_out_file)} (FORMAT PARQUET, ${opts.writer.sql()?})",
             )?
         }
     }
@@ -1127,6 +1164,12 @@ priv fn rewrite_archive(
     )?
     record_publication(ctx, cfg, published_gen)?
     refresh_tiered_views(ctx, cfg, published_gen)?
+    if reconcile_hot {
+        for ch in cfg.children {
+            let _ = ctx.execute_sql("DELETE FROM ${entity_qualified_name(ch.entity)?} WHERE ${tier_child_predicate(cfg,ch,selected)?}")?
+        }
+        let _ = ctx.execute_sql("DELETE FROM ${qroot} WHERE ${selected}")?
+    }
     TierFailureHook.checkpoint("reconcile.after_publication")?
     published_gen
 }
@@ -1160,13 +1203,13 @@ pub fn restore_archive_tier(
     }
 
     let qroot = entity_qualified_name(cfg.root_entity)?
-    let qkey = quote_ident(cfg.key_column)
+    let qkey = tier_key_sql(tier_keys(cfg), "")
     let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
     let prev_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id)}/**/*.parquet"
     let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
     let key_lit_vec: Vec<str> = []
     for v in keys_to_restore {
-        key_lit_vec.push(sql_literal_for_tier(v)?)
+        key_lit_vec.push(sql_literal_for_tier(cfg,v)?)
     }
     let key_lits = std.text.join(key_lit_vec, ", ")
 
@@ -1178,12 +1221,12 @@ pub fn restore_archive_tier(
         let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
         let prev_ch_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id, ch.entity.name)}/**/*.parquet"
         let _ = ctx.execute_sql(
-            "INSERT INTO ${qch} (${ch_cols}) SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qkey} IN (${key_lits}))",
+            "INSERT INTO ${qch} (${ch_cols}) SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${tier_link(cfg,ch,false)} IN (SELECT ${tier_link(cfg,ch,true)} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qkey} IN (${key_lits}))",
         )?
     }
     if restored_roots > 0 {
         let _ = rewrite_archive(
-            ctx, cfg, TierReconcileOptions.default().with_tombstones(keys_to_restore.to_vec()).allowing_overwrite(), .None,
+            ctx, cfg, TierReconcileOptions.default().with_tombstones(keys_to_restore.to_vec()).allowing_overwrite(), .None, false,
         )?
     }
     let _ = ctx.execute_sql("COMMIT")?
@@ -1237,6 +1280,7 @@ priv fn claim_generation(ctx: DbContext, cfg: TierRootConfig, ctrl: TierControlR
     if ctrl.contract_hash != compute_tier_contract_hash(cfg) || ctrl.archive_uri != cfg.archive_base_uri {
         fail ProviderError.new(.TierConflict, "Archive contract or location changed")
     }
+    if ctrl.generation_id > 0 { check_tier_graph(ctx,cfg,ctrl.generation_id,"TRUE")? }
     let qctrl = quote_ident(TIER_CONTROL_TABLE)
     let changed = execute_prepared_non_query(ctx.connection(),
         "UPDATE ${qctrl} SET updated_at = CURRENT_TIMESTAMP WHERE root_name = ? AND generation_id = ?",
@@ -1317,7 +1361,7 @@ pub fn publish_archive_retention_with_hook(
             ensure_local_dir_if_path(ch_out_dir)?
             let ch_out_file = "${ch_out_dir}/data.parquet"
             let _ = ctx.execute_sql(
-                "COPY (SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM read_parquet(${quote_sql_str(new_root_glob)}${hive_opt}))) TO ${quote_sql_str(ch_out_file)} (FORMAT PARQUET, COMPRESSION ZSTD)",
+                "COPY (SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${tier_link(cfg,ch,false)} IN (SELECT ${tier_link(cfg,ch,true)} FROM read_parquet(${quote_sql_str(new_root_glob)}${hive_opt}))) TO ${quote_sql_str(ch_out_file)} (FORMAT PARQUET, COMPRESSION ZSTD)",
             )?
         }
     }
@@ -1472,7 +1516,21 @@ priv fn ensure_local_dir_if_path(path: str) needs { std.sys.Fs } fails { Provide
 }
 
 // Fail-closed SQL literal formatter for tier tombstones/restore/scope keys (never silently emits NULL into NOT IN).
-priv fn sql_literal_for_tier(val: duckdb.driver.DuckDbValue) -> str fails { ProviderError } {
+priv fn sql_literal_for_tier(cfg: TierRootConfig, val: duckdb.driver.DuckDbValue) -> str fails { ProviderError } {
+    let keys = tier_keys(cfg)
+    if val is .Struct(fields) {
+        if fields.len() != keys.len() { fail ProviderError.new(.ModelValidation,"Incorrect archive key width") }
+        let parts: Vec<str> = []
+        for i in 0..fields.len() {
+            if fields[i].name != keys[i] && fields[i].name != "k${i}" {
+                fail ProviderError.new(.ModelValidation,"Incorrect archive key component order")
+            }
+            parts.push("k${i} := ${format_quack_sql_literal(fields[i].value)?}")
+            if fields[i].value is .Null { fail ProviderError.new(.ModelValidation, "NULL component of archive key") }
+        }
+        return "struct_pack(${std.text.join(parts, ", ")})"
+    }
+    if keys.len() != 1 { fail ProviderError.new(.ModelValidation,"Expected a composite archive key") }
     if val is .Null {
         fail ProviderError.new(.ModelValidation, "Tier key list (tombstones / restore / scope) cannot contain NULL")
     }
@@ -1501,7 +1559,12 @@ pub fn compact_archive(ctx: DbContext, cfg: TierRootConfig, writer: ArchiveWrite
     needs { duckdb.sys.DuckDbApi, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
     let opts = TierReconcileOptions.default()
     opts.writer = writer
-    reconcile_archive_tier(ctx, cfg, opts)?
+    let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    errdefer rollback_best_effort(ctx)
+    let _ = capture_archive_recovery_checkpoint(ctx,cfg)?
+    let published = rewrite_archive(ctx,cfg,opts,.None,false)?
+    let _ = ctx.execute_sql("COMMIT")?
+    published
 }
 
 @derive(Copy, Eq, Show)

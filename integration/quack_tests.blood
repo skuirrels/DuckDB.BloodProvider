@@ -69,6 +69,40 @@ priv fn remote_roundtrip(port: u16) needs { duckdb.sys.DuckDbApi, std.Unsafe, Db
     assert ctx.save_changes(mut tracker)?.inserted == 1
     let persisted = ctx.execute_query(QueryBuilder.from_table("events").filter(col("label").eq(lit_str("tracked"))).select([select_expr(col("id"))]))?.collect_and_close()?
     assert persisted[0][0] is .Int64(id) && tracker.entry(index).get("id") is .Some(.Int64(key)) && key == id
+    let _ = ctx.execute_sql("BEGIN")?
+    tracker.set_value(index,"label",.Varchar("transactional"))?
+    assert ctx.save_changes(mut tracker)?.updated == 1
+    assert ctx.in_transaction()?
+    let _ = ctx.execute_sql("ROLLBACK")?
+    assert fresh.query("SELECT count(*) FROM events WHERE label='tracked'")?[0][0] is .Int64(1)
+    let retrying = QuackClient.open(server.client_options("retrying").with_retry_on_failure(2,1))?
+    defer retrying.close()
+    assert remote_sequence(retrying,"events","id")? is .Some("ids")
+    let inserted = retrying.bulk_insert_with_keys("events",["id","label"],
+        [[.Null,.Varchar("generated")],[.Int64(-7),.Varchar("explicit")]],"id")?
+    assert inserted.len() == 2 && inserted[1] is .Int64(-7)
+    assert values_equal(inserted[0],retrying.query("SELECT id FROM events WHERE label='generated'")?[0][0])
+    let _ = retrying.query("BEGIN")?
+    let _ = retrying.bulk_insert_with_keys("events",["label"],[[.Varchar("discard")]],"id")?
+    let _ = retrying.query("ROLLBACK")?
+    assert fresh.query("SELECT count(*) FROM events WHERE label='discard'")?[0][0] is .Int64(0)
+    let broken = try retrying.bulk_insert_with_keys("events",["label"],[[.Varchar("uncommitted")],[.Varchar("explicit")]],"id")
+    assert broken.is_err()
+    assert fresh.query("SELECT count(*) FROM events WHERE label='uncommitted'")?[0][0] is .Int64(0)
+    let attempts = 0u64
+    let result = remote_write(retrying) { =>
+        attempts = attempts+1
+        try {
+            let _ = retrying.query("INSERT INTO events(label) VALUES ('replayed')")?
+            if attempts == 1 {
+                let conflict = ProviderError.new(.Driver,"injected write conflict")
+                fail ProviderError { write_conflict: true, ..conflict }
+            }
+            attempts
+        }
+    }?
+    assert result == 2
+    assert fresh.query("SELECT count(*) FROM events WHERE label='replayed'")?[0][0] is .Int64(1)
     let snapshot = fresh.diagnostics()?
     assert snapshot.active_sessions > 0 && !snapshot.active_servers.is_empty()
     let _ = ctx.execute_sql("BEGIN")?

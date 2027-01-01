@@ -27,6 +27,7 @@ pub struct ColumnDef {
     pub is_concurrency_token: bool
     pub value_gen: ValueGenStrategy
     pub default_sql: Option<str>
+    pub computed_sql: Option<str>
     pub collation: Option<str>
     pub is_foreign_key: bool
     pub struct_path: Vec<str>
@@ -41,6 +42,7 @@ pub fn ColumnDef.new(move name: str, move store_type: str) -> ColumnDef {
         is_concurrency_token: false
         value_gen: .None
         default_sql: .None
+        computed_sql: .None
         collation: .None
         is_foreign_key: false
         struct_path: []
@@ -65,6 +67,10 @@ pub fn ColumnDef.with_hilo(move c: ColumnDef) -> ColumnDef {
 
 pub fn ColumnDef.with_default_sql(move c: ColumnDef, move expr_sql: str) -> ColumnDef {
     ColumnDef { value_gen: .DefaultSql, default_sql: .Some(move expr_sql), ..c }
+}
+
+pub fn ColumnDef.with_computed_sql(move c: ColumnDef, move expr: str) -> ColumnDef {
+    ColumnDef { value_gen: .Computed, computed_sql: .Some(move expr), default_sql: .None, ..c }
 }
 
 pub fn ColumnDef.as_computed(move c: ColumnDef) -> ColumnDef {

@@ -483,6 +483,17 @@ priv fn emit_expr(mut st: SqlBuildState, expr: SqlExpr) fails { ProviderError } 
                 st.buf.push_str(c)
             }
         },
+        .StructUpdate { base, field, value } => {
+            st.buf.push_str("struct_update(")
+            emit_expr(mut st,base.view())?
+            st.buf.push_str(", ${quote_ident(field)} := cast_to_type(")
+            emit_expr(mut st,value.view())?
+            // Resolve the original leaf as well. A typo must fail binding
+            // instead of silently adding a field discarded on assignment.
+            st.buf.push_str(", (")
+            emit_expr(mut st,base.view())?
+            st.buf.push_str(").${quote_ident(field)}))")
+        },
         .StructField { base, field } => {
             st.buf.push_str("(")
             emit_expr(mut st, base.view())?

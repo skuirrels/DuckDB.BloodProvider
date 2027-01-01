@@ -15,14 +15,37 @@ pub struct ArchiveFile {
     pub sha256: str
 }
 
+// Keep location and object names out of portable checkpoints and plans.
+// The private publication catalogue still checks exact paths and bytes.
+@derive(Eq, Show)
+pub struct ArchiveFileEvidence {
+    pub path_hash: str
+    pub bytes: i64
+    pub rows: i64
+    pub sha256: str
+}
+
+priv fn archive_path_hash(path: str) -> str {
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(path).view_of()))
+}
+
+priv fn checkpoint_evidence(files: Vec<ArchiveFile>) -> Vec<ArchiveFileEvidence> {
+    [ArchiveFileEvidence {
+        path_hash: archive_path_hash(f.relative_path)
+        bytes: f.bytes
+        rows: f.rows
+        sha256: f.sha256.clone()
+    } for f in files]
+}
+
 @derive(Eq, Show)
 pub struct ArchiveRecoveryCheckpoint {
     pub root_name: str
     pub generation_id: i64
     pub watermark_cutoff: Option<str>
     pub contract_hash: str
-    pub archive_uri: str
-    pub files: Vec<ArchiveFile>
+    pub location_hash: str
+    pub files: Vec<ArchiveFileEvidence>
     pub fingerprint: str
 }
 
@@ -87,6 +110,7 @@ priv fn record_publication(ctx: DbContext, cfg: TierRootConfig, gen: i64)
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "Missing publication")
     if ctrl.generation_id != gen { fail ProviderError.new(.TierConflict, "Archive generation changed") }
+    if gen > 0 { check_tier_graph(ctx,cfg,gen,"TRUE")? }
     let files = archive_files(ctx, cfg, gen)?
     let hash = archive_fingerprint(cfg, gen, ctrl.watermark_cutoff, files)
     let _ = ctx.execute_sql("CREATE TABLE IF NOT EXISTS __duckdb_tier_publications(root_name VARCHAR, archive_uri VARCHAR, generation_id BIGINT, fingerprint VARCHAR, catalogue VARCHAR, active BOOLEAN, PRIMARY KEY(root_name, archive_uri, generation_id))")?
@@ -123,8 +147,8 @@ pub fn capture_archive_recovery_checkpoint(ctx: DbContext, cfg: TierRootConfig) 
         generation_id: ctrl.generation_id
         watermark_cutoff: ctrl.watermark_cutoff
         contract_hash: ctrl.contract_hash
-        archive_uri: ctrl.archive_uri
-        files: move files
+        location_hash: archive_path_hash(ctrl.archive_uri)
+        files: checkpoint_evidence(files)
         fingerprint: move hash
     }
 }
@@ -132,20 +156,20 @@ pub fn capture_archive_recovery_checkpoint(ctx: DbContext, cfg: TierRootConfig) 
 pub fn plan_archive_recovery(ctx: DbContext, cfg: TierRootConfig, checkpoint: ArchiveRecoveryCheckpoint) -> ArchiveRecoveryPlan
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let gen = checkpoint.generation_id
-    if checkpoint.root_name != cfg.root_entity.name || checkpoint.archive_uri != cfg.archive_base_uri ||
+    if checkpoint.root_name != cfg.root_entity.name || checkpoint.location_hash != archive_path_hash(cfg.archive_base_uri) ||
         checkpoint.contract_hash != compute_tier_contract_hash(cfg) || gen < 0 {
         fail ProviderError.new(.TierConflict, "Recovery checkpoint target changed")
     }
     let current = load_tier_control(ctx, cfg.root_entity.name)?
     if current is .Some(c) && (c.generation_id != gen || c.watermark_cutoff != checkpoint.watermark_cutoff ||
-        c.contract_hash != checkpoint.contract_hash || c.archive_uri != checkpoint.archive_uri) {
+        c.contract_hash != checkpoint.contract_hash || c.archive_uri != cfg.archive_base_uri) {
         fail ProviderError.new(.TierConflict, "Recovery would replace a different publication")
     }
     if active_publication(ctx, cfg)? is .Some(hash) && hash != checkpoint.fingerprint {
         fail ProviderError.new(.TierConflict, "Superseded recovery checkpoint")
     }
     let files = archive_files(ctx, cfg, gen)?
-    if checkpoint.files != files || checkpoint.fingerprint != archive_fingerprint(cfg, gen, checkpoint.watermark_cutoff, files) {
+    if checkpoint.files != checkpoint_evidence(files) || checkpoint.fingerprint != archive_fingerprint(cfg, gen, checkpoint.watermark_cutoff, files) {
         fail ProviderError.new(.TierConflict, "Recovery evidence changed")
     }
     ArchiveRecoveryPlan {

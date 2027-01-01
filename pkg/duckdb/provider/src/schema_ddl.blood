@@ -44,7 +44,11 @@ pub fn generate_create_table_sql(entity: EntityMeta, caps: EngineCapabilities) -
         def.push_str(quote_ident(col.name))
         def.push_str(" ")
         def.push_str(col.store_type)
-        if !col.nullable && caps.supports_schema_constraints {
+        if col.value_gen is .Computed {
+            let expr = col.computed_sql ?? fail ProviderError.new(.ModelValidation, "Creating a computed column requires with_computed_sql")
+            if expr.trim().is_empty() { fail ProviderError.new(.ModelValidation, "Empty computed expression") }
+            def.push_str(" GENERATED ALWAYS AS (${expr}) VIRTUAL")
+        } else if !col.nullable && caps.supports_schema_constraints {
             def.push_str(" NOT NULL")
         }
         if col.value_gen is .AutoIncrement && caps.supports_sequences {

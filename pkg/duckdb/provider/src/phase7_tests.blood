@@ -282,15 +282,15 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
         assert cp.generation_id == 1
 
         // 4. Deterministic crash injection via TierFailureHook at archive.before_hot_delete
-        let _ = ctx.execute_sql("INSERT INTO \"orders\" VALUES (4, DATE '2026-02-20', 400.0)")?
+        let _ = ctx.execute_sql("INSERT INTO \"orders\" VALUES (4, DATE '2026-03-01', 400.0)")?
         let crash_res = try { provide { FailAtStage("archive.before_hot_delete") } {
-            archive_tier(ctx, cfg, "2026-03-01")?
+            archive_tier(ctx, cfg, "2026-03-02")?
         } }
         assert crash_res.is_err()
         // Rollback keeps the previous generation active. Retry skips the abandoned files.
         assert capture_archive_recovery_checkpoint(ctx, cfg)?.generation_id == cp.generation_id
         assert get_archive_conflicts(ctx, cfg, 10)?.is_empty()
-        let retry = provide { TierFailureHook.Noop } { archive_tier(ctx, cfg, "2026-03-01")? }
+        let retry = provide { TierFailureHook.Noop } { archive_tier(ctx, cfg, "2026-03-02")? }
         assert retry.archived_root_rows == 1
         assert retry.generation_id == 3
         // Create a real late-arrival conflict to exercise the independent reconcile guard.
@@ -328,8 +328,8 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
         assert hot_after_restore[0][0] is .Int64(2) // orders #2 and #3 now hot
 
         // 6. Retention planning & publish + remote purge rejection
-        // Order #4 (2026-02-20) is the last cold row -> dropping it cleanly transitions cold view to gen 0 (hot-only)
-        let ret_plan = plan_archive_retention(ctx, cfg, "2026-02-25")?
+        // Order #4 (2026-03-01) is the last cold row -> dropping it cleanly transitions cold view to gen 0 (hot-only)
+        let ret_plan = plan_archive_retention(ctx, cfg, "2026-03-02")?
         assert ret_plan.rows_to_drop == 1
         let gen_after_ret = publish_archive_retention(ctx, cfg, ret_plan)?
         assert gen_after_ret == 0

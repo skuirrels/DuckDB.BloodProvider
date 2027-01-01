@@ -175,7 +175,9 @@ pub fn QuackClient.open_with_models(opts: QuackClientOptions, move models: Model
     if !endpoint.starts_with("quack:") || opts.connection_name.trim().is_empty() || token.is_empty() {
         fail ProviderError.new(.InvalidOption, "Invalid Quack client configuration")
     }
-    let host = DbContext.open_with_models(ProviderOptions.in_memory().with_profile(.Quack).with_extension("quack", .LoadOnly), move models)?
+    let provider = ProviderOptions.in_memory().with_profile(.Quack).with_extension("quack", .LoadOnly)
+    if opts.retry is .Some((count,delay)) { provider = provider.with_retry_on_failure(count,delay) }
+    let host = DbContext.open_with_models(move provider, move models)?
     errdefer host.close()
     let catalog = quote_ident(opts.connection_name)
     // Only an exact loopback host and numeric port may use plaintext.
@@ -244,12 +246,144 @@ pub fn QuackClient.diagnostics(c: QuackClient) -> QuackDiagnosticsSnapshot
     capture_quack_diagnostics(c.catalog, name, servers, n.to_u64(), latency, events)
 }
 
+// Only replay a transaction that we started and positively rolled back.
+// In particular a transport failure at COMMIT cannot prove non-publication.
+priv fn remote_write<R>(c: QuackClient, body: () -> Result<R,ProviderError>) -> R
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let opts = c.host.options().to_owned()
+    if !opts.enable_retry_on_failure || c.host.in_transaction()? { return body()? }
+    let retries = 0u32
+    loop {
+        match try remote_write_attempt(c,body) {
+            .Ok(value) => return value,
+            .Err(err) => {
+                if !err.is_write_conflict() || retries >= opts.max_retry_count { fail err }
+                retries = retries+1
+                busy_wait_us(compute_backoff_ms(retries,opts.max_retry_delay_ms)*1000)
+            },
+        }
+    }
+}
+
+priv fn remote_write_attempt<R>(c: QuackClient, body: () -> Result<R,ProviderError>) -> R
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let _ = c.query("BEGIN")?
+    match body() {
+        .Ok(result) => {
+            let _ = c.query("COMMIT") catch { err => {
+                rollback_best_effort(c.host)
+                fail ProviderError { write_conflict: false, ..err }
+            } }
+            move result
+        },
+        .Err(err) => {
+            if (try c.query("ROLLBACK")).is_err() {
+                fail ProviderError { write_conflict: false, ..err }
+            }
+            fail err
+        },
+    }
+}
+
+// Omit the key column, or use NULL to request the remote default for
+// individual rows. Keep explicit keys and return one key per input row.
+pub fn QuackClient.bulk_insert_with_keys(c: QuackClient, table: str, columns: [str],
+    rows: [Vec<duckdb.driver.DuckDbValue>], key: str) -> Vec<duckdb.driver.DuckDbValue>
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if rows.is_empty() { return [] }
+    validate_remote_batch(columns,rows)?
+    validate_remote_literals(rows)?
+    let key_index: Option<u64> = .None
+    for i in 0..columns.len() {
+        if std.text.ascii_lower_str(columns[i]) == std.text.ascii_lower_str(key) { key_index = .Some(i) }
+    }
+    let names = std.text.join([quote_ident(name) for name in columns], ", ")
+    remote_write(c) { =>
+        try insert_remote_keys(c,table,names,rows,key,key_index)
+    }?
+}
+
+// Reserve sequence defaults in batches on the server session. Only
+// accept a simple nextval literal and re-quote the name. Non-sequence
+// defaults and shadowed tables use ordered single-row RETURNING instead.
+priv fn remote_sequence(c: QuackClient, table: str, key: str) -> Option<str>
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let target = quote_sql_str(table)
+    let result = c.query("SELECT column_default FROM duckdb_columns() WHERE database_name=current_database() AND schema_name=current_schema() AND lower(table_name)=lower(${target}) AND lower(column_name)=lower(${quote_sql_str(key)}) AND NOT EXISTS (SELECT 1 FROM duckdb_tables() WHERE temporary AND lower(table_name)=lower(${target}))")?
+    if result.len() != 1 { return .None }
+    let .Varchar(expr) = result[0][0] else { return .None }
+    let prefix = "nextval('"
+    if !expr.starts_with(prefix) || !expr.ends_with("')") || expr.len() <= prefix.len()+2 { return .None }
+    let name = expr[prefix.len()..(expr.len()-2)]
+    if name.contains("'") { return .None }
+    .Some(name.clone())
+}
+
+priv fn insert_remote_keys(c: QuackClient, table: str, names: str, rows: [Vec<duckdb.driver.DuckDbValue>],
+    key: str, index: Option<u64>) -> Vec<duckdb.driver.DuckDbValue>
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let owned = !c.host.in_transaction()?
+    if owned { let _ = c.query("BEGIN")? }
+    errdefer { if owned { rollback_best_effort(c.host) } }
+    let keys: Vec<duckdb.driver.DuckDbValue> = []
+    let sequence = remote_sequence(c,table,key)?
+    let columns = if index.is_none() { "${names}, ${quote_ident(key)}" } else { names.clone() }
+    let offset = 0u64
+    while offset < rows.len() {
+        if sequence is .Some(seq) {
+            let start = offset
+            let missing = 0u64
+            while offset < rows.len() && offset-start < c.host.options().max_batch_size {
+                if index is .None || (index is .Some(i) && rows[offset][i] is .Null) { missing = missing+1 }
+                offset = offset+1
+            }
+            let reserved = c.query("SELECT cast_to_type(nextval(${quote_sql_str(seq)}), (SELECT ${quote_ident(key)} FROM ${quote_ident(table)} LIMIT 1)) FROM range(${missing})")?
+            if reserved.len() != missing { fail ProviderError.new(.ConcurrencyConflict, "Incomplete remote sequence reservation") }
+            let batch: Vec<Vec<duckdb.driver.DuckDbValue>> = []
+            let used = 0u64
+            for r in start..offset {
+                let row = rows[r].clone()
+                if index is .Some(i) && !(row[i] is .Null) {
+                    keys.push(row[i].clone())
+                } else {
+                    let generated = reserved[used][0].clone()
+                    keys.push(generated.clone())
+                    if index is .Some(k) { vec_set(mut row,k,move generated)? } else { row.push(move generated) }
+                    used = used+1
+                }
+                batch.push(move row)
+            }
+            remote_chunks(c,quote_ident(table),columns,batch.view_of(),false)?
+            continue
+        }
+        let row = rows[offset]
+        offset = offset+1
+        let values: Vec<str> = []
+        for i in 0..row.len() {
+            if index is .Some(k) && k == i && row[i] is .Null { values.push("DEFAULT") }
+            else { values.push(format_quack_sql_literal(row[i])?) }
+        }
+        let result = c.query("INSERT INTO ${quote_ident(table)} (${names}) VALUES (${std.text.join(values,", ")}) RETURNING ${quote_ident(key)}")?
+        if result.len() != 1 || result[0][0] is .Null { fail ProviderError.new(.ConcurrencyConflict,"Missing generated remote key") }
+        keys.push(result[0][0].clone())
+    }
+    if owned { let _ = c.query("COMMIT")? }
+    move keys
+}
+
 pub fn QuackClient.bulk_insert(c: QuackClient, table: str, columns: [str], rows: [Vec<duckdb.driver.DuckDbValue>])
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let _ = c.bulk_insert_with_strategy(table, columns, rows)?
 }
 
 pub fn QuackClient.bulk_insert_with_strategy(c: QuackClient, table: str, columns: [str], rows: [Vec<duckdb.driver.DuckDbValue>])
+    -> RemoteBulkInsertStrategy needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    remote_write(c) { =>
+        try c.bulk_insert_with_strategy_attempt(table,columns,rows)
+    }?
+}
+
+priv fn QuackClient.bulk_insert_with_strategy_attempt(c: QuackClient, table: str, columns: [str], rows: [Vec<duckdb.driver.DuckDbValue>])
     -> RemoteBulkInsertStrategy needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     if rows.is_empty() { return .MultiRowValuesFallback }
     validate_remote_batch(columns, rows)?
@@ -329,6 +463,14 @@ priv fn remote_chunks(c: QuackClient, target: str, names: str, rows: [Vec<duckdb
 pub fn QuackClient.upsert(c: QuackClient, table: str, columns: [str], rows: [Vec<duckdb.driver.DuckDbValue>],
     conflicts: [str], returning: [str]) -> Vec<Vec<duckdb.driver.DuckDbValue>>
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    remote_write(c) { =>
+        try c.upsert_attempt(table,columns,rows,conflicts,returning)
+    }?
+}
+
+priv fn QuackClient.upsert_attempt(c: QuackClient, table: str, columns: [str], rows: [Vec<duckdb.driver.DuckDbValue>],
+    conflicts: [str], returning: [str]) -> Vec<Vec<duckdb.driver.DuckDbValue>>
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     if rows.is_empty() { return [] }
     validate_remote_batch(columns, rows)?
     if conflicts.is_empty() || returning.is_empty() { fail ProviderError.new(.InvalidOption, "Expected conflict and readback columns") }
@@ -385,6 +527,7 @@ pub fn QuackClient.close(move c: QuackClient) needs { duckdb.sys.DuckDbApi } {
 
 @derive(Eq)
 pub struct QuackClientOptions {
+    pub retry: Option<(u32,u64)>
     pub connection_name: str
     pub endpoint: str
     pub auth_token: Option<str>
@@ -392,10 +535,15 @@ pub struct QuackClientOptions {
 
 pub fn QuackClientOptions.new(move connection_name: str, move endpoint: str) -> QuackClientOptions {
     QuackClientOptions {
+        retry: .None
         connection_name
         endpoint
         auth_token: .None
     }
+}
+
+pub fn QuackClientOptions.with_retry_on_failure(move o: QuackClientOptions, count: u32, delay_ms: u64) -> QuackClientOptions {
+    QuackClientOptions { retry: .Some((count,delay_ms)), ..o }
 }
 
 pub fn QuackClientOptions.with_auth_token(move o: QuackClientOptions, move token: str) -> QuackClientOptions {
