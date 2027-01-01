@@ -312,11 +312,15 @@ priv fn remote_sequence(c: QuackClient, table: str, key: str) -> Option<str>
     let result = c.query("SELECT column_default FROM duckdb_columns() WHERE database_name=current_database() AND schema_name=current_schema() AND lower(table_name)=lower(${target}) AND lower(column_name)=lower(${quote_sql_str(key)}) AND NOT EXISTS (SELECT 1 FROM duckdb_tables() WHERE temporary AND lower(table_name)=lower(${target}))")?
     if result.len() != 1 { return .None }
     let .Varchar(expr) = result[0][0] else { return .None }
+    sequence_default_name(expr)
+}
+
+priv fn sequence_default_name(expr: str) -> Option<str> {
     let prefix = "nextval('"
     if !expr.starts_with(prefix) || !expr.ends_with("')") || expr.len() <= prefix.len()+2 { return .None }
-    let name = expr[prefix.len()..(expr.len()-2)]
-    if name.contains("'") { return .None }
-    .Some(name.clone())
+    let name = expr[prefix.len()..(expr.len()-2)].clone()
+    if name.replace("''","").contains("'") { return .None }
+    .Some(name.replace("''","'"))
 }
 
 priv fn insert_remote_keys(c: QuackClient, table: str, names: str, rows: [Vec<duckdb.driver.DuckDbValue>],

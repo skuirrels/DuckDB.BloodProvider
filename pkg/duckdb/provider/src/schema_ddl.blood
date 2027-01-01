@@ -31,7 +31,7 @@ pub fn generate_create_table_sql(entity: EntityMeta, caps: EngineCapabilities) -
         for col in entity.columns {
             if col.value_gen is .AutoIncrement {
                 let seq = sequence_name_for(table, col.name)
-                stmts.push("CREATE SEQUENCE IF NOT EXISTS ${quote_ident(seq)} START 1")
+                stmts.push("CREATE SEQUENCE IF NOT EXISTS ${qualified_table_name(schema,seq)} START 1")
             }
         }
     }
@@ -54,7 +54,10 @@ pub fn generate_create_table_sql(entity: EntityMeta, caps: EngineCapabilities) -
         if col.value_gen is .AutoIncrement && caps.supports_sequences {
             let seq = sequence_name_for(table, col.name)
             def.push_str(" DEFAULT nextval(")
-            def.push_str(quote_sql_str(seq))
+            let target = if schema.is_some() || seq.contains(".") || seq.contains("\"") {
+                qualified_table_name(schema,seq)
+            } else { seq.clone() }
+            def.push_str(quote_sql_str(target))
             def.push_str(")")
         } else if col.default_sql is .Some(dsql) && caps.supports_sql_default_expressions {
             def.push_str(" DEFAULT ")
@@ -80,7 +83,7 @@ pub fn generate_create_table_sql(entity: EntityMeta, caps: EngineCapabilities) -
             let fk_cols = std.text.join([quote_ident(c) for c in fk.columns], ", ")
             let ref_cols = std.text.join([quote_ident(c) for c in fk.principal_columns], ", ")
             // DuckDB enforces FKs with NO ACTION / RESTRICT only (no CASCADE)
-            col_defs.push("FOREIGN KEY (${fk_cols}) REFERENCES ${quote_ident(fk.principal_table)} (${ref_cols})")
+            col_defs.push("FOREIGN KEY (${fk_cols}) REFERENCES ${qualified_table_name(schema,fk.principal_table)} (${ref_cols})")
         }
     }
 
@@ -100,15 +103,46 @@ pub fn generate_create_table_sql(entity: EntityMeta, caps: EngineCapabilities) -
     stmts
 }
 
-pub fn DbContext.ensure_created(ctx: DbContext) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    let executed: u64 = 0
-    for ent in ctx.models().entities {
-        let stmts = generate_create_table_sql(ent, ctx.capabilities())?
-        for sql in stmts {
-            let _ = ctx.execute_sql(sql)?
-            executed = executed + 1
-        }
+// DuckDB physical foreign keys reference a table in the same schema.
+priv fn references_table(child: EntityMeta, fk: ForeignKeyDef, parent: EntityMeta) -> bool {
+    if fk.is_struct_fk { return false }
+    if child.source is .Physical { schema, .. } && parent.source is .Physical { schema: other, table } {
+        return schema == other && std.text.ascii_lower_str(table) == std.text.ascii_lower_str(fk.principal_table)
     }
+    false
+}
+
+pub fn DbContext.ensure_created(ctx: DbContext) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    // Sort only physical FK dependencies present in the model. A referenced
+    // table may also have been provisioned independently of this registry.
+    let entities = ctx.models().entities
+    let ordered: Vec<u64> = []
+    let done = Set.new<u64>()
+    let caps = ctx.capabilities()
+    while ordered.len() < entities.len() {
+        let before = ordered.len()
+        for i in 0..entities.len() {
+            if done.contains(i) { continue }
+            let ent = entities[i]
+            let blocked = false
+            if caps.supports_schema_constraints {
+                for fk in ent.foreign_keys {
+                    if fk.is_struct_fk { continue }
+                    for j in 0..entities.len() {
+                        if i == j || done.contains(j) { continue }
+                        if references_table(ent,fk,entities[j]) { blocked = true }
+                    }
+                }
+            }
+            if !blocked {
+                let _ = done.insert(i)
+                ordered.push(i)
+            }
+        }
+        if before == ordered.len() { fail ProviderError.new(.ModelValidation,"Cyclic schema foreign keys") }
+    }
+    let executed: u64 = 0
+    for index in ordered { executed = executed + ctx.ensure_entity_created(entities[index])? }
     executed
 }
 

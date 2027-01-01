@@ -231,6 +231,21 @@ pub fn DbContext.bulk_insert_typed_with_default_key<T: std.Clone>(
     fail ProviderError.new(.ModelValidation,"Expected a primary key with an SQL default")
 }
 
+// Legacy tables may use a shared sequence in the default schema or a
+// custom sequence. Read the actual default and never execute arbitrary SQL
+// from metadata. nextval receives only the re-quoted sequence identifier.
+priv fn live_sequence(ctx: DbContext, schema: Option<str>, table: str, column: str) -> str
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let target = match schema { .Some(s) => quote_sql_str(s), .None => "current_schema()" }
+    let rows = execute_prepared_rows(ctx.connection(),
+        "SELECT column_default FROM duckdb_columns() WHERE database_name=current_database() AND lower(schema_name)=lower(${target}) AND lower(table_name)=lower(?) AND lower(column_name)=lower(?)",
+        [.Varchar(table.clone()),.Varchar(column.clone())])?
+    if rows.len() == 1 && rows[0][0] is .Varchar(expr) && sequence_default_name(expr) is .Some(name) {
+        return name.clone()
+    }
+    fail ProviderError.new(.ModelValidation,"Expected an unambiguous sequence default for ${table}.${column}")
+}
+
 priv fn reserve_bulk_keys(
     ctx: DbContext,
     ent: EntityMeta,
@@ -255,8 +270,7 @@ priv fn reserve_bulk_keys(
                         "BulkInsert key reservation for AutoIncrement column '${col.name}' is not supported on ${caps.profile}",
                     )
                 }
-                let seq = sequence_name_for(table, col.name)
-                let qseq = quote_ident(seq)
+                let qseq = live_sequence(ctx,schema,table,col.name)?
                 let offset: u64 = 0
                 while offset < missing_indices.len() {
                     let rem = missing_indices.len() - offset
@@ -310,6 +324,13 @@ priv fn upsert_partition(keys: Vec<str>, ord: str, mode: UpsertMatchMode) -> str
     if !(mode is .LogicalKeyMerge) { return names }
     let nulls = std.text.join(["${quote_ident(k)} IS NULL" for k in keys]," OR ")
     "${names}, CASE WHEN ${nulls} THEN ${ord} END"
+}
+
+priv fn upsert_batch_rows(width: u64, requested: Option<u64>) -> u64 {
+    let budget = UPSERT_DEFAULT_CELL_BUDGET / width
+    if budget == 0 { return 1 }
+    if requested is .Some(limit) && limit < budget { return limit }
+    budget
 }
 
 priv fn upsert_columns(ent: EntityMeta, conflict: Vec<str>, primary: Vec<str>) -> (Vec<ColumnDef>, Vec<str>, Vec<str>) {
@@ -465,12 +486,7 @@ priv fn upsert_attempt(
         fail ProviderError.new(.ModelValidation, "Upsert on '${ent.name}' has no stageable columns")
     }
 
-    let ncols = staged_cols.len()
-    let budget_rows = UPSERT_DEFAULT_CELL_BUDGET / ncols
-    let chunk_size = match upsert_opts.batch_size {
-        .Some(bs) => bs,
-        .None => if budget_rows > 0 { budget_rows } else { 1u64 },
-    }
+    let chunk_size = upsert_batch_rows(staged_cols.len(),upsert_opts.batch_size)
 
     let use_merge = (upsert_opts.match_mode is .LogicalKeyMerge | .StrictLogicalKeyMerge) || (caps.upsert_strategy is .Merge)
     let needs_dedup = !(upsert_opts.input_mode is .DistinctConflictTargets)
@@ -926,8 +942,7 @@ pub fn DbContext.bulk_insert_typed_with_keys<T>(
                         "BulkInsert key reservation for AutoIncrement column '${col.name}' is not supported on ${caps.profile}",
                     )
                 }
-                let seq = sequence_name_for(table, col.name)
-                let qseq = quote_ident(seq)
+                let qseq = live_sequence(ctx,schema,table,col.name)?
                 let offset: u64 = 0
                 while offset < missing_indices.len() {
                     let rem = missing_indices.len() - offset
@@ -1082,12 +1097,7 @@ priv fn upsert_typed_attempt<T>(
         fail ProviderError.new(.ModelValidation, "Upsert on '${ent.name}' has no stageable columns")
     }
 
-    let ncols = staged_cols.len()
-    let budget_rows = UPSERT_DEFAULT_CELL_BUDGET / ncols
-    let chunk_size = match upsert_opts.batch_size {
-        .Some(bs) => bs,
-        .None => if budget_rows > 0 { budget_rows } else { 1u64 },
-    }
+    let chunk_size = upsert_batch_rows(staged_cols.len(),upsert_opts.batch_size)
     let use_merge = (upsert_opts.match_mode is .LogicalKeyMerge | .StrictLogicalKeyMerge) || (caps.upsert_strategy is .Merge)
     let needs_dedup = !(upsert_opts.input_mode is .DistinctConflictTargets)
 

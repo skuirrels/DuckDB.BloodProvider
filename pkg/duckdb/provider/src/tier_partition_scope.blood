@@ -14,6 +14,25 @@ impl std.Eq for TierPartitionValue {
     }
 }
 
+priv fn validate_partition_aliases(cfg: TierRootConfig) fails { ProviderError } {
+    let aliases = Set.new<str>()
+    for part in cfg.partitions {
+        let alias = std.text.ascii_lower_str(part.alias)
+        if alias.trim().is_empty() || !aliases.insert(alias.clone()) {
+            fail ProviderError.new(.ModelValidation,"Empty or repeated partition alias '${part.alias}'")
+        }
+        let found = false
+        for column in cfg.root_entity.columns {
+            if column.name == part.source_column { found = true }
+            if std.text.ascii_lower_str(column.name) == alias &&
+                !(part.transform is .Identity && column.name == part.alias && part.alias == part.source_column) {
+                fail ProviderError.new(.ModelValidation,"Partition alias conflicts with '${column.name}'")
+            }
+        }
+        if !found { fail ProviderError.new(.ModelValidation,"Unknown partition source '${part.source_column}'") }
+    }
+}
+
 priv fn partition_expression(part: TierPartitionColumn) -> str {
     let col = quote_ident(part.source_column)
     match part.transform {

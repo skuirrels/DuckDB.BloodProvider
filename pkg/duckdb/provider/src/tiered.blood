@@ -254,6 +254,7 @@ pub fn preflight_tiered_storage(
         if !seen_roots.insert(std.text.ascii_lower_str(r.root_entity.name)) {
             fail ProviderError.new(.ModelValidation,"Duplicate archive root '${r.root_entity.name}'")
         }
+        validate_partition_aliases(r)?
         validate_child_matches(r)?
         let local = Set.new<str>()
         for ch in r.children {
@@ -465,6 +466,21 @@ pub fn refresh_shared_child_tiered_view(
         }
     }
 
+    // Match every arm to the public projection. UNION ALL otherwise
+    // silently swaps values when a peer declares columns in another order.
+    let projection = std.text.join([quote_ident(col.name) for col in child_entity.columns],", ")
+    for ch in matched_children {
+        if ch.entity.source != child_entity.source || ch.entity.columns.len() != child_entity.columns.len() {
+            fail ProviderError.new(.ModelValidation,"Shared child table definitions differ")
+        }
+        for col in child_entity.columns {
+            let found = false
+            for peer in ch.entity.columns {
+                if col.name == peer.name && col.store_type == peer.store_type { found = true }
+            }
+            if !found { fail ProviderError.new(.ModelValidation,"Incompatible shared column '${col.name}'") }
+        }
+    }
     let hash_buf = std.bytes.Bytes.with_capacity(128)
     for r in matched_roots {
         hash_buf.push_str(compute_tier_contract_hash(r))
@@ -489,7 +505,7 @@ pub fn refresh_shared_child_tiered_view(
             if single != qview { let _ = ctx.execute_sql("CREATE OR REPLACE VIEW ${qview} AS SELECT * FROM ${single}")? }
             return
         }
-        arms.push("SELECT * FROM ${shared_component(r,ch)}")
+        arms.push("SELECT ${projection} FROM ${shared_component(r,ch)}")
     }
     let view_sql = "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_shared_contract:${combined_hash} */ ${std.text.join(arms, " UNION ALL ")}"
     let _ = ctx.execute_sql(view_sql)?
@@ -501,6 +517,10 @@ pub fn QueryBuilder.with_tier_partition_pruning(
     move q: QueryBuilder,
     cfg: TierRootConfig,
 ) -> QueryBuilder {
+    // A joined or wrapped query can expose another relation's columns
+    // under the same name. Leave those predicates to DuckDB.
+    if !q.joins.is_empty() || !q.set_ops.is_empty() { return move q }
+    if !(q.source is .Table { name, .. } && name == cfg.resolved_view_name()) { return move q }
     let extra_preds: Vec<SqlExpr> = []
     for w in q.where_clauses {
         collect_partition_pruning_preds(w, cfg.partitions.view_of(), mut extra_preds)

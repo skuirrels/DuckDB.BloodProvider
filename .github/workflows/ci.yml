@@ -102,6 +102,7 @@ jobs:
           blood test --list --tag archive-integrity
           blood test --list --tag write-integrity
           blood test --list --tag storage-parity
+          blood test --list --tag release-regressions
           blood test --list --tag object-storage
           cc -Wall -Wextra -Werror -pthread -fsyntax-only pkg/duckdb/sys/lake_hosts.c
 

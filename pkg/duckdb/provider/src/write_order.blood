@@ -3,10 +3,8 @@ namespace duckdb.provider
 // An FK target must already exist when DuckDB checks a statement.
 // Do not collapse successive levels of a self-reference into one batch.
 priv fn has_self_reference(entity: EntityMeta) -> bool {
-    if entity.source is .Physical { table, .. } {
-        for fk in entity.foreign_keys {
-            if !fk.is_struct_fk && fk.principal_table == table { return true }
-        }
+    for fk in entity.foreign_keys {
+        if references_table(entity,fk,entity) { return true }
     }
     false
 }
@@ -28,7 +26,7 @@ priv fn order_tracked_writes(tracker: ChangeTracker, models: ModelRegistry, indi
                 if fk.is_struct_fk { continue }
                 for parent in models.entities {
                     if !active.contains(parent.name) { continue }
-                    if parent.source is .Physical { table, .. } && table == fk.principal_table {
+                    if references_table(child,fk,parent) {
                         let _ = blocked.insert(if deleting { parent.name.clone() } else { child.name.clone() })
                     }
                 }
@@ -61,7 +59,7 @@ priv fn has_pending_dependency(tracker: ChangeTracker, models: ModelRegistry, pe
         let parent = tracker.entries[if deleting { index } else { other }]
         let entity = require_entity(models,child.entity_name)?
         for fk in entity.foreign_keys {
-            if fk.is_struct_fk || fk.principal_table != physical_table_name(require_entity(models,parent.entity_name)?)? { continue }
+            if !references_table(entity,fk,require_entity(models,parent.entity_name)?) { continue }
             if fk.columns.len() != fk.principal_columns.len() || fk.columns.is_empty() {
                 fail ProviderError.new(.ModelValidation,"Invalid foreign key '${fk.name}'")
             }
