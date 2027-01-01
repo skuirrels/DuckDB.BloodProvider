@@ -2,9 +2,15 @@ namespace duckdb.driver
 
 pub linear struct PreparedStatement {
     priv raw: u64
+    priv tx: Option<TxState>
 }
 
 pub fn PreparedStatement.prepare_raw(conn_raw: u64, sql: str) -> PreparedStatement needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    prepare_in_tx(conn_raw, sql, .None)?
+}
+
+priv fn prepare_in_tx(conn_raw: u64, sql: str, move tx: Option<TxState>) -> PreparedStatement needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    errdefer release_tx_state(move tx)
     let stmt: u64 = 0
     let rc: i32 = duckdb.sys.DUCKDB_ERROR
     provide { std.mem.Arena } {
@@ -22,7 +28,7 @@ pub fn PreparedStatement.prepare_raw(conn_raw: u64, sql: str) -> PreparedStateme
         }
         fail DuckDbError.from_native(duckdb.sys.ERR_BINDER, move msg)
     }
-    PreparedStatement { raw: stmt }
+    PreparedStatement { raw: stmt, tx: move tx }
 }
 
 pub fn PreparedStatement.raw_handle(stmt: PreparedStatement) -> u64 {
@@ -221,6 +227,7 @@ pub fn PreparedStatement.execute(mut stmt: PreparedStatement) -> QueryResult nee
     let res = duckdb.sys.DuckDbResult.zero()
     let rc = duckdb.sys.DuckDbApi.execute_prepared(stmt.raw, mut res)
     if rc != duckdb.sys.DUCKDB_SUCCESS {
+        if stmt.tx is .Some(state) { abort_tx_state(state) }
         let err_ptr = duckdb.sys.DuckDbApi.result_error(mut res)
         let err_code = duckdb.sys.DuckDbApi.result_error_type(mut res)
         let msg = if err_ptr != 0 {
@@ -238,6 +245,7 @@ pub fn PreparedStatement.execute_streaming(mut stmt: PreparedStatement) -> Query
     let res = duckdb.sys.DuckDbResult.zero()
     let rc = duckdb.sys.DuckDbApi.execute_prepared_streaming(stmt.raw, mut res)
     if rc != duckdb.sys.DUCKDB_SUCCESS {
+        if stmt.tx is .Some(state) { abort_tx_state(state) }
         let err_ptr = duckdb.sys.DuckDbApi.result_error(mut res)
         let err_code = duckdb.sys.DuckDbApi.result_error_type(mut res)
         let msg = if err_ptr != 0 {
@@ -248,7 +256,11 @@ pub fn PreparedStatement.execute_streaming(mut stmt: PreparedStatement) -> Query
         duckdb.sys.DuckDbApi.destroy_result(mut res)
         fail DuckDbError.from_native(err_code, move msg)
     }
-    QueryResult.from_native(move res)
+    let state: Option<TxState> = match stmt.tx {
+        .Some(st) => .Some(share_tx_state(st)),
+        .None => .None,
+    }
+    result_with_tx(move res, move state)
 }
 
 pub fn PreparedStatement.execute_non_query(mut stmt: PreparedStatement) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
@@ -259,7 +271,8 @@ pub fn PreparedStatement.execute_non_query(mut stmt: PreparedStatement) -> u64 n
 }
 
 pub fn PreparedStatement.close(move stmt: PreparedStatement) needs { duckdb.sys.DuckDbApi } {
-    let PreparedStatement { raw: h } = move stmt
+    let PreparedStatement { raw: h, tx } = move stmt
+    release_tx_state(move tx)
     if h != 0 {
         duckdb.sys.DuckDbApi.destroy_prepare(mut h)
     }

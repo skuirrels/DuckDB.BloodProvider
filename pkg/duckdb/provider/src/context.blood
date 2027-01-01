@@ -71,6 +71,7 @@ pub fn DynamicQueryResult.close(move r: DynamicQueryResult) needs { duckdb.sys.D
 
 // Core Analytical DbContext owning its Connection, ProviderOptions, EngineCapabilities, and ModelRegistry.
 pub linear struct DbContext {
+    priv instance_id: u64
     priv conn: duckdb.driver.Connection
     priv options: ProviderOptions
     priv capabilities: EngineCapabilities
@@ -107,6 +108,7 @@ pub fn DbContext.open_with_models(
     } }
 
     DbContext {
+        instance_id: std.sync.next_unique_id()
         conn: move conn
         options: move options
         capabilities: caps

@@ -276,6 +276,8 @@ defer ctx.close()
 
 ### Tiered Storage (Hot DuckDB + Cold Hive-Partitioned Parquet)
 
+Archive export and hot deletion use the same transaction snapshot. Publication, view refresh and deletion commit together. On failure, unpublished Parquet files can remain for generation cleanup. A retry skips occupied generations. Resolve any existing hot/cold key conflicts before archiving more rows.
+
 ```blood
 let cfg = TierRootConfig.new(orders_meta, "id", "order_date", "/data/cold_archive")
     .with_granularity(.Month)
@@ -310,6 +312,8 @@ let new_gen = publish_archive_retention(ctx, cfg, ret_plan)?
 
 ### Spatial (`duckdb.spatial` — OGC `Geometry`, WKT/WKB, `ST_*`)
 
+The serializers `to_wkt()`, `to_ewkt()` and `to_wkb()` and the query helpers `geom_from_wkt()` and `geom_from_wkb()` now return a `SpatialError` for inconsistent Z/M dimensions. Propagate the error with `?` or handle it explicitly. Geometry collections can contain members with different dimensions.
+
 ```blood
 let opts = duckdb.spatial.use_spatial(duckdb.provider.ProviderOptions.in_memory())
 let ctx = duckdb.provider.DbContext.open(move opts)?
@@ -331,7 +335,7 @@ let q = duckdb.provider.QueryBuilder.from_table("places")
     ])
     .filter(duckdb.spatial.st_contains(
         duckdb.provider.col("geom"),
-        duckdb.spatial.geom_from_wkt(duckdb.spatial.Geometry.Point(duckdb.spatial.Coord.xy(3.0, 3.0))),
+        duckdb.spatial.geom_from_wkt(duckdb.spatial.Geometry.Point(duckdb.spatial.Coord.xy(3.0, 3.0)))?,
     ))
 ```
 
@@ -367,8 +371,17 @@ blood build blood_duckdb_cli.main -o target/blood_duckdb_cli
 
 # Inspect applied migrations or generate plain SQL scripts
 ./target/blood_duckdb_cli migrations status analytics.duckdb
-./target/blood_duckdb_cli migrations script --profile native --version 2.0
+./target/blood_duckdb_cli migrations script --profile native --version 2.0 \
+    --migration 001_create_users migrations/001_create_users.sql \
+    --migration 002_add_email migrations/002_add_email.sql --output upgrade.sql
+
+# Generate only the migrations history table
+./target/blood_duckdb_cli migrations script --history-only
 ```
+
+Supply a unique ID and a trusted UTF-8 SQL file for each upgrade in application order. Each file contains the upgrade statements without transaction control or history writes. The CLI wraps each migration in a transaction, records its ID and writes the script to stdout unless you specify `--output`. Script generation does not execute the SQL.
+
+`TransferTableSchema` requires the live catalog through `DbContext.migrate()` or `migrate_to()`. The provider recreates the table and indexes, copies the rows and checks the row count in the migration transaction. Use explicit DDL for offline transfers or unsupported metadata such as comments, tags, foreign keys and custom index methods.
 
 ### Low-Level Driver: Apache Arrow, UDFs & Native DuckDB Extensions (`ExtensionKit`)
 

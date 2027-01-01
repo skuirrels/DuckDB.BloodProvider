@@ -103,7 +103,7 @@ test "Spatial parity: full ST_* measurements, topological predicates, constructi
                 duckdb.provider.select_as(
                     st_crosses(
                         duckdb.provider.col("g"),
-                        geom_from_wkt(Geometry.LineString([Coord.xy(0.0, 2.0), Coord.xy(6.0, 2.0)])),
+                        geom_from_wkt(Geometry.LineString([Coord.xy(0.0, 2.0), Coord.xy(6.0, 2.0)]))?,
                     ),
                     "crosses",
                 ),

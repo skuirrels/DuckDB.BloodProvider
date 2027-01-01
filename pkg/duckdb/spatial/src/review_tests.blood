@@ -1,0 +1,10 @@
+namespace duckdb.spatial
+
+test "review mixed dimensions" {
+    assert (try parse_wkt("LINESTRING (1 2 3, 4 5)")).is_err()
+    assert (try parse_wkt("LINESTRING (1 2, 4 5 6)")).is_err()
+    assert (try parse_wkt("MULTILINESTRING ((1 2, 3 4), (1 2 3, 4 5 6))")).is_err()
+    let mixed = Geometry.LineString([Coord.xyz(1.0, 2.0, 3.0), Coord.xym(4.0, 5.0, 6.0)])
+    assert (try mixed.to_wkb()).is_err()
+    assert (try mixed.to_wkt()).is_err()
+}

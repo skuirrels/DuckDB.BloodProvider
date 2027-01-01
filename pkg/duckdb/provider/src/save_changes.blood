@@ -90,7 +90,18 @@ priv fn save_changes_body(
     let modified_indices: Vec<u64> = []
     let deleted_indices: Vec<u64> = []
     for i in 0..tracker.entries.len() {
-        match tracker.entries[i].state {
+        let entry = tracker.entries[i]
+        if entry.state is .Modified | .Deleted {
+            let ent = require_entity(models, entry.entity_name)?
+            for key in ent.primary_key_columns() {
+                let original = entry.original.get_cloned(key) ?? .Null
+                let current = entry.current.get_cloned(key) ?? .Null
+                if original is .Null || !values_equal(original, current) {
+                    fail ProviderError.new(.ModelValidation, "Missing or modified primary key '${ent.name}.${key}' on a persisted entry")
+                }
+            }
+        }
+        match entry.state {
             .Added => added_indices.push(i),
             .Modified => modified_indices.push(i),
             .Deleted => deleted_indices.push(i),
@@ -146,13 +157,14 @@ priv fn save_changes_body(
         let ent = require_entity(models, ent_name)?
         let is_ref = is_entity_referenced(ent, referenced_tables)
 
-        if opts.bulk_update_batching && caps.supports_save_changes_batching && is_eligible_for_bulk_update(ent, tracker.entries[first_idx], is_ref) {
+        if opts.bulk_update_batching && caps.supports_save_changes_batching && is_eligible_for_bulk_update(ent, is_ref) {
+            let mask = modified_columns(ent, tracker.entries[first_idx])
             let batch: Vec<u64> = [first_idx]
             let j = ui + 1
             while j < modified_indices.len() && batch.len() < max_batch {
                 let next_idx = modified_indices[j]
                 if tracker.entries[next_idx].entity_name == ent_name
-                    && is_eligible_for_bulk_update(ent, tracker.entries[next_idx], is_ref)
+                    && modified_columns(ent, tracker.entries[next_idx]) == mask
                 {
                     batch.push(next_idx)
                     j = j + 1
@@ -161,7 +173,7 @@ priv fn save_changes_body(
                 }
             }
             if batch.len() > 1 {
-                updated = updated + execute_batched_update(ctx, tracker, batch.view_of(), ent)?
+                updated = updated + execute_batched_update(ctx, tracker, batch.view_of(), ent, mask)?
                 ui = j
                 continue
             }
@@ -481,7 +493,20 @@ priv fn execute_single_update(
     1
 }
 
-priv fn is_eligible_for_bulk_update(ent: EntityMeta, entry: TrackedEntry, is_referenced: bool) -> bool {
+priv fn modified_columns(ent: EntityMeta, entry: TrackedEntry) -> Vec<str> {
+    let columns: Vec<str> = []
+    for col in ent.columns {
+        if col.is_primary_key || col.value_gen is .Computed { continue }
+        if entry.explicitly_modified.contains(col.name)
+            || !values_equal(entry.current.get_cloned(col.name) ?? .Null, entry.original.get_cloned(col.name) ?? .Null)
+        {
+            columns.push(col.name.clone())
+        }
+    }
+    columns
+}
+
+priv fn is_eligible_for_bulk_update(ent: EntityMeta, is_referenced: bool) -> bool {
     let pk_cols = ent.primary_key_columns()
     if pk_cols.len() != 1 {
         return false
@@ -494,7 +519,6 @@ priv fn is_eligible_for_bulk_update(ent: EntityMeta, entry: TrackedEntry, is_ref
             return false
         }
     }
-    let _ = entry
     true
 }
 
@@ -520,15 +544,10 @@ priv fn execute_batched_update(
     tracker: ChangeTracker,
     indices: [u64],
     ent: EntityMeta,
+    update_cols: Vec<str>,
 ) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let qtbl = entity_qualified_name(ent)?
     let pk_col = ent.primary_key_columns()[0]
-    let update_cols: Vec<str> = []
-    for col in ent.columns {
-        if !col.is_primary_key && !(col.value_gen is .Computed) {
-            update_cols.push(col.name.clone())
-        }
-    }
     if update_cols.is_empty() {
         return 0
     }
@@ -545,7 +564,7 @@ priv fn execute_batched_update(
         }
     }
     for col in ent.columns {
-        if !col.is_primary_key && !(col.value_gen is .Computed) {
+        if update_cols.contains(col.name) {
             all_cols.push(col.clone())
         }
     }

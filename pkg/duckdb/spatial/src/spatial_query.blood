@@ -22,12 +22,12 @@ pub fn geometry_column(move name: str) -> duckdb.provider.ColumnDef {
 }
 
 // Wire-format helpers for GEOMETRY parameters & projections.
-pub fn geom_from_wkt(g: Geometry) -> duckdb.provider.SqlExpr {
-    st_geom_from_text(duckdb.provider.param(.Varchar(g.to_wkt())))
+pub fn geom_from_wkt(g: Geometry) -> duckdb.provider.SqlExpr fails { SpatialError } {
+    st_geom_from_text(duckdb.provider.param(.Varchar(g.to_wkt()?)))
 }
 
-pub fn geom_from_wkb(g: Geometry) -> duckdb.provider.SqlExpr {
-    st_geom_from_wkb(duckdb.provider.param(.Blob(g.to_wkb())))
+pub fn geom_from_wkb(g: Geometry) -> duckdb.provider.SqlExpr fails { SpatialError } {
+    st_geom_from_wkb(duckdb.provider.param(.Blob(g.to_wkb()?)))
 }
 
 pub fn select_geom_wkt(move expr: duckdb.provider.SqlExpr, move alias: str) -> duckdb.provider.SelectItem {

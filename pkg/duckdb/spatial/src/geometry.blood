@@ -189,22 +189,63 @@ priv fn poly_eq(a: PolygonRings, b: PolygonRings) -> bool {
 
 // --- WKT & EWKT Serialization ---
 
-pub fn SridGeometry.to_ewkt(sg: SridGeometry) -> str {
-    let wkt = sg.geom.to_wkt()
+pub fn SridGeometry.to_ewkt(sg: SridGeometry) -> str fails { SpatialError } {
+    let wkt = sg.geom.to_wkt()?
     match sg.srid {
         .Some(id) => "SRID=${id};${wkt}",
         .None => wkt,
     }
 }
 
-pub fn Geometry.to_wkt(g: Geometry) -> str {
+pub fn Geometry.to_wkt(g: Geometry) -> str fails { SpatialError } {
+    validate_dimensions(g)?
     let buf = std.bytes.Bytes.with_capacity(64)
     write_wkt_geom(mut buf, g)
-    buf.to_str() catch { std.Malformed { .. } => "GEOMETRYCOLLECTION EMPTY" }
+    buf.to_str() catch { std.Malformed { .. } => fail SpatialError.new("Invalid UTF-8 in WKT output") }
 }
 
 priv fn coord_dims(c: Coord) -> (bool, bool) {
     (c.z.is_some(), c.m.is_some())
+}
+
+// A line, polygon or homogeneous multi-geometry has one coordinate layout.
+// Collections may contain different geometries with their own layouts.
+priv fn check_coords(points: [Coord], dims: (bool, bool)) fails { SpatialError } {
+    for point in points {
+        if coord_dims(point) != dims {
+            fail SpatialError.new("Inconsistent Z/M dimensions within geometry")
+        }
+    }
+}
+
+priv fn check_polygon(poly: PolygonRings, dims: (bool, bool)) fails { SpatialError } {
+    check_coords(poly.exterior.view_of(), dims)?
+    for hole in poly.interiors {
+        check_coords(hole.view_of(), dims)?
+    }
+}
+
+priv fn validate_dimensions(g: Geometry) fails { SpatialError } {
+    match g {
+        .Empty(_) | .Point(_) => (),
+        .LineString(pts) | .MultiPoint(pts) => {
+            if !pts.is_empty() { check_coords(pts.view_of(), coord_dims(pts[0]))? }
+        },
+        .Polygon(poly) => {
+            if !poly.exterior.is_empty() { check_polygon(poly, coord_dims(poly.exterior[0]))? }
+        },
+        .MultiLineString(lines) => {
+            let dims = scan_lines_dims(lines.view_of())
+            for line in lines { check_coords(line.view_of(), dims)? }
+        },
+        .MultiPolygon(polys) => {
+            let dims = scan_polys_dims(polys.view_of())
+            for poly in polys { check_polygon(poly, dims)? }
+        },
+        .GeometryCollection(geoms) => {
+            for geom in geoms { validate_dimensions(geom)? }
+        },
+    }
 }
 
 priv fn dims_suffix(has_z: bool, has_m: bool) -> str {
@@ -429,6 +470,7 @@ pub fn parse_ewkt(input: str) -> SridGeometry fails { SpatialError } {
         p.pos = p.pos + 1 // skip ';'
     }
     let geom = p.parse_geom(0)?
+    validate_dimensions(geom)?
     p.skip_ws()
     if p.pos != p.src.len() {
         fail SpatialError.new("Unexpected trailing characters in WKT at offset ${p.pos}")
@@ -758,7 +800,8 @@ priv fn WktParser.parse_geom(mut p: WktParser, depth: u32) -> Geometry fails { S
 
 // --- ISO WKB Serialization (Little Endian / NDR) & Parsing (NDR + XDR + EWKB) ---
 
-pub fn Geometry.to_wkb(g: Geometry) -> Vec<u8> {
+pub fn Geometry.to_wkb(g: Geometry) -> Vec<u8> fails { SpatialError } {
+    validate_dimensions(g)?
     let buf = std.bytes.Bytes.with_capacity(64)
     write_wkb_geom(mut buf, g)
     std.bytes.Bytes.into_vec(move buf)
@@ -781,15 +824,11 @@ priv fn push_f64_le(mut buf: std.bytes.Bytes, v: f64) {
     buf.push_u64_le(std.f64.to_bits(v))
 }
 
-priv fn push_wkb_coord(mut buf: std.bytes.Bytes, c: Coord, has_z: bool, has_m: bool) {
+priv fn push_wkb_coord(mut buf: std.bytes.Bytes, c: Coord) {
     push_f64_le(mut buf, c.x)
     push_f64_le(mut buf, c.y)
-    if has_z {
-        push_f64_le(mut buf, c.z ?? 0.0)
-    }
-    if has_m {
-        push_f64_le(mut buf, c.m ?? 0.0)
-    }
+    if c.z is .Some(z) { push_f64_le(mut buf, z) }
+    if c.m is .Some(m) { push_f64_le(mut buf, m) }
 }
 
 priv fn write_wkb_geom(mut buf: std.bytes.Bytes, g: Geometry) {
@@ -815,14 +854,14 @@ priv fn write_wkb_geom(mut buf: std.bytes.Bytes, g: Geometry) {
         .Point(c) => {
             let (hz, hm) = coord_dims(c)
             buf.push_u32_le(wkb_type_code(1u32, hz, hm))
-            push_wkb_coord(mut buf, c, hz, hm)
+            push_wkb_coord(mut buf, c)
         },
         .LineString(pts) => {
             let (hz, hm) = if !pts.is_empty() { coord_dims(pts[0]) } else { (false, false) }
             buf.push_u32_le(wkb_type_code(2u32, hz, hm))
             buf.push_u32_le(pts.len().to_u32())
             for c in pts {
-                push_wkb_coord(mut buf, c, hz, hm)
+                push_wkb_coord(mut buf, c)
             }
         },
         .Polygon(p) => {
@@ -834,12 +873,12 @@ priv fn write_wkb_geom(mut buf: std.bytes.Bytes, g: Geometry) {
                 buf.push_u32_le((1 + p.interiors.len()).to_u32())
                 buf.push_u32_le(p.exterior.len().to_u32())
                 for c in p.exterior {
-                    push_wkb_coord(mut buf, c, hz, hm)
+                    push_wkb_coord(mut buf, c)
                 }
                 for hole in p.interiors {
                     buf.push_u32_le(hole.len().to_u32())
                     for c in hole {
-                        push_wkb_coord(mut buf, c, hz, hm)
+                        push_wkb_coord(mut buf, c)
                     }
                 }
             }
@@ -890,6 +929,7 @@ pub fn parse_wkb(bytes: [u8]) -> Geometry fails { SpatialError } {
 pub fn parse_ewkb(bytes: [u8]) -> SridGeometry fails { SpatialError } {
     let r = WkbReader { data: bytes.to_vec(), pos: 0 }
     let sg = r.read_geom(0)?
+    validate_dimensions(sg.geom)?
     if r.pos != r.data.len() {
         fail SpatialError.new("Unexpected trailing bytes in WKB payload at offset ${r.pos}")
     }

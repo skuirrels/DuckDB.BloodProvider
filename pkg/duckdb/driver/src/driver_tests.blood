@@ -415,3 +415,26 @@ test "write-conflict error classifier matches DuckDB and DuckLake messages" {
     let c4 = DuckDbError.from_native(duckdb.sys.ERR_CONSTRAINT, "Constraint Error: Duplicate key")
     assert !c4.is_write_conflict()
 }
+
+test "transaction appender flush failure prevents commit" {
+    provide { std.Unsafe, duckdb.sys.DuckDbApi } {
+        let conn = Connection.open_in_memory()?
+        assert (try conn.execute("CREATE TABLE tx_app (id INTEGER PRIMARY KEY)")).is_ok()
+        let tx = conn.begin_transaction()?
+        assert (try tx.execute("INSERT INTO tx_app VALUES (1)")).is_ok()
+        match move (try tx.create_appender("tx_app")) {
+            .Ok(app) => {
+                assert (try app.begin_row()).is_ok()
+                assert (try app.append_i32(1)).is_ok()
+                assert (try app.end_row()).is_ok()
+                assert (try app.close()).is_err()
+            },
+            .Err(_) => assert false,
+        }
+        assert tx.is_aborted()
+        match move (try tx.commit()) {
+            .Ok(c) => { c.close(); assert false },
+            .Err(e) => assert e.is_transaction_aborted(),
+        }
+    }
+}
