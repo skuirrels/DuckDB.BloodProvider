@@ -43,6 +43,6 @@ if [[ -n ${BLOOD_DUCKDB_LIB_DIR:-} ]]; then export DYLD_LIBRARY_PATH="$BLOOD_DUC
 BLOOD_NO_VERDICT_CACHE=1 blood test --tag object-storage --timeout 120 --show-output "$@"
 
 # Also verify via the S3 API, independently of DuckDB and its caches.
-for prefix in tiered/events/gen_1 tiered/events/gen_2 lake history retention; do
+for prefix in tiered/events/gen_1 tiered/events/gen_2 lake history retention partition_ops; do
     run_mc find "fixture/$BLOOD_TEST_BUCKET/$prefix/" --name '*.parquet' | grep -E '\.parquet$'
 done

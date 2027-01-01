@@ -87,8 +87,12 @@ priv fn archive_files(ctx: DbContext, cfg: TierRootConfig, gen: i64) -> Vec<Arch
 }
 
 priv fn archive_fingerprint(cfg: TierRootConfig, gen: i64, cutoff: Option<str>, files: Vec<ArchiveFile>) -> str {
+    publication_fingerprint(cfg,gen,cutoff,files,compute_tier_contract_hash(cfg))
+}
+
+priv fn publication_fingerprint(cfg: TierRootConfig, gen: i64, cutoff: Option<str>, files: Vec<ArchiveFile>, contract: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(256)
-    buf.push_str("${compute_tier_contract_hash(cfg)}|${cfg.archive_base_uri}|${gen}|${cutoff}|")
+    buf.push_str("${contract}|${cfg.archive_base_uri}|${gen}|${cutoff}|")
     for file in files {
         buf.push_str("${file.relative_path.len()}:${file.relative_path}|${file.bytes}|${file.rows}|${file.sha256}")
     }
@@ -196,6 +200,7 @@ pub fn apply_archive_recovery(ctx: DbContext, cfg: TierRootConfig, plan: Archive
             "INSERT INTO ${quote_ident(TIER_CONTROL_TABLE)} (root_name,generation_id,watermark_cutoff,archive_uri,contract_hash,updated_at) VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)",
             [.Varchar(cfg.root_entity.name.clone()), .Int64(plan.checkpoint.generation_id), move wm, .Varchar(cfg.archive_base_uri.clone()), .Varchar(plan.checkpoint.contract_hash.clone())])?
     }
+    register_child_ownership(ctx,cfg)?
     refresh_tiered_views(ctx, cfg, plan.checkpoint.generation_id)?
     record_publication(ctx, cfg, plan.checkpoint.generation_id)?
     if active_publication(ctx, cfg)? != .Some(plan.checkpoint.fingerprint.clone()) {

@@ -1,0 +1,79 @@
+namespace duckdb.provider
+
+// Only declared physical aliases can select a maintenance scope. Values
+// stay typed until SQL generation and are never treated as expressions.
+@derive(Show)
+pub struct TierPartitionValue {
+    pub alias: str
+    pub value: duckdb.driver.DuckDbValue
+}
+
+impl std.Eq for TierPartitionValue {
+    fn eq(a: TierPartitionValue, b: TierPartitionValue) -> bool {
+        a.alias == b.alias && values_equal(a.value,b.value)
+    }
+}
+
+priv fn partition_expression(part: TierPartitionColumn) -> str {
+    let col = quote_ident(part.source_column)
+    match part.transform {
+        .Year => "EXTRACT(YEAR FROM ${col})::INTEGER",
+        .Month => "STRFTIME(${col}, '%Y-%m')",
+        .Day => "STRFTIME(${col}, '%Y-%m-%d')",
+        .Identity => col.clone(),
+    }
+}
+
+priv fn partition_filter(cfg: TierRootConfig, scope: [TierPartitionValue]) -> str fails { ProviderError } {
+    if scope.is_empty() { fail ProviderError.new(.InvalidOption,"An exact partition scope cannot be empty") }
+    let filters: Vec<str> = []
+    let seen = Set.new<str>()
+    for item in scope {
+        if !seen.insert(item.alias.clone()) || item.value is .Null {
+            fail ProviderError.new(.InvalidOption,"Repeated or NULL partition selector")
+        }
+        let found = false
+        for part in cfg.partitions {
+            if item.alias != part.alias { continue }
+            if found { fail ProviderError.new(.ModelValidation,"Ambiguous partition alias") }
+            found = true
+            let literal = match part.transform {
+                .Identity => tier_component_literal(cfg,part.source_column,item.value)?,
+                .Year => {
+                    if !(item.value is .Int32(_) | .Int64(_)) { fail ProviderError.new(.InvalidOption,"Year requires an integer") }
+                    format_quack_sql_literal(item.value)?
+                },
+                .Month | .Day => {
+                    let .Varchar(date) = item.value else { fail ProviderError.new(.InvalidOption,"Calendar bucket requires a string") }
+                    let full = if part.transform is .Month { "${date}-01" } else { date.clone() }
+                    if full.len() != 10 || (try std.time.parse_date(full)).is_err() {
+                        fail ProviderError.new(.InvalidOption,"Invalid calendar partition")
+                    }
+                    quote_sql_str(date)
+                },
+            }
+            filters.push("(${partition_expression(part)} IS NOT DISTINCT FROM ${literal})")
+        }
+        if !found { fail ProviderError.new(.InvalidOption,"Unknown partition alias '${item.alias}'") }
+    }
+    std.text.join(filters," AND ")
+}
+
+pub fn restore_archive_partition(ctx: DbContext, cfg: TierRootConfig, scope: [TierPartitionValue])
+    -> u64 needs { duckdb.sys.DuckDbApi, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    restore_archive_where(ctx,cfg,partition_filter(cfg,scope)?)?
+}
+
+pub fn plan_archive_partition_retention(ctx: DbContext, cfg: TierRootConfig, cutoff: str, scope: [TierPartitionValue])
+    -> ArchiveRetentionPlan needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    retention_plan(ctx,cfg,cutoff,.Some(scope.to_vec()))?
+}
+
+priv fn retention_filter(cfg: TierRootConfig, cutoff: str, scope: Option<Vec<TierPartitionValue>>)
+    -> str fails { ProviderError } {
+    let selected = match scope {
+        .Some(items) => partition_filter(cfg,items.view_of())?,
+        .None => "TRUE",
+    }
+    "(${quote_ident(cfg.watermark_column)} < ${quote_sql_str(cutoff)} AND ${selected}) IS TRUE"
+}

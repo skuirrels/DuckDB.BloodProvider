@@ -114,6 +114,10 @@ priv fn save_changes_body(
         }
     }
 
+    // Plan both phases before the first write, including in a caller's transaction.
+    added_indices = order_tracked_writes(tracker,models,added_indices,false)?
+    deleted_indices = order_tracked_writes(tracker,models,deleted_indices,true)?
+
     // 1. INSERTS (assign HiLo keys first; batch if enabled)
     let ai: u64 = 0
     while ai < added_indices.len() {
@@ -124,7 +128,7 @@ priv fn save_changes_body(
         // Assign Hi-Lo keys for any Added entry missing its HiLo PK
         assign_hilo_if_needed(ctx, mut tracker, first_idx, ent, hilo)?
 
-        if opts.bulk_insert_batching && caps.supports_save_changes_batching {
+        if opts.bulk_insert_batching && caps.supports_save_changes_batching && !has_self_reference(ent) {
             let first_mask = compute_insert_col_mask(ent, tracker.entries[first_idx])
             let batch: Vec<u64> = [first_idx]
             let j = ai + 1
@@ -648,7 +652,7 @@ priv fn execute_single_delete(
 }
 
 priv fn is_eligible_for_bulk_delete(ent: EntityMeta) -> bool {
-    if ent.primary_key_columns().len() != 1 {
+    if has_self_reference(ent) || ent.primary_key_columns().len() != 1 {
         return false
     }
     for col in ent.columns {

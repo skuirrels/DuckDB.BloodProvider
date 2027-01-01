@@ -17,6 +17,40 @@ pub fn TierRootConfig.with_link_part(move cfg: TierRootConfig, move part: TierLi
     move cfg
 }
 
+@derive(Eq, Show)
+pub struct TierChildMatch {
+    pub child: str
+    pub columns: Vec<str>
+}
+
+pub fn TierRootConfig.with_child_match(move cfg: TierRootConfig, move child: str, move columns: Vec<str>) -> TierRootConfig {
+    cfg.child_matches.push(TierChildMatch { child, columns })
+    move cfg
+}
+
+priv fn child_keys(cfg: TierRootConfig, ch: TierChildConfig) -> Vec<str> {
+    for spec in cfg.child_matches {
+        if spec.child == ch.entity.name { return spec.columns.clone() }
+    }
+    ch.entity.primary_key_columns()
+}
+
+priv fn validate_child_matches(cfg: TierRootConfig) fails { ProviderError } {
+    let seen = Set.new<str>()
+    for spec in cfg.child_matches {
+        let found = false
+        for ch in cfg.children {
+            if ch.entity.name == spec.child {
+                validate_tier_identity(ch.entity,spec.columns,cfg.match_mode is .ExternallyEnforced)?
+                found = true
+            }
+        }
+        if !found || !seen.insert(spec.child.clone()) {
+            fail ProviderError.new(.ModelValidation,"Unknown or repeated child match definition for ${spec.child}")
+        }
+    }
+}
+
 priv fn tier_keys(cfg: TierRootConfig) -> Vec<str> {
     let keys: Vec<str> = [cfg.key_column.clone()]
     for k in cfg.additional_keys { keys.push(k.clone()) }
@@ -92,8 +126,8 @@ priv fn check_tier_graph(ctx: DbContext, cfg: TierRootConfig, gen: i64, predicat
             validate_tier_identity(cfg.root_entity, pk, false)?
             check_tier_keys(ctx, pk, roots)?
         }
-        let ids = ch.entity.primary_key_columns()
-        validate_tier_identity(ch.entity, ids, false)?
+        let ids = child_keys(cfg,ch)
+        validate_tier_identity(ch.entity, ids, external)?
         let children = if gen == 0 {
             "SELECT * FROM ${entity_qualified_name(ch.entity)?} WHERE ${tier_child_predicate(cfg,ch,predicate)?}"
         } else {
@@ -102,6 +136,22 @@ priv fn check_tier_graph(ctx: DbContext, cfg: TierRootConfig, gen: i64, predicat
         }
         check_tier_keys(ctx, ids, children)?
         if gen > 0 {
+            let physical_id = ch.entity.primary_key_columns()
+            if !physical_id.is_empty() && physical_id != ids { check_tier_keys(ctx,physical_id,children)? }
+            // Reject generations that could never be restored, even if no
+            // business key was configured. SQL unique indexes allow NULL.
+            for idx in ch.entity.indexes {
+                if idx.is_unique && !idx.columns.is_empty() && idx.columns != ids {
+                    let present = std.text.join(["${quote_ident(k)} IS NOT NULL" for k in idx.columns]," AND ")
+                    check_tier_keys(ctx,idx.columns,"SELECT * FROM (${children}) WHERE ${present}")?
+                }
+            }
+            if ch.shared_root_scope_column is .Some(scope) {
+                let wrong = execute_prepared_rows(ctx.connection(),
+                    "SELECT 1 FROM (${children}) WHERE ${quote_ident(scope)} IS DISTINCT FROM ? LIMIT 1",
+                    [.Varchar(cfg.root_entity.name.clone())])?
+                if !wrong.is_empty() { fail ProviderError.new(.TierConflict,"Wrong archive child owner") }
+            }
             let fk = tier_key_sql(link_keys(cfg,ch,false),"c.")
             let parent = tier_key_sql(pk,"p.")
             let missing = execute_prepared_rows(ctx.connection(),

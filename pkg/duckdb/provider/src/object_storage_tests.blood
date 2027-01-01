@@ -382,3 +382,47 @@ test "scoped late archive corrections preserve siblings and rollback before retr
         }
     }
 }
+
+@tag("object-storage")
+test "partition retention and restore keep sibling histories through restart" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("partition_operations_")?
+        defer dir.close()?
+        let file = dir.join("hot.duckdb")?
+        for pass in 0..2 {
+            let ctx = DbContext.open(ProviderOptions.file(file.clone(),false))?
+            defer ctx.close()
+            let base = storage_test_path(ctx,dir.join("history")?,"partition_ops")?
+            let cfg = history_config("orders",base).with_partition(TierPartitionColumn {
+                source_column: "team", alias: "team_bucket", transform: .Identity
+            })
+            cfg.root_entity = cfg.root_entity.clone().with_column(ColumnDef.new("team","INTEGER"))
+            ensure_tiered_stores_created(ctx,cfg)?
+            if pass == 0 {
+                let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-02',10),(2,'2025-01-02',20),(3,'2025-02-02',10),(4,'2025-04-02',10)")?
+                let _ = ctx.execute_sql("INSERT INTO lines SELECT id+100,id,'orders' FROM orders")?
+                let _ = archive_tier(ctx,cfg,"2025-03-01")?
+                let first = TierPartitionValue { alias: "team_bucket", value: .Int32(10) }
+                let jan = TierPartitionValue { alias: "ym", value: .Varchar("2025-01") }
+                let feb = TierPartitionValue { alias: "ym", value: .Varchar("2025-02") }
+                assert (try restore_archive_partition(ctx,cfg,[])).is_err()
+                assert (try restore_archive_partition(ctx,cfg,[jan.clone(),jan.clone()])).is_err()
+                assert (try restore_archive_partition(ctx,cfg,[TierPartitionValue { alias:"team", value:.Int32(10) }])).is_err()
+                let plan = plan_archive_partition_retention(ctx,cfg,"2025-03-01",[first.clone(),jan.clone()])?
+                assert plan.rows_to_drop == 1
+                let changed = plan.clone()
+                changed.partition_scope = .Some([first.clone(),feb.clone()])
+                assert (try publish_archive_retention(ctx,cfg,changed)) is .Err(e) && e.kind is .TierConflict
+                let _ = publish_archive_retention(ctx,cfg,plan)?
+                assert restore_archive_partition(ctx,cfg,[first.clone(),feb.clone()])? == 1
+            }
+            assert ctx.connection().query_scalar("SELECT count(*) FROM orders WHERE id IN (3,4)")? is .Int64(2)
+            assert ctx.connection().query_scalar("SELECT count(*) FROM lines WHERE parent_id IN (3,4)")? is .Int64(2)
+            assert ctx.connection().query_scalar("SELECT count(*) FROM orders WHERE id IN (1,2)")? is .Int64(0)
+            assert ctx.connection().query_scalar("SELECT count(*) FROM orders_tiered WHERE id=2")? is .Int64(1)
+            assert ctx.connection().query_scalar("SELECT count(*) FROM orders_lines WHERE parent_id=2")? is .Int64(1)
+            assert ctx.connection().query_scalar("SELECT count(*) FROM orders_tiered WHERE id=1")? is .Int64(0)
+            assert ctx.connection().query_scalar("SELECT count(*) FROM orders_lines WHERE parent_id=1")? is .Int64(0)
+        }
+    }
+}
