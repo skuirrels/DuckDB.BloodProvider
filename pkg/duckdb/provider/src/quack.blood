@@ -330,27 +330,24 @@ priv fn insert_remote_keys(c: QuackClient, table: str, names: str, rows: [Vec<du
     let columns = if index.is_none() { "${names}, ${quote_ident(key)}" } else { names.clone() }
     let offset = 0u64
     while offset < rows.len() {
-        if sequence is .Some(seq) {
+        // Only batch generated keys. Explicit values may be cast by the
+        // target, so read their stored value and type back with RETURNING.
+        let explicit = index is .Some(i) && !(rows[offset][i] is .Null)
+        if !explicit && sequence is .Some(seq) {
             let start = offset
-            let missing = 0u64
             while offset < rows.len() && offset-start < c.host.options().max_batch_size {
-                if index is .None || (index is .Some(i) && rows[offset][i] is .Null) { missing = missing+1 }
+                if index is .Some(i) && !(rows[offset][i] is .Null) { break }
                 offset = offset+1
             }
+            let missing = offset-start
             let reserved = c.query("SELECT cast_to_type(nextval(${quote_sql_str(seq)}), (SELECT ${quote_ident(key)} FROM ${quote_ident(table)} LIMIT 1)) FROM range(${missing})")?
             if reserved.len() != missing { fail ProviderError.new(.ConcurrencyConflict, "Incomplete remote sequence reservation") }
             let batch: Vec<Vec<duckdb.driver.DuckDbValue>> = []
-            let used = 0u64
             for r in start..offset {
                 let row = rows[r].clone()
-                if index is .Some(i) && !(row[i] is .Null) {
-                    keys.push(row[i].clone())
-                } else {
-                    let generated = reserved[used][0].clone()
-                    keys.push(generated.clone())
-                    if index is .Some(k) { vec_set(mut row,k,move generated)? } else { row.push(move generated) }
-                    used = used+1
-                }
+                let generated = reserved[r-start][0].clone()
+                keys.push(generated.clone())
+                if index is .Some(k) { vec_set(mut row,k,move generated)? } else { row.push(move generated) }
                 batch.push(move row)
             }
             remote_chunks(c,quote_ident(table),columns,batch.view_of(),false)?

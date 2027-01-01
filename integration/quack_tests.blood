@@ -82,6 +82,16 @@ priv fn remote_roundtrip(port: u16) needs { duckdb.sys.DuckDbApi, std.Unsafe, Db
         [[.Null,.Varchar("generated")],[.Int64(-7),.Varchar("explicit")]],"id")?
     assert inserted.len() == 2 && inserted[1] is .Int64(-7)
     assert values_equal(inserted[0],retrying.query("SELECT id FROM events WHERE label='generated'")?[0][0])
+    // The server casts an explicit VARCHAR to the physical BIGINT key.
+    // Report the stored value in the right position, not the supplied literal.
+    let mixed = retrying.bulk_insert_with_keys("events",["id","label"],[
+        [.Null,.Varchar("generated-before")],
+        [.Varchar("-008"),.Varchar("cast-key")],
+        [.Null,.Varchar("generated-after")],
+    ],"id")?
+    let stored = retrying.query("SELECT id FROM events WHERE label IN ('generated-before','cast-key','generated-after') ORDER BY CASE label WHEN 'generated-before' THEN 1 WHEN 'cast-key' THEN 2 ELSE 3 END")?
+    assert mixed.len() == 3 && stored.len() == 3
+    for i in 0..mixed.len() { assert values_equal(mixed[i],stored[i][0]) }
     let _ = retrying.query("BEGIN")?
     let _ = retrying.bulk_insert_with_keys("events",["label"],[[.Varchar("discard")]],"id")?
     let _ = retrying.query("ROLLBACK")?

@@ -776,14 +776,16 @@ priv fn archive_tier_inner(
         .Some(lo) => "${qwm} IS NOT NULL AND ${qwm} >= ${quote_sql_str(lo)} AND ${qwm} < ${quote_sql_str(cutoff_exclusive)}",
         .None => "${qwm} IS NOT NULL AND ${qwm} < ${quote_sql_str(cutoff_exclusive)}",
     }
-    // Compare in the lifecycle column's type, never by lexical date order.
-    let persisted = if ctrl.watermark_cutoff is .Some(previous) {
-        let sample = "(SELECT ${qwm} FROM ${qroot} LIMIT 1)"
-        let cmp = execute_prepared_rows(ctx.connection(),
-            "SELECT cast_to_type(?, ${sample}) <= cast_to_type(?, ${sample})",
-            [.Varchar(cutoff_exclusive.clone()), .Varchar(previous.clone())])?
-        if cmp[0][0] is .Bool(true) { previous.clone() } else { cutoff_exclusive.clone() }
-    } else { cutoff_exclusive.clone() }
+    // An empty scan can skip all predicate casts. Validate even the first
+    // boundary in the lifecycle column's type before persisting it.
+    let sample = "(SELECT ${qwm} FROM ${qroot} LIMIT 1)"
+    let prior = ctrl.watermark_cutoff ?? cutoff_exclusive
+    let start = from_inclusive ?? cutoff_exclusive
+    let cmp = execute_prepared_rows(ctx.connection(),
+        "SELECT bound <= cast_to_type(?, ${sample}), bound >= cast_to_type(?, ${sample}) FROM (SELECT cast_to_type(?, ${sample}) AS bound)",
+        [.Varchar(prior.clone()), .Varchar(start.clone()), .Varchar(cutoff_exclusive.clone())])?
+    if !(cmp[0][1] is .Bool(true)) { fail ProviderError.new(.InvalidOption,"Bootstrap range ends before it starts") }
+    let persisted = if cmp[0][0] is .Bool(true) { prior.clone() } else { cutoff_exclusive.clone() }
 
     validate_tier_identity(cfg.root_entity,tier_keys(cfg),cfg.match_mode is .ExternallyEnforced)?
     if !get_archive_conflicts(ctx, cfg, 1)?.is_empty() {
@@ -1204,7 +1206,7 @@ pub fn restore_archive_tier(
 
     let qroot = entity_qualified_name(cfg.root_entity)?
     let qkey = tier_key_sql(tier_keys(cfg), "")
-    let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
+    let col_list = restore_columns(cfg.root_entity)
     let prev_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id)}/**/*.parquet"
     let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
     let key_lit_vec: Vec<str> = []
@@ -1218,7 +1220,7 @@ pub fn restore_archive_tier(
     )?
     for ch in cfg.children {
         let qch = entity_qualified_name(ch.entity)?
-        let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
+        let ch_cols = restore_columns(ch.entity)
         let prev_ch_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id, ch.entity.name)}/**/*.parquet"
         let _ = ctx.execute_sql(
             "INSERT INTO ${qch} (${ch_cols}) SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${tier_link(cfg,ch,false)} IN (SELECT ${tier_link(cfg,ch,true)} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qkey} IN (${key_lits}))",
@@ -1519,22 +1521,18 @@ priv fn ensure_local_dir_if_path(path: str) needs { std.sys.Fs } fails { Provide
 priv fn sql_literal_for_tier(cfg: TierRootConfig, val: duckdb.driver.DuckDbValue) -> str fails { ProviderError } {
     let keys = tier_keys(cfg)
     if val is .Struct(fields) {
-        if fields.len() != keys.len() { fail ProviderError.new(.ModelValidation,"Incorrect archive key width") }
+        if keys.len() == 1 || fields.len() != keys.len() { fail ProviderError.new(.ModelValidation,"Incorrect archive key width") }
         let parts: Vec<str> = []
         for i in 0..fields.len() {
             if fields[i].name != keys[i] && fields[i].name != "k${i}" {
                 fail ProviderError.new(.ModelValidation,"Incorrect archive key component order")
             }
-            parts.push("k${i} := ${format_quack_sql_literal(fields[i].value)?}")
-            if fields[i].value is .Null { fail ProviderError.new(.ModelValidation, "NULL component of archive key") }
+            parts.push("k${i} := ${tier_component_literal(cfg,keys[i],fields[i].value)?}")
         }
         return "struct_pack(${std.text.join(parts, ", ")})"
     }
     if keys.len() != 1 { fail ProviderError.new(.ModelValidation,"Expected a composite archive key") }
-    if val is .Null {
-        fail ProviderError.new(.ModelValidation, "Tier key list (tombstones / restore / scope) cannot contain NULL")
-    }
-    format_quack_sql_literal(val)?
+    tier_component_literal(cfg,keys[0],val)?
 }
 
 @derive(Copy, Eq, Show)

@@ -142,3 +142,29 @@ priv fn retained_children(cfg: TierRootConfig, ch: TierChildConfig, old: str, pr
     let same = "${tier_key_sql(keys,"p.")}=${tier_key_sql(keys,"r.")}"
     "SELECT ${std.text.join(projection,", ")} FROM ${old} o JOIN ${previous} p ON ${related} JOIN ${retained} r ON ${same}"
 }
+
+// SQL comparison may otherwise convert every stored VARCHAR to a number
+// (making "001" and "1" equal). Convert only the supplied component and
+// refuse narrowing that would silently target a different stored key.
+priv fn tier_component_literal(cfg: TierRootConfig, name: str, val: duckdb.driver.DuckDbValue)
+    -> str fails { ProviderError } {
+    if val is .Null { fail ProviderError.new(.ModelValidation,"NULL component of archive key") }
+    let literal = format_quack_sql_literal(val)?
+    for col in cfg.root_entity.columns {
+        if col.name == name {
+            let typed = "CAST(${literal} AS ${col.store_type})"
+            return "CASE WHEN cast_to_type(${typed}, ${literal}) IS NOT DISTINCT FROM ${literal} THEN ${typed} ELSE error('Lossy archive key conversion') END"
+        }
+    }
+    fail ProviderError.new(.ModelValidation,"Unknown archive key column")
+}
+
+// Generated columns are present in Parquet but DuckDB recomputes them
+// when the base columns are inserted back into the live table.
+priv fn restore_columns(entity: EntityMeta) -> str {
+    let names: Vec<str> = []
+    for col in entity.columns {
+        if !(col.value_gen is .Computed) { names.push(quote_ident(col.name)) }
+    }
+    std.text.join(names,", ")
+}
