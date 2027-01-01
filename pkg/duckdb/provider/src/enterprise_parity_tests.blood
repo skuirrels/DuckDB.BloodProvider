@@ -272,7 +272,7 @@ test "Enterprise parity: Tiered Storage 4-stage crash matrix, Hive partition pru
             "INSERT INTO \"audit_entries\" VALUES (10, 'orders', 1, 'ord-1'), (20, 'orders', 2, 'ord-2'), (30, 'orders', 3, 'ord-3'), (40, 'invoices', 101, 'inv-101'), (50, 'invoices', 102, 'inv-102')",
         )?
 
-        // 2. Crash injection at stages 1, 2, 3 leaves hot rows untouched; recover checkpoint back to gen 0 after stage 3 publish
+        // 2. Crash injection at stages 1, 2, 3 leaves hot rows untouched; publication rolls back at stage 3
         let cp0 = capture_archive_recovery_checkpoint(ctx, orders_cfg)?
         assert cp0.generation_id == 0
 
@@ -292,7 +292,7 @@ test "Enterprise parity: Tiered Storage 4-stage crash matrix, Hive partition pru
             archive_tier(ctx, orders_cfg, "2026-03-01")?
         } }
         assert c3.is_err()
-        // Stage 3 fails after control publish but before view refresh & hot delete -> recover back to cp0 (gen 0)
+        assert capture_archive_recovery_checkpoint(ctx, orders_cfg)?.generation_id == cp0.generation_id
         let rec0 = plan_archive_recovery(ctx, orders_cfg, cp0)?
         apply_archive_recovery(ctx, orders_cfg, rec0)?
         assert ctx.sql_query_dynamic_raw("SELECT COUNT(*)::BIGINT FROM \"orders\"", [])?.collect_and_close()?[0][0] is .Int64(3)

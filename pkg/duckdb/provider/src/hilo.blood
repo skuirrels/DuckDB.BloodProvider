@@ -91,7 +91,9 @@ pub fn HiLoAllocator.next_key_in_schema(
         .None => cur_sch.clone(),
     }
     let scope_key = "${cur_cat}.${eff_schema}.${target_table}.${pk_col}"
-    let mem_key = "${counter_table}::${scope_key}"
+    // A catalog name can be identical in independent databases. Never reuse
+    // reservations across contexts, even after a native handle is recycled.
+    let mem_key = "${ctx.instance_id}:${quote_ident(counter_table)}:${quote_ident(cur_cat)}.${quote_ident(eff_schema)}.${quote_ident(target_table)}.${quote_ident(pk_col)}"
 
     // Fast path: consume from in-memory block if available
     let cached: Option<i64> = std.sync.Shared.with_mutex(a.blocks) { mut map =>
@@ -133,9 +135,10 @@ priv fn active_catalog_and_schema(
     conn: duckdb.driver.Connection,
 ) -> (str, str) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let rows = execute_prepared_rows(conn, "SELECT current_catalog(), current_schema()", [])?
-    let cat = if !rows.is_empty() && rows[0][0] is .Varchar(c) { c.clone() } else { "memory" }
-    let sch = if !rows.is_empty() && rows[0][1] is .Varchar(s) { s.clone() } else { "main" }
-    (move cat, move sch)
+    if rows.len() == 1 && rows[0][0] is .Varchar(cat) && rows[0][1] is .Varchar(sch) {
+        return (cat.clone(), sch.clone())
+    }
+    fail ProviderError.new(.Driver, "Could not resolve active DuckDB catalog and schema")
 }
 
 struct HiLoReserveRequest {
@@ -182,10 +185,11 @@ priv fn reserve_hilo_block_from_db(
         fail ProviderError.from_driver(e)
     } }
     if row_cnt is .Int64(0) {
-        let max_existing: i64 = 0
-        let max_res = try dup.query_scalar("SELECT COALESCE(MAX(${qpk}), 0)::BIGINT FROM ${qtarget}")
-        if max_res is .Ok(.Int64(m)) {
-            max_existing = m
+        let max_res = dup.query_scalar("SELECT COALESCE(MAX(${qpk}), 0)::BIGINT FROM ${qtarget}") catch { e => {
+            fail ProviderError.from_driver(e)
+        } }
+        let .Int64(max_existing) = max_res else {
+            fail ProviderError.new(.ModelValidation, "Invalid maximum key for ${qtarget}.${qpk}")
         }
         let seed_next = if max_existing < std.i64.MAX { max_existing + 1 } else {
             fail ProviderError.new(.ModelValidation, "Hi-Lo key overflow: MAX(${req.pk_col}) already at i64.MAX")

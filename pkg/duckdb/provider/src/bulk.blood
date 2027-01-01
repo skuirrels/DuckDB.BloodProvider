@@ -147,6 +147,7 @@ priv fn bulk_insert_attempt(
 
     let append_res = try {
         ctx.connection().with_appender_ext(.None, schema, table) { mut app =>
+            for col in append_cols { app.add_column(col.name)? }
             for row in rows {
                 app.begin_row()?
                 for col in append_cols {
@@ -742,7 +743,7 @@ priv fn bulk_insert_typed_attempt<T>(
         .Physical { schema, table } => (schema.clone(), table.clone()),
         _ => fail ProviderError.new(.UnsupportedOperation, "BulkInsert requires a physical table entity"),
     }
-    let _ = validate_bulk_columns(ent)?
+    let append_cols = validate_bulk_columns(ent)?
 
     let wrap_tx = ctx.options().enable_retry_on_failure
     if wrap_tx {
@@ -765,6 +766,9 @@ priv fn bulk_insert_typed_attempt<T>(
             } else {
                 app.abort()
             }
+        }
+        for col in append_cols {
+            app.add_column(col.name) catch { e => fail ProviderError.from_driver(e) }
         }
         for row in rows {
             app.begin_row() catch { e => fail ProviderError.from_driver(e) }

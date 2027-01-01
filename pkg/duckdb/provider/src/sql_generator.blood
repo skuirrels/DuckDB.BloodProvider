@@ -31,7 +31,7 @@ pub fn escape_like_literal(s: str) -> str {
 struct SqlBuildState {
     buf: std.bytes.Bytes
     params: Vec<CommandParameter>
-    used_params: Map<str, duckdb.driver.DuckDbValue>
+    used_params: Map<str, u64>
     next_param: u64
     ci_searches: bool
     ci_comparisons: bool
@@ -41,7 +41,7 @@ priv fn new_sql_build_state(opts: ProviderOptions) -> SqlBuildState {
     SqlBuildState {
         buf: std.bytes.Bytes.with_capacity(256)
         params: []
-        used_params: Map.new<str, duckdb.driver.DuckDbValue>()
+        used_params: Map.new<str, u64>()
         next_param: 0
         ci_searches: opts.case_insensitive_string_searches
         ci_comparisons: opts.case_insensitive_string_comparisons
@@ -119,13 +119,16 @@ priv fn SqlBuildState.add_param(mut st: SqlBuildState, name_opt: Option<str>, mo
                 fail ProviderError.new(.QueryTranslation, "Invalid SQL parameter name '${n}'")
             }
             let pname = "$$${bare}"
-            if st.used_params.get_view(pname) is .Some(existing) {
-                if !values_equal(existing, value) {
+            // DuckDB resolves named parameters case-insensitively. Preserve the
+            // original spelling in SQL for exact replay on other backends.
+            let lookup = std.text.ascii_lower_str(pname)
+            if st.used_params.get_cloned(lookup) is .Some(index) {
+                if !values_equal(st.params[index].value, value) {
                     fail ProviderError.new(.QueryTranslation, "Conflicting values bound to parameter '${pname}'")
                 }
-                return pname
+                return st.params[index].name.clone()
             }
-            st.used_params.insert(pname.clone(), value.clone())
+            st.used_params.insert(move lookup, st.params.len())
             st.params.push(CommandParameter { name: pname.clone(), value })
             pname
         },
@@ -135,7 +138,7 @@ priv fn SqlBuildState.add_param(mut st: SqlBuildState, name_opt: Option<str>, mo
                 st.next_param = idx + 1
                 let pname = "$$p${idx}"
                 if !st.used_params.contains(pname) {
-                    st.used_params.insert(pname.clone(), value.clone())
+                    st.used_params.insert(pname.clone(), st.params.len())
                     st.params.push(CommandParameter { name: pname.clone(), value })
                     return pname
                 }

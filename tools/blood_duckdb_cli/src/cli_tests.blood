@@ -45,10 +45,34 @@ test "CLI parity: inspect, scaffold to file, migrations status/script, and stric
 
         // 4. migrations status & migrations script (1.5/2.0, native/ducklake, --idempotent rejected)
         assert run_migrations(["migrations", "status", db_path.clone()]) == 0u8
-        assert run_migrations(["migrations", "script", "--profile", "native", "--version", "1.5"]) == 0u8
-        assert run_migrations(["migrations", "script", "--profile", "ducklake", "--version", "2.0"]) == 0u8
-        assert run_migrations(["migrations", "script", "--idempotent"]) == 1u8
-        assert run_migrations(["migrations", "script", "--profile", "bogus"]) == 1u8
+        assert run_migrations(["migrations", "script", "--history-only", "--profile", "native", "--version", "1.5"]) == 0u8
+        assert run_migrations(["migrations", "script", "--history-only", "--profile", "ducklake", "--version", "2.0"]) == 0u8
+        assert run_migrations(["migrations", "script", "--history-only", "--idempotent"]) == 1u8
+        assert run_migrations(["migrations", "script", "--history-only", "--profile", "bogus"]) == 1u8
         assert run_migrations(["migrations", "script", "--version", "9.9"]) == 1u8
+    }
+}
+
+test "CLI migration script applies ordered SQL files and records their IDs" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("duckdb_cli_migrations_")?
+        defer dir.close()?
+        let first = dir.join("create.sql")?
+        let second = dir.join("seed.sql")?
+        let out = dir.join("script.sql")?
+        std.sys.write_text(first, "CREATE TABLE demo (id INTEGER PRIMARY KEY) -- DDL")?
+        std.sys.write_text(second, "INSERT INTO demo VALUES (5);")?
+        assert run_migrations(["migrations", "script"]) == 1u8
+        assert run_migrations(["migrations", "script", "--migration", "create", first.clone(), "--history-only"]) == 1u8
+        assert run_migrations(["migrations", "script", "--migration", "create", first.clone(), "--migration", "create", second.clone()]) == 1u8
+        assert run_migrations(["migrations", "script", "--migration", "create", first, "--migration", "seed", second, "--output", out.clone()]) == 0u8
+        let ctx = duckdb.provider.DbContext.open(duckdb.provider.ProviderOptions.in_memory())?
+        defer ctx.close()
+        let script = std.sys.Fs.read_text(out)?
+        let _ = ctx.execute_sql(script)?
+        assert ctx.connection().query_scalar("SELECT id FROM demo")? is .Int32(5)
+        let applied = ctx.applied_migrations()?
+        assert applied.len() == 2
+        assert applied[0] == "create" && applied[1] == "seed"
     }
 }

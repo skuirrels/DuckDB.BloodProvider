@@ -3,18 +3,18 @@ namespace duckdb.spatial
 test "OGC Geometry WKT/EWKT and ISO/EWKB codecs round-trip all 7 geometry types and dimensions" {
     // 1. Point 2D, Z, ZM, EMPTY, and EWKT SRID
     let p2 = Geometry.Point(Coord.xy(10.5, -20.25))
-    assert parse_wkt(p2.to_wkt())?.equals(p2)
-    assert parse_wkb(p2.to_wkb().view_of())?.equals(p2)
+    assert parse_wkt(p2.to_wkt()?)?.equals(p2)
+    assert parse_wkb(p2.to_wkb()?.view_of())?.equals(p2)
 
     let pz = Geometry.Point(Coord.xyz(1.0, 2.0, 3.5))
-    assert parse_wkt(pz.to_wkt())?.equals(pz)
-    assert parse_wkb(pz.to_wkb().view_of())?.equals(pz)
+    assert parse_wkt(pz.to_wkt()?)?.equals(pz)
+    assert parse_wkb(pz.to_wkb()?.view_of())?.equals(pz)
 
     let pzm = Geometry.Point(Coord.xyzm(1.0, 2.0, 3.0, 4.0))
-    assert parse_wkt(pzm.to_wkt())?.equals(pzm)
-    assert parse_wkb(pzm.to_wkb().view_of())?.equals(pzm)
+    assert parse_wkt(pzm.to_wkt()?)?.equals(pzm)
+    assert parse_wkb(pzm.to_wkb()?.view_of())?.equals(pzm)
 
-    let ewkt = p2.clone().with_srid(4326).to_ewkt()
+    let ewkt = p2.clone().with_srid(4326).to_ewkt()?
     assert ewkt.starts_with("SRID=4326;POINT")
     let parsed_ewkt = parse_ewkt(ewkt)?
     assert parsed_ewkt.srid == .Some(4326)
@@ -22,12 +22,12 @@ test "OGC Geometry WKT/EWKT and ISO/EWKB codecs round-trip all 7 geometry types 
 
     let empty_pt = Geometry.Empty(.Point)
     assert parse_wkt("POINT EMPTY")?.equals(empty_pt)
-    assert parse_wkb(empty_pt.to_wkb().view_of())?.equals(empty_pt)
+    assert parse_wkb(empty_pt.to_wkb()?.view_of())?.equals(empty_pt)
 
     // 2. LineString
     let line = Geometry.LineString([Coord.xy(0.0, 0.0), Coord.xy(3.0, 4.0), Coord.xy(6.0, 0.0)])
-    assert parse_wkt(line.to_wkt())?.equals(line)
-    assert parse_wkb(line.to_wkb().view_of())?.equals(line)
+    assert parse_wkt(line.to_wkt()?)?.equals(line)
+    assert parse_wkb(line.to_wkb()?.view_of())?.equals(line)
 
     // 3. Polygon with interior hole
     let poly = Geometry.Polygon(
@@ -45,30 +45,30 @@ test "OGC Geometry WKT/EWKT and ISO/EWKB codecs round-trip all 7 geometry types 
             Coord.xy(2.0, 2.0),
         ]),
     )
-    assert parse_wkt(poly.to_wkt())?.equals(poly)
-    assert parse_wkb(poly.to_wkb().view_of())?.equals(poly)
+    assert parse_wkt(poly.to_wkt()?)?.equals(poly)
+    assert parse_wkb(poly.to_wkb()?.view_of())?.equals(poly)
 
     // 4. MultiPoint, MultiLineString, MultiPolygon, GeometryCollection
     let mp = Geometry.MultiPoint([Coord.xy(1.0, 2.0), Coord.xy(3.0, 4.0)])
-    assert parse_wkt(mp.to_wkt())?.equals(mp)
-    assert parse_wkb(mp.to_wkb().view_of())?.equals(mp)
+    assert parse_wkt(mp.to_wkt()?)?.equals(mp)
+    assert parse_wkb(mp.to_wkb()?.view_of())?.equals(mp)
 
     let mls = Geometry.MultiLineString([
         [Coord.xy(0.0, 0.0), Coord.xy(1.0, 1.0)],
         [Coord.xy(2.0, 2.0), Coord.xy(3.0, 3.0)],
     ])
-    assert parse_wkt(mls.to_wkt())?.equals(mls)
-    assert parse_wkb(mls.to_wkb().view_of())?.equals(mls)
+    assert parse_wkt(mls.to_wkt()?)?.equals(mls)
+    assert parse_wkb(mls.to_wkb()?.view_of())?.equals(mls)
 
     let mpoly = Geometry.MultiPolygon([
         PolygonRings.new([Coord.xy(0.0, 0.0), Coord.xy(1.0, 0.0), Coord.xy(1.0, 1.0), Coord.xy(0.0, 0.0)]),
     ])
-    assert parse_wkt(mpoly.to_wkt())?.equals(mpoly)
-    assert parse_wkb(mpoly.to_wkb().view_of())?.equals(mpoly)
+    assert parse_wkt(mpoly.to_wkt()?)?.equals(mpoly)
+    assert parse_wkb(mpoly.to_wkb()?.view_of())?.equals(mpoly)
 
     let gc = Geometry.GeometryCollection([p2.clone(), line.clone()])
-    assert parse_wkt(gc.to_wkt())?.equals(gc)
-    assert parse_wkb(gc.to_wkb().view_of())?.equals(gc)
+    assert parse_wkt(gc.to_wkt()?)?.equals(gc)
+    assert parse_wkb(gc.to_wkb()?.view_of())?.equals(gc)
 
     // 5. Big-endian (XDR = 0) WKB + EWKB SRID decoding
     let be = std.bytes.Bytes.with_capacity(25)
@@ -118,13 +118,14 @@ test "DuckDB spatial extension end-to-end: GEOMETRY storage, WKB/WKT round-trip,
             ]))
 
             let _ = ctx.execute_sql(
-                "INSERT INTO \"places\" VALUES (1, 'Outer', ST_GeomFromText(${duckdb.provider.quote_sql_str(sq1.to_wkt())}))",
+                "INSERT INTO \"places\" VALUES (1, 'Outer', ST_GeomFromText(${duckdb.provider.quote_sql_str(sq1.to_wkt()?)}))",
             )?
             let wkb_stmt = ctx.connection().prepare("INSERT INTO \"places\" VALUES (2, 'Inner', ST_GeomFromWKB(?))") catch { e => {
                 fail duckdb.provider.ProviderError.from_driver(e)
             } }
             defer wkb_stmt.close()
-            wkb_stmt.bind_value(1, .Blob(sq2.to_wkb())) catch { e => {
+            let square_bytes = sq2.to_wkb()?
+            wkb_stmt.bind_value(1, .Blob(square_bytes)) catch { e => {
                 fail duckdb.provider.ProviderError.from_driver(e)
             } }
             let _ = wkb_stmt.execute_non_query() catch { e => {
@@ -142,7 +143,7 @@ test "DuckDB spatial extension end-to-end: GEOMETRY storage, WKB/WKT round-trip,
                     select_geom_wkt(duckdb.provider.col("geom"), "wkt"),
                     select_geom_wkb(duckdb.provider.col("geom"), "wkb"),
                 ])
-                .filter(st_contains(duckdb.provider.col("geom"), geom_from_wkt(probe_pt)))
+                .filter(st_contains(duckdb.provider.col("geom"), geom_from_wkt(probe_pt)?))
                 .order_by(duckdb.provider.col("id"), false)
 
             let rows = ctx.execute_query(q)?.collect_and_close()?
@@ -204,7 +205,7 @@ test "Spatial review regressions: WKB OOM/trailing guards, UTF-8 WKT safety, emp
     assert (try parse_wkb(oom_wkb)).is_err()
 
     // 2. Trailing WKB bytes rejected
-    let pt_wkb = Geometry.Point(Coord.xy(1.0, 2.0)).to_wkb()
+    let pt_wkb = Geometry.Point(Coord.xy(1.0, 2.0)).to_wkb()?
     pt_wkb.push(0xAAu8)
     assert (try parse_wkb(pt_wkb.view_of())).is_err()
 
@@ -216,10 +217,10 @@ test "Spatial review regressions: WKB OOM/trailing guards, UTF-8 WKT safety, emp
 
     // 4. MultiLineString with EMPTY sub-element round-trips cleanly in WKT & WKB
     let mls_empty = Geometry.MultiLineString([[], [Coord.xy(0.0, 0.0), Coord.xy(1.0, 1.0)]])
-    let wkt_mls = mls_empty.to_wkt()
+    let wkt_mls = mls_empty.to_wkt()?
     assert wkt_mls.contains("EMPTY")
     assert parse_wkt(wkt_mls)?.equals(mls_empty)
-    assert parse_wkb(mls_empty.to_wkb().view_of())?.equals(mls_empty)
+    assert parse_wkb(mls_empty.to_wkb()?.view_of())?.equals(mls_empty)
 
     // 5. Live DuckDB ST_NGeometries and ST_Extent_Agg work cleanly
     provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, duckdb.provider.DbDiagnostics.Noop } {

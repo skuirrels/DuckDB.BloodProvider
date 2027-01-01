@@ -102,4 +102,4 @@ jobs:
           blood build blood_duckdb_cli.main -o target/blood_duckdb_cli
           blood build blood_ext --emit cdylib -o "target/libblood_ext.${EXT}"
           ./target/blood_duckdb_cli --help
-          ./target/blood_duckdb_cli migrations script --profile native --version 1.5
+          ./target/blood_duckdb_cli migrations script --history-only --profile native --version 1.5

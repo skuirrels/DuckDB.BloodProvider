@@ -283,18 +283,10 @@ pub fn generate_migration_op_sql(
         .RenameTable { schema, old_name, new_name } => {
             ["ALTER TABLE ${qualified_table_name(schema, old_name)} RENAME TO ${quote_ident(new_name)}"]
         },
-        .TransferTableSchema { old_schema, table, new_schema } => {
-            if !caps.supports_table_schema_transfer {
-                fail ProviderError.new(.UnsupportedOperation, "Transferring table schema is not supported on profile ${caps.profile}")
-            }
-            let src = qualified_table_name(old_schema, table)
-            let dst = qualified_table_name(.Some(new_schema.clone()), table)
-            [
-                "CREATE SCHEMA IF NOT EXISTS ${quote_ident(new_schema)}",
-                "CREATE TABLE ${dst} AS SELECT * FROM ${src}",
-                "DROP TABLE ${src}",
-            ]
-        },
+        .TransferTableSchema { .. } => fail ProviderError.new(
+            .UnsupportedOperation,
+            "Schema transfer requires live catalog metadata. Use DbContext.migrate() or provide explicit DDL.",
+        ),
         .AddColumn { schema, table, column } => {
             if column.is_primary_key {
                 fail ProviderError.new(
@@ -603,10 +595,9 @@ pub fn DbContext.migrate_to(
             if applied_set.contains(m.id) {
                 continue
             }
-            let stmts = compile_ops_for_context(ctx, m.up.view_of())?
             let executed = run_migration_in_tx(
                 ctx,
-                stmts.view_of(),
+                m.up.view_of(),
                 "INSERT INTO ${qhist} (\"migration_id\", \"product_version\", \"applied_at\") VALUES (${quote_sql_str(m.id)}, ${quote_sql_str(MIGRATIONS_PRODUCT_VERSION)}, CURRENT_TIMESTAMP)",
             )?
             report.applied.push(m.id.clone())
@@ -620,10 +611,9 @@ pub fn DbContext.migrate_to(
     while idx > target_idx {
         let m = migrations[idx.to_u64()]
         if applied_set.contains(m.id) {
-            let stmts = compile_ops_for_context(ctx, m.down.view_of())?
             let executed = run_migration_in_tx(
                 ctx,
-                stmts.view_of(),
+                m.down.view_of(),
                 "DELETE FROM ${qhist} WHERE \"migration_id\" = ${quote_sql_str(m.id)}",
             )?
             report.reverted.push(m.id.clone())
@@ -635,12 +625,81 @@ pub fn DbContext.migrate_to(
     report
 }
 
-priv fn compile_ops_for_context(
+// Only use definitions from the connected catalog. The first unquoted
+// opening parenthesis starts the column list or the index expressions.
+priv fn transfer_definition(ddl: str) -> str fails { ProviderError } {
+    let pos = find_top_level_byte(ddl, 0, 40u8) ?? fail ProviderError.new(.UnsupportedOperation, "Missing catalog definition for schema transfer")
+    if ddl[0..pos].contains(" USING ") {
+        fail ProviderError.new(.UnsupportedOperation, "Custom index methods require an explicit migration")
+    }
+    ddl[pos..ddl.len()].clone()
+}
+
+priv fn transfer_table(
+    ctx: DbContext,
+    old_schema: Option<str>,
+    table: str,
+    new_schema: str,
+) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !ctx.capabilities().supports_table_schema_transfer {
+        fail ProviderError.new(.UnsupportedOperation, "Schema transfer is unavailable for this profile")
+    }
+    let (catalog, active_schema) = active_catalog_and_schema(ctx.connection())?
+    let schema = old_schema ?? active_schema
+    let src = "${quote_ident(catalog)}.${quote_ident(schema)}.${quote_ident(table)}"
+    let dst = "${quote_ident(catalog)}.${quote_ident(new_schema)}.${quote_ident(table)}"
+    let filter = "database_name = ? AND schema_name = ? AND table_name = ?"
+    let args: Vec<duckdb.driver.DuckDbValue> = [.Varchar(catalog.clone()), .Varchar(schema.clone()), .Varchar(table.clone())]
+    let tables = execute_prepared_rows(ctx.connection(),
+        "SELECT sql FROM duckdb_tables() WHERE ${filter} AND NOT temporary AND comment IS NULL AND cardinality(tags) = 0", args.view_of())?
+    if tables.len() != 1 {
+        fail ProviderError.new(.UnsupportedOperation, "No unambiguous permanent table without comments or tags found for ${src}")
+    }
+    let .Varchar(ddl) = tables[0][0] else {
+        fail ProviderError.new(.UnsupportedOperation, "Missing CREATE TABLE statement for ${src}")
+    }
+    let column_tags = if ctx.engine_version().at_least(EngineVersion.cyanoptera()) { " OR cardinality(tags) > 0" } else { "" }
+    let unsupported = execute_prepared_rows(ctx.connection(),
+        "SELECT 1 FROM duckdb_columns() WHERE ${filter} AND (comment IS NOT NULL${column_tags}) LIMIT 1", args.view_of())?
+    if !unsupported.is_empty() || ddl.contains("FOREIGN KEY") {
+        fail ProviderError.new(.UnsupportedOperation, "Column metadata or foreign keys on ${src} require an explicit migration")
+    }
+    let indexes = execute_prepared_rows(ctx.connection(),
+        "SELECT index_name, is_unique, sql, comment IS NULL AND cardinality(tags) = 0 FROM duckdb_indexes() WHERE ${filter}", args.view_of())?
+    let body = transfer_definition(ddl)?
+    let _ = ctx.execute_sql("CREATE SCHEMA IF NOT EXISTS ${quote_ident(catalog)}.${quote_ident(new_schema)}")?
+    let _ = ctx.execute_sql("CREATE TABLE ${dst} ${body}")?
+    let _ = ctx.execute_sql("INSERT INTO ${dst} SELECT * FROM ${src}")?
+    for idx in indexes {
+        if idx[0] is .Varchar(name) && idx[1] is .Bool(unique) && idx[2] is .Varchar(sql) && idx[3] is .Bool(true) {
+            let kind = if unique { "UNIQUE " } else { "" }
+            let definition = transfer_definition(sql)?
+            let _ = ctx.execute_sql("CREATE ${kind}INDEX ${quote_ident(name)} ON ${dst} ${definition}")?
+        } else {
+            fail ProviderError.new(.UnsupportedOperation, "Cannot preserve index metadata for ${src}")
+        }
+    }
+    let verified = execute_prepared_rows(ctx.connection(), "SELECT (SELECT COUNT(*) FROM ${src}) = (SELECT COUNT(*) FROM ${dst})", [])?
+    if !(verified[0][0] is .Bool(true)) {
+        fail ProviderError.new(.ConcurrencyConflict, "Row count changed during schema transfer of ${src}")
+    }
+    let _ = ctx.execute_sql("DROP TABLE ${src}")?
+    4 + indexes.len()
+}
+
+priv fn run_migration_in_tx(
     ctx: DbContext,
     ops: [MigrationOp],
-) -> Vec<str> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    let all: Vec<str> = []
+    history_sql: str,
+) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    errdefer rollback_best_effort(ctx)
+    let count: u64 = 0
     for op in ops {
+        if op is .TransferTableSchema { old_schema, table, new_schema } {
+            count = count + transfer_table(ctx, old_schema, table, new_schema)?
+            continue
+        }
         // Live DB check for RebuildTable inbound FK safety using quote-aware FK parser (no LIKE wildcard injection)
         if op is .RebuildTable { target, .. } {
             if target.source is .Physical { table, .. } {
@@ -664,41 +723,14 @@ priv fn compile_ops_for_context(
             }
         }
         let stmts = generate_migration_op_sql(op, ctx.capabilities(), ctx.options(), ctx.models())?
-        for s in move stmts {
-            all.push(move s)
-        }
-    }
-    all
-}
-
-priv fn run_migration_in_tx(
-    ctx: DbContext,
-    stmts: [str],
-    history_sql: str,
-) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    let _ = ctx.execute_sql("BEGIN TRANSACTION")?
-    let res = try {
-        let count: u64 = 0
-        for s in stmts {
-            let _ = ctx.execute_sql(s)?
+        for sql in stmts {
+            let _ = ctx.execute_sql(sql)?
             count = count + 1
         }
-        let _ = ctx.execute_sql(history_sql)?
-        count + 1
     }
-    match res {
-        .Ok(n) => {
-            let _ = ctx.execute_sql("COMMIT") catch { e => {
-                rollback_best_effort(ctx)
-                fail e
-            } }
-            n
-        },
-        .Err(err) => {
-            rollback_best_effort(ctx)
-            fail err
-        },
-    }
+    let _ = ctx.execute_sql(history_sql)?
+    let _ = ctx.execute_sql("COMMIT")?
+    count + 1
 }
 
 // --- Plain SQL Script Generation (explicitly rejects --idempotent) ---

@@ -65,18 +65,22 @@ priv fn terminal_aggregate_plan(
 ) -> CommandPlan fails { ProviderError } {
     let must_wrap = q.distinct || !q.set_ops.is_empty() || q.qualify.is_some() || !q.order_by.is_empty()
     if must_wrap {
-        let inner = compile_query(q, opts)?
-        let outer = QueryBuilder.from_sql(inner.sql)
-            .with_alias("__sub")
-            .select([select_as(move selector, "__val")])
-        let outer_compiled = compile_query(outer, opts)?
-        let all_params = inner.parameters
-        for p in move outer_compiled.parameters {
-            all_params.push(move p)
+        if q.is_split_query {
+            fail ProviderError.new(.SplitQueryNotSupported, "Split queries cannot be compiled into a single SQL command")
         }
+        // Allocate all parameters in one namespace, including the selector.
+        let st = new_sql_build_state(opts)
+        emit_query(mut st, q)?
+        let inner = bytes_to_sql(st.buf)?
+        st.buf.clear()
+        st.buf.push_str("SELECT ${agg_fn}(\"__val\") FROM (SELECT ")
+        emit_expr(mut st, selector)?
+        st.buf.push_str(" AS \"__val\" FROM (")
+        st.buf.push_str(inner)
+        st.buf.push_str(") AS \"__sub\") AS \"__q\"")
         return CommandPlan {
-            command_text: "SELECT ${agg_fn}(\"__val\") FROM (${outer_compiled.sql}) AS \"__q\""
-            parameters: move all_params
+            command_text: bytes_to_sql(st.buf)?
+            parameters: move st.params
         }
     }
     let projected = QueryBuilder {

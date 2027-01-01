@@ -285,7 +285,14 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
             archive_tier(ctx, cfg, "2026-03-01")?
         } }
         assert crash_res.is_err()
-        // Because crash happened before hot delete, order #4 exists in BOTH hot & cold (gen 2) -> conflict detected!
+        // Rollback keeps the previous generation active. Retry skips the abandoned files.
+        assert capture_archive_recovery_checkpoint(ctx, cfg)?.generation_id == cp.generation_id
+        assert get_archive_conflicts(ctx, cfg, 10)?.is_empty()
+        let retry = provide { TierFailureHook.Noop } { archive_tier(ctx, cfg, "2026-03-01")? }
+        assert retry.archived_root_rows == 1
+        assert retry.generation_id == 3
+        // Create a real late-arrival conflict to exercise the independent reconcile guard.
+        let _ = ctx.execute_sql("INSERT INTO \"orders\" VALUES (4, DATE '2026-03-02', 450.0)")?
         let conflicts = get_archive_conflicts(ctx, cfg, 10)?
         assert conflicts.len() == 1
         assert conflicts[0] is .Int32(4)
@@ -301,7 +308,7 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
         let gen_after_tomb = provide { TierFailureHook.Noop } {
             reconcile_archive_tier(ctx, cfg, TierReconcileOptions.default().with_tombstones([.Int32(1)]))?
         }
-        assert gen_after_tomb == 3
+        assert gen_after_tomb == 4
         // Orders #2, #3, #4 remain (order #1 tombstoned)
         let after_tomb = ctx.execute_query(
             QueryBuilder.from_table("orders_tiered").select([select_as(fn_count_all(), "cnt")]),
@@ -333,10 +340,10 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
         let s3_cfg = TierRootConfig.new(orders.clone(), "id", "order_date", "s3://bucket/prefix")
         assert (try purge_archive_older_than(ctx, s3_cfg, "2026-01-01")).is_err()
 
-        // 7. Generation inventory & cleanup plan revalidation (all 4 old generations are obsolete when active == 0)
+        // 7. Generation inventory & cleanup plan revalidation (all 5 old generations are obsolete when active == 0)
         let cleanup_plan = plan_archive_generation_cleanup(ctx, cfg)?
         assert cleanup_plan.active_generation == 0
-        assert cleanup_plan.obsolete_generations.len() == 4
+        assert cleanup_plan.obsolete_generations.len() == 5
         assert revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup_plan)?
 
         // 8. Recovery plan & apply restores control table & views to checkpoint gen 1

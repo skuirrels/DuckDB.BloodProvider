@@ -18,9 +18,14 @@ pub linear struct QueryResult {
     priv has_current_row: bool
     priv exhausted: bool
     priv is_streaming: bool
+    priv tx: Option<TxState>
 }
 
 pub fn QueryResult.from_native(move raw: duckdb.sys.DuckDbResult) -> QueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    result_with_tx(move raw, .None)
+}
+
+priv fn result_with_tx(move raw: duckdb.sys.DuckDbResult, move tx: Option<TxState>) -> QueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } {
     let col_count = duckdb.sys.DuckDbApi.column_count(mut raw)
     let cols = Vec.with_capacity<ColumnMeta>(col_count)
     for i in 0..col_count {
@@ -44,6 +49,7 @@ pub fn QueryResult.from_native(move raw: duckdb.sys.DuckDbResult) -> QueryResult
         has_current_row: false
         exhausted: false
         is_streaming: streaming
+        tx: move tx
     }
 }
 
@@ -113,6 +119,9 @@ pub fn QueryResult.next_row(mut qr: QueryResult) -> bool needs { duckdb.sys.Duck
             duckdb.sys.DuckDbApi.fetch_chunk(move qr.raw)
         }
         if chunk == 0 {
+            if qr.tx is .Some(state) && duckdb.sys.DuckDbApi.result_error(mut qr.raw) != 0 {
+                abort_tx_state(state)
+            }
             qr.exhausted = true
             qr.has_current_row = false
             qr.chunk_size = 0
@@ -223,7 +232,8 @@ pub fn QueryResult.read_row_values(qr: QueryResult) -> Vec<DuckDbValue> needs { 
 }
 
 pub fn QueryResult.close(move qr: QueryResult) needs { duckdb.sys.DuckDbApi } {
-    let QueryResult { raw, current_chunk, .. } = move qr
+    let QueryResult { raw, current_chunk, tx, .. } = move qr
+    release_tx_state(move tx)
     if current_chunk != 0 {
         let c = current_chunk
         duckdb.sys.DuckDbApi.destroy_data_chunk(mut c)

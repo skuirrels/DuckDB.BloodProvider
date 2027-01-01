@@ -309,7 +309,7 @@ pub fn refresh_tiered_views(
     gen_id: i64,
 ) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let hash = compute_tier_contract_hash(cfg)
-    let qroot = quote_ident(cfg.root_entity.name)
+    let qroot = entity_qualified_name(cfg.root_entity)?
     let qview = quote_ident(cfg.resolved_view_name())
     let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
 
@@ -358,7 +358,7 @@ pub fn refresh_tiered_views(
             .Some(v) => v.clone(),
             .None => "${ch.entity.name}_tiered",
         }
-        let qch = quote_ident(ch.entity.name)
+        let qch = entity_qualified_name(ch.entity)?
         let qchv = quote_ident(ch_view_name)
         let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
         let scope_pred = match ch.shared_root_scope_column {
@@ -677,6 +677,16 @@ priv fn allocate_next_generation_id(
             max_seen = g
         }
     }
+    // Remote inventory only tracks the active generation. A failed COPY
+    // can leave partitions in the next directory, so skip occupied prefixes.
+    if is_remote_uri(cfg.archive_base_uri) {
+        loop {
+            let prefix = generation_dir(cfg.archive_base_uri, cfg.root_entity.name, max_seen + 1)
+            let existing = execute_prepared_rows(ctx.connection(), "SELECT 1 FROM glob(?) LIMIT 1", [.Varchar("${prefix}/**/*.parquet")])?
+            if existing.is_empty() { break }
+            max_seen = max_seen + 1
+        }
+    }
     max_seen + 1
 }
 
@@ -739,13 +749,15 @@ priv fn archive_tier_inner(
     cutoff_exclusive: str,
 ) -> TierArchiveResult needs { duckdb.sys.DuckDbApi, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
     ensure_tiered_stores_created(ctx, cfg)?
+    // COPY and DELETE must see the same snapshot. A failed publish leaves
+    // only unreferenced files, never a visible mixture of two generations.
+    let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    errdefer rollback_best_effort(ctx)
     let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "Missing tier control row")
     let prev_gen = ctrl.generation_id
-    let new_gen = allocate_next_generation_id(ctx, cfg, prev_gen)?
 
     let qroot = entity_qualified_name(cfg.root_entity)?
     let qwm = quote_ident(cfg.watermark_column)
-    let qkey = quote_ident(cfg.key_column)
     let pred = match from_inclusive {
         .Some(lo) => "${qwm} IS NOT NULL AND ${qwm} >= ${quote_sql_str(lo)} AND ${qwm} < ${quote_sql_str(cutoff_exclusive)}",
         .None => "${qwm} IS NOT NULL AND ${qwm} < ${quote_sql_str(cutoff_exclusive)}",
@@ -754,6 +766,7 @@ priv fn archive_tier_inner(
     let cnt_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qroot} WHERE ${pred}", [])?
     let to_archive = match cnt_rows[0][0] { .Int64(n) if n > 0 => n.to_u64(), _ => 0u64 }
     if to_archive == 0 {
+        let _ = ctx.execute_sql("COMMIT")?
         return TierArchiveResult {
             generation_id: prev_gen
             archived_root_rows: 0
@@ -762,6 +775,21 @@ priv fn archive_tier_inner(
             watermark_cutoff: cutoff_exclusive.clone()
         }
     }
+
+    if !get_archive_conflicts(ctx, cfg, 1)?.is_empty() {
+        fail ProviderError.new(.TierConflict, "Resolve conflicting hot and cold keys before archiving '${cfg.root_entity.name}'")
+    }
+    // Claim this root before allocating a generation or writing any files.
+    let qctrl = quote_ident(TIER_CONTROL_TABLE)
+    let claimed = execute_prepared_non_query(
+        ctx.connection(),
+        "UPDATE ${qctrl} SET \"updated_at\" = CURRENT_TIMESTAMP WHERE \"root_name\" = ? AND \"generation_id\" = ?",
+        [.Varchar(cfg.root_entity.name.clone()), .Int64(prev_gen)],
+    )?
+    if claimed != 1 {
+        fail ProviderError.new(.TierConflict, "Could not claim tier generation for '${cfg.root_entity.name}'")
+    }
+    let new_gen = allocate_next_generation_id(ctx, cfg, prev_gen)?
 
     // Stage 1: Write immutable Parquet generation (unioning previous cold generation + newly archived hot rows)
     TierFailureHook.checkpoint("archive.before_parquet_write")?
@@ -779,6 +807,7 @@ priv fn archive_tier_inner(
 
     // Export children belonging to archived roots
     let archived_children: u64 = 0
+    let child_deletes: Vec<str> = []
     for ch in cfg.children {
         let ch_out_dir = generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen, ch.entity.name)
         ensure_local_dir_if_path(ch_out_dir)?
@@ -789,6 +818,7 @@ priv fn archive_tier_inner(
             .None => "",
         }
         let ch_pred = "${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM ${qroot} WHERE ${pred})${scope_pred}"
+        child_deletes.push("DELETE FROM ${qch} WHERE ${ch_pred}")
         let ch_cnt = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qch} WHERE ${ch_pred}", [])?
         if ch_cnt[0][0] is .Int64(n) && n > 0 {
             archived_children = archived_children + n.to_u64()
@@ -805,7 +835,6 @@ priv fn archive_tier_inner(
 
     // Stage 2: Publish new generation & watermark into control table
     TierFailureHook.checkpoint("archive.before_control_publish")?
-    let qctrl = quote_ident(TIER_CONTROL_TABLE)
     let _ = execute_prepared_non_query(
         ctx.connection(),
         "UPDATE ${qctrl} SET \"generation_id\" = ?, \"watermark_cutoff\" = ?, \"updated_at\" = CURRENT_TIMESTAMP WHERE \"root_name\" = ?",
@@ -816,36 +845,17 @@ priv fn archive_tier_inner(
     TierFailureHook.checkpoint("archive.before_view_refresh")?
     refresh_tiered_views(ctx, cfg, new_gen)?
 
-    // Stage 4: Atomically delete exact archived keys from hot DuckDB tables (never deleting late-arriving rows)
+    // Stage 4: Reuse exactly the export predicates, never the cumulative archive keys.
     TierFailureHook.checkpoint("archive.before_hot_delete")?
-    let new_root_glob = "${root_out_dir}/**/*.parquet"
-    let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
-    let _ = ctx.execute_sql("BEGIN TRANSACTION")?
-    let del_res = try {
-        for ch in cfg.children {
-            let qch = entity_qualified_name(ch.entity)?
-            let scope_pred = match ch.shared_root_scope_column {
-                .Some(sc) => " AND ${quote_ident(sc)} = ${quote_sql_str(cfg.root_entity.name)}",
-                .None => "",
-            }
-            let ch_del_pred = "${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM read_parquet(${quote_sql_str(new_root_glob)}${hive_opt}))${scope_pred}"
-            let _ = ctx.execute_sql("DELETE FROM ${qch} WHERE ${ch_del_pred}")?
-        }
-        ctx.execute_sql("DELETE FROM ${qroot} WHERE ${qkey} IN (SELECT ${qkey} FROM read_parquet(${quote_sql_str(new_root_glob)}${hive_opt}))")?
+    let deleted_children: u64 = 0
+    for sql in child_deletes {
+        deleted_children = deleted_children + ctx.execute_sql(sql)?
     }
-    let deleted_hot = match del_res {
-        .Ok(n) => {
-            let _ = ctx.execute_sql("COMMIT") catch { e => {
-                rollback_best_effort(ctx)
-                fail e
-            } }
-            n
-        },
-        .Err(err) => {
-            rollback_best_effort(ctx)
-            fail err
-        },
+    let deleted_hot = ctx.execute_sql("DELETE FROM ${qroot} WHERE ${pred}")?
+    if deleted_hot != to_archive || deleted_children != archived_children {
+        fail ProviderError.new(.TierConflict, "Hot delete counts differ from the archived snapshot")
     }
+    let _ = ctx.execute_sql("COMMIT")?
 
     TierArchiveResult {
         generation_id: new_gen
@@ -895,7 +905,7 @@ pub fn get_archive_conflicts(
     if gen_id <= 0 {
         return []
     }
-    let qroot = quote_ident(cfg.root_entity.name)
+    let qroot = entity_qualified_name(cfg.root_entity)?
     let qkey = quote_ident(cfg.key_column)
     let cold_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, gen_id)}/**/*.parquet"
     let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
@@ -990,14 +1000,11 @@ pub fn reconcile_archive_tier(
     let published_gen = if written == 0 { 0i64 } else { new_gen }
 
     if published_gen > 0 {
+        let retained = "${out_dir}/**/*.parquet"
         for ch in cfg.children {
             let prev_ch_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id, ch.entity.name)}/**/*.parquet"
             let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
-            let ch_where = if tomb_lits.is_empty() {
-                ""
-            } else {
-                " WHERE ${quote_ident(ch.parent_fk_column)} NOT IN (${std.text.join(tomb_lits, ", ")})"
-            }
+            let ch_where = " WHERE ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM read_parquet(${quote_sql_str(retained)}${hive_opt}))"
             let ch_out_dir = generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen, ch.entity.name)
             ensure_local_dir_if_path(ch_out_dir)?
             let ch_out_file = "${ch_out_dir}/data.parquet"
@@ -1060,7 +1067,7 @@ pub fn restore_archive_tier(
             let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
             let prev_ch_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id, ch.entity.name)}/**/*.parquet"
             let _ = ctx.execute_sql(
-                "INSERT INTO ${qch} (${ch_cols}) SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${quote_ident(ch.parent_fk_column)} IN (${key_lits})",
+                "INSERT INTO ${qch} (${ch_cols}) SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${quote_ident(ch.parent_fk_column)} IN (SELECT ${quote_ident(ch.parent_key_column)} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qkey} IN (${key_lits}))",
             )?
         }
         restored_roots
