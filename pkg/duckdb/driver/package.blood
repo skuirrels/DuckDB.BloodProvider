@@ -1,6 +1,6 @@
 Package {
     name: "duckdb.driver"
-    version: "2.0.2"
+    version: "2.0.3"
     deps: [
         Dep { name: "duckdb.sys", allow_ffi: true }
     ]
