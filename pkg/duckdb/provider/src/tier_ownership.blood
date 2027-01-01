@@ -1,0 +1,80 @@
+namespace duckdb.provider
+
+priv fn child_ownership(cfg: TierRootConfig, ch: TierChildConfig) -> str fails { ProviderError } {
+    if ch.shared_root_scope_column is .Some(scope) {
+        for col in ch.entity.columns {
+            if col.name == scope && !scope.is_empty() { return "scope:${scope}" }
+        }
+        fail ProviderError.new(.ModelValidation,"Unknown archive scope column on ${ch.entity.name}")
+    }
+    "exclusive:${cfg.root_entity.name}"
+}
+
+priv fn archive_source_id(entity: EntityMeta, current: str) -> str fails { ProviderError } {
+    if entity.source is .Physical {schema,table} {
+        let resolved = schema.clone() ?? current.clone()
+        return std.text.ascii_lower_str(qualified_table_name(.Some(resolved),table))
+    }
+    fail ProviderError.new(.ModelValidation,"Archive ownership requires a physical table")
+}
+
+// Two roots can be opened on different connections without ever being
+// passed to the same preflight. Persist one ownership rule per child.
+priv fn register_child_ownership(ctx: DbContext, cfg: TierRootConfig)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if cfg.children.is_empty() { return }
+    let (_, current) = active_catalog_and_schema(ctx.connection())?
+    let _ = ctx.execute_sql("CREATE TABLE IF NOT EXISTS __blood_tier_ownership (child VARCHAR PRIMARY KEY, binding VARCHAR NOT NULL, physical_name VARCHAR UNIQUE NOT NULL)")?
+    for ch in cfg.children {
+        let child = std.text.ascii_lower_str(ch.entity.name)
+        let binding = child_ownership(cfg,ch)?
+        let source = archive_source_id(ch.entity,current)?
+        let _ = execute_prepared_non_query(ctx.connection(),
+            "INSERT INTO __blood_tier_ownership VALUES (?,?,?) ON CONFLICT DO NOTHING",
+            [.Varchar(child.clone()),.Varchar(binding.clone()),.Varchar(source.clone())])?
+        let rows = execute_prepared_rows(ctx.connection(),
+            "SELECT 1 FROM __blood_tier_ownership WHERE child=? AND binding=? AND physical_name=?",
+            [.Varchar(child.clone()),.Varchar(binding.clone()),.Varchar(source.clone())])?
+        if rows.is_empty() { fail ProviderError.new(.TierConflict,"Archive child ownership conflict on ${child}") }
+    }
+}
+
+// v2.3 recorded the physical child columns but not their ownership.
+// An explicit call attests the original model. Validate the old publication
+// before atomically replacing only the marker, ledger and views.
+pub fn upgrade_archive_child_contract(ctx: DbContext, cfg: TierRootConfig)
+    -> ArchiveRecoveryCheckpoint needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if cfg.children.is_empty() { fail ProviderError.new(.InvalidOption,"No child archive to upgrade") }
+    upgrade_archive_contract(ctx,cfg)?
+}
+
+pub fn upgrade_archive_contract(ctx: DbContext, cfg: TierRootConfig)
+    -> ArchiveRecoveryCheckpoint needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !cfg.parents.is_empty() || tier_contract_hash(cfg,false) == compute_tier_contract_hash(cfg) {
+        fail ProviderError.new(.InvalidOption,"Expected a legacy model with children or an explicit physical mapping")
+    }
+    let _ = ctx.execute_sql("BEGIN TRANSACTION")?
+    errdefer rollback_best_effort(ctx)
+    let ctrl = load_tier_control(ctx,cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict,"Missing archive control")
+    let legacy = tier_contract_hash(cfg,false)
+    if ctrl.contract_hash != legacy || ctrl.archive_uri != cfg.archive_base_uri {
+        fail ProviderError.new(.TierConflict,"Expected the original v2.3 contract and archive location")
+    }
+    let old = active_publication(ctx,cfg)?
+    if old.is_some() || ctrl.generation_id > 0 || ctrl.watermark_cutoff.is_some() {
+        let files = archive_files(ctx,cfg,ctrl.generation_id)?
+        let expected = publication_fingerprint(cfg,ctrl.generation_id,ctrl.watermark_cutoff,files,legacy)
+        if old != .Some(expected) { fail ProviderError.new(.TierConflict,"Legacy archive evidence changed") }
+    }
+    let updated = execute_prepared_non_query(ctx.connection(),
+        "UPDATE ${quote_ident(TIER_CONTROL_TABLE)} SET contract_hash=?,updated_at=CURRENT_TIMESTAMP WHERE root_name=? AND contract_hash=?",
+        [.Varchar(compute_tier_contract_hash(cfg)),.Varchar(cfg.root_entity.name.clone()),.Varchar(legacy.clone())])?
+    if updated != 1 { fail ProviderError.new(.TierConflict,"Legacy archive changed") }
+    preflight_tiered_storage(ctx,[cfg.clone()])?
+    register_child_ownership(ctx,cfg)?
+    record_publication(ctx,cfg,ctrl.generation_id)?
+    refresh_tiered_views(ctx,cfg,ctrl.generation_id)?
+    let checkpoint = capture_archive_recovery_checkpoint(ctx,cfg)?
+    let _ = ctx.execute_sql("COMMIT")?
+    checkpoint
+}

@@ -69,6 +69,8 @@ pub struct TierRootConfig {
     pub key_column: str
     pub additional_keys: Vec<str>
     pub child_links: Vec<TierLinkPart>
+    pub parents: Vec<TierParent>
+    pub child_matches: Vec<TierChildMatch>
     pub watermark_column: str
     pub granularity: TierGranularity
     pub match_mode: TierMatchMode
@@ -91,6 +93,8 @@ pub fn TierRootConfig.new(
         key_column
         additional_keys: []
         child_links: []
+        parents: []
+        child_matches: []
         watermark_column
         granularity: .Day
         match_mode: .UniqueIndex
@@ -142,11 +146,23 @@ pub fn TierRootConfig.resolved_view_name(c: TierRootConfig) -> str {
 
 // Deterministic BLAKE3 contract marker over resolved physical columns, partition order, transforms, aliases, and store types.
 pub fn compute_tier_contract_hash(cfg: TierRootConfig) -> str {
+    tier_contract_hash(cfg,true)
+}
+
+priv fn tier_contract_hash(cfg: TierRootConfig, include_ownership: bool) -> str {
     let buf = std.bytes.Bytes.with_capacity(256)
     buf.push_str("root:${cfg.root_entity.name}|key:${cfg.key_column}|wm:${cfg.watermark_column}|gran:${cfg.granularity}|")
     for key in cfg.additional_keys { buf.push_str("key:${key.len()}:${key}|") }
     for part in cfg.child_links {
         buf.push_str("link:${part.child}:${part.foreign_key}->${part.parent_key}|")
+    }
+    if include_ownership {
+        if cfg.root_entity.source is .Physical { schema, table } && (schema.is_some() || table != cfg.root_entity.name) {
+            buf.push_str("source:${schema}:${table.len()}:${table}|")
+        }
+        for link in cfg.parents {
+            buf.push_str("parent:${link.child.len()}:${link.child}:${link.parent.len()}:${link.parent}|")
+        }
     }
     for col in cfg.root_entity.columns {
         buf.push_str("col:${col.name}:${col.store_type};")
@@ -156,6 +172,13 @@ pub fn compute_tier_contract_hash(cfg: TierRootConfig) -> str {
     }
     for ch in cfg.children {
         buf.push_str("child:${ch.entity.name}:${ch.parent_fk_column}->${ch.parent_key_column};")
+        // Older contracts did not attest ownership. Never infer it from the
+        // currently supplied model when reopening a child archive.
+        if include_ownership {
+            buf.push_str("source:${ch.entity.source};")
+            buf.push_str("ownership:${ch.shared_root_scope_column};")
+            for key in child_keys(cfg,ch) { buf.push_str("match:${key.len()}:${key};") }
+        }
         for col in ch.entity.columns {
             buf.push_str("ccol:${col.name}:${col.store_type};")
         }
@@ -181,6 +204,7 @@ pub fn ensure_tiered_stores_created(
     if !ctx.capabilities().supports_tiered_storage {
         fail ProviderError.new(.UnsupportedOperation, "Tiered storage is not supported on profile ${ctx.capabilities().profile}")
     }
+    preflight_tiered_storage(ctx,[cfg.clone()])?
     ensure_control_table(ctx)?
     let qctrl = quote_ident(TIER_CONTROL_TABLE)
     if !cfg.read_only_view_mode {
@@ -202,6 +226,7 @@ pub fn ensure_tiered_stores_created(
             if !evidence.is_empty() || active_publication(ctx, cfg)?.is_some() {
                 fail ProviderError.new(.TierConflict, "Archive files or publication history exist without a tier control record")
             }
+            register_child_ownership(ctx,cfg)?
             let _ = execute_prepared_non_query(
                 ctx.connection(),
                 "INSERT INTO ${qctrl} (\"root_name\", \"generation_id\", \"watermark_cutoff\", \"archive_uri\", \"contract_hash\", \"updated_at\") VALUES (?, 0, NULL, ?, ?, CURRENT_TIMESTAMP)",
@@ -216,6 +241,7 @@ pub fn ensure_tiered_stores_created(
                     "Tiered storage contract hash mismatch for '${cfg.root_entity.name}': expected ${rec.contract_hash}, computed ${hash} (schema or partition contract drifted)",
                 )
             }
+            register_child_ownership(ctx,cfg)?
             // Do not replace an existing view with one over a partial generation.
             if active_publication(ctx, cfg)?.is_some() {
                 let _ = capture_archive_recovery_checkpoint(ctx, cfg)?
@@ -233,26 +259,39 @@ pub fn preflight_tiered_storage(
     if !ctx.capabilities().supports_tiered_storage {
         fail ProviderError.new(.UnsupportedOperation, "Tiered storage is not supported on profile ${ctx.capabilities().profile}")
     }
-    // Check shared child ambiguity across independent roots (shared child requires explicit shared_root_scope_column)
-    let seen_children = Map.new<str, str>()
+    let seen_roots = Set.new<str>()
+    let scopes = Map.new<str, str>()
+    let physical = Map.new<str,str>()
+    let (_, current) = active_catalog_and_schema(ctx.connection())?
     for r in roots {
+        if !seen_roots.insert(std.text.ascii_lower_str(r.root_entity.name)) {
+            fail ProviderError.new(.ModelValidation,"Duplicate archive root '${r.root_entity.name}'")
+        }
+        validate_partition_aliases(r)?
+        validate_tier_parents(r)?
+        validate_child_matches(r)?
+        let local = Set.new<str>()
+        let root_source = archive_source_id(r.root_entity,current)?
         for ch in r.children {
-            match seen_children.get_cloned(ch.entity.name) {
-                .Some(other_root) if other_root != r.root_entity.name => {
-                    if ch.shared_root_scope_column.is_none() {
-                        fail ProviderError.new(
-                            .ModelValidation,
-                            "Shared child table '${ch.entity.name}' is bound by both '${other_root}' and '${r.root_entity.name}' without an explicit shared_root_scope_column",
-                        )
-                    }
-                },
-                _ => seen_children.insert(ch.entity.name.clone(), r.root_entity.name.clone()),
+            let child = std.text.ascii_lower_str(ch.entity.name)
+            if !local.insert(child.clone()) {
+                fail ProviderError.new(.ModelValidation,"Duplicate archive child '${child}'")
             }
+            let source = archive_source_id(ch.entity,current)?
+            if source == root_source || (physical.get_view(source) is .Some(alias) && alias != child) {
+                fail ProviderError.new(.ModelValidation,"Archive child table has multiple identities")
+            }
+            physical.insert(source.clone(),child.clone())
+            let scope = "${source}:${child_ownership(r,ch)?}"
+            if scopes.get_view(child) is .Some(other) && other != scope {
+                fail ProviderError.new(.ModelValidation,"Incompatible ownership of shared child '${child}'")
+            }
+            scopes.insert(child,scope)
         }
         // Verify contract hash if control row exists
         if load_tier_control(ctx, r.root_entity.name)? is .Some(rec) {
             let expected = compute_tier_contract_hash(r)
-            if rec.contract_hash != expected {
+            if rec.contract_hash != expected || rec.archive_uri != r.archive_base_uri {
                 fail ProviderError.new(
                     .TierConflict,
                     "Preflight failed: contract marker mismatch on '${r.root_entity.name}' (stored=${rec.contract_hash}, current=${expected})",
@@ -326,6 +365,9 @@ pub fn refresh_tiered_views(
     gen_id: i64,
 ) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let hash = compute_tier_contract_hash(cfg)
+    if load_tier_control(ctx,cfg.root_entity.name)? is .Some(control) && (control.contract_hash != hash || control.archive_uri != cfg.archive_base_uri || control.generation_id != gen_id) {
+        fail ProviderError.new(.TierConflict,"Cannot refresh a view with a different archive contract")
+    }
     let qroot = entity_qualified_name(cfg.root_entity)?
     let qview = quote_ident(cfg.resolved_view_name())
     let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
@@ -340,12 +382,7 @@ pub fn refresh_tiered_views(
     let cold_part_extras: Vec<str> = []
     for p in cfg.partitions {
         if !base_col_set.contains(p.alias) {
-            let expr = match p.transform {
-                .Year => "EXTRACT(YEAR FROM ${quote_ident(p.source_column)})::INTEGER",
-                .Month => "STRFTIME(${quote_ident(p.source_column)}, '%Y-%m')",
-                .Day => "STRFTIME(${quote_ident(p.source_column)}, '%Y-%m-%d')",
-                .Identity => quote_ident(p.source_column),
-            }
+            let expr = partition_expression(p)
             hot_part_extras.push("${expr} AS ${quote_ident(p.alias)}")
             cold_part_extras.push(quote_ident(p.alias))
         }
@@ -384,7 +421,7 @@ pub fn refresh_tiered_views(
         }
         let hot_select = if cfg.include_hot_child_filter {
             // Semijoin crash guard prevents surfacing orphan hot children whose root was already archived
-            "SELECT ${ch_cols} FROM ${qch} WHERE ${tier_link(cfg,ch,false)} IN (SELECT ${tier_link(cfg,ch,true)} FROM ${qroot})${scope_pred}"
+            "SELECT ${ch_cols} FROM ${qch} WHERE ${tier_child_predicate(cfg,ch,"TRUE")?}"
         } else if !scope_pred.is_empty() {
             let sc_name = ch.shared_root_scope_column ?? ""
             "SELECT ${ch_cols} FROM ${qch} WHERE ${quote_ident(sc_name)} = ${quote_sql_str(cfg.root_entity.name)}"
@@ -449,6 +486,21 @@ pub fn refresh_shared_child_tiered_view(
         }
     }
 
+    // Match every arm to the public projection. UNION ALL otherwise
+    // silently swaps values when a peer declares columns in another order.
+    let projection = std.text.join([quote_ident(col.name) for col in child_entity.columns],", ")
+    for ch in matched_children {
+        if ch.entity.source != child_entity.source || ch.entity.columns.len() != child_entity.columns.len() {
+            fail ProviderError.new(.ModelValidation,"Shared child table definitions differ")
+        }
+        for col in child_entity.columns {
+            let found = false
+            for peer in ch.entity.columns {
+                if col.name == peer.name && col.store_type == peer.store_type { found = true }
+            }
+            if !found { fail ProviderError.new(.ModelValidation,"Incompatible shared column '${col.name}'") }
+        }
+    }
     let hash_buf = std.bytes.Bytes.with_capacity(128)
     for r in matched_roots {
         hash_buf.push_str(compute_tier_contract_hash(r))
@@ -473,7 +525,7 @@ pub fn refresh_shared_child_tiered_view(
             if single != qview { let _ = ctx.execute_sql("CREATE OR REPLACE VIEW ${qview} AS SELECT * FROM ${single}")? }
             return
         }
-        arms.push("SELECT * FROM ${shared_component(r,ch)}")
+        arms.push("SELECT ${projection} FROM ${shared_component(r,ch)}")
     }
     let view_sql = "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_shared_contract:${combined_hash} */ ${std.text.join(arms, " UNION ALL ")}"
     let _ = ctx.execute_sql(view_sql)?
@@ -485,6 +537,10 @@ pub fn QueryBuilder.with_tier_partition_pruning(
     move q: QueryBuilder,
     cfg: TierRootConfig,
 ) -> QueryBuilder {
+    // A joined or wrapped query can expose another relation's columns
+    // under the same name. Leave those predicates to DuckDB.
+    if !q.joins.is_empty() || !q.set_ops.is_empty() { return move q }
+    if !(q.source is .Table { name, .. } && name == cfg.resolved_view_name()) { return move q }
     let extra_preds: Vec<SqlExpr> = []
     for w in q.where_clauses {
         collect_partition_pruning_preds(w, cfg.partitions.view_of(), mut extra_preds)
@@ -551,6 +607,11 @@ priv fn synthesize_partition_bound(
     op: BinaryOp,
     bound: str,
 ) -> Option<SqlExpr> {
+    // DuckDB accepts a wider range of date strings than the partition
+    // formatter. Leave noncanonical and timestamp bounds to DuckDB.
+    if !(part.transform is .Identity) {
+        if bound.len() != 10 || (try std.time.parse_date(bound)).is_err() { return .None }
+    }
     // Sound monotonic bound projection: strict `<` / `>` relax to `<=` / `>=` on coarser buckets
     let relaxed_op = match op {
         .Eq => BinaryOp.Eq,
@@ -565,9 +626,6 @@ priv fn synthesize_partition_bound(
             right: Box.new(lit_str(bound.clone()))
         }),
         .Year => {
-            if bound.len() < 4 {
-                return .None
-            }
             let yr = std.num.parse_i64(bound[0..4]) catch {
                 std.Malformed { .. } | std.Overflow { .. } => return .None,
             }
@@ -578,9 +636,6 @@ priv fn synthesize_partition_bound(
             })
         },
         .Month => {
-            if bound.len() < 7 {
-                return .None
-            }
             let ym = bound[0..7].clone()
             .Some(SqlExpr.Binary {
                 left: Box.new(col(part.alias.clone()))
@@ -589,9 +644,6 @@ priv fn synthesize_partition_bound(
             })
         },
         .Day => {
-            if bound.len() < 10 {
-                return .None
-            }
             let ymd = bound[0..10].clone()
             .Some(SqlExpr.Binary {
                 left: Box.new(col(part.alias.clone()))
@@ -727,12 +779,7 @@ priv fn write_cold_root_parquet(
                 part_select_extras.push("${quote_ident(p.source_column)} AS ${quote_ident(p.alias)}")
             }
         } else {
-            let expr = match p.transform {
-                .Year => "EXTRACT(YEAR FROM ${quote_ident(p.source_column)})::INTEGER",
-                .Month => "STRFTIME(${quote_ident(p.source_column)}, '%Y-%m')",
-                .Day => "STRFTIME(${quote_ident(p.source_column)}, '%Y-%m-%d')",
-                .Identity => quote_ident(p.source_column),
-            }
+            let expr = partition_expression(p)
             part_select_extras.push("${expr} AS ${quote_ident(p.alias)}")
         }
     }
@@ -789,7 +836,7 @@ priv fn archive_tier_inner(
 
     validate_tier_identity(cfg.root_entity,tier_keys(cfg),cfg.match_mode is .ExternallyEnforced)?
     if !get_archive_conflicts(ctx, cfg, 1)?.is_empty() {
-        fail ProviderError.new(.TierConflict, "Resolve conflicting hot and cold keys before archiving '${cfg.root_entity.name}'")
+        recover_identical_replay(ctx,cfg,ctrl)?
     }
     let cnt_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qroot} WHERE ${pred}", [])?
     let to_archive = match cnt_rows[0][0] { .Int64(n) if n > 0 => n.to_u64(), _ => 0u64 }
@@ -870,8 +917,8 @@ priv fn archive_tier_inner(
     // Stage 4: Reuse exactly the export predicates, never the cumulative archive keys.
     TierFailureHook.checkpoint("archive.before_hot_delete")?
     let deleted_children: u64 = 0
-    for sql in child_deletes {
-        deleted_children = deleted_children + ctx.execute_sql(sql)?
+    for i in 0..child_deletes.len() {
+        deleted_children = deleted_children + ctx.execute_sql(child_deletes[child_deletes.len()-1-i])?
         TierFailureHook.checkpoint("archive.after_child_delete")?
     }
     let deleted_hot = ctx.execute_sql("DELETE FROM ${qroot} WHERE ${pred}")?
@@ -925,8 +972,16 @@ pub fn get_archive_conflicts(
     cfg: TierRootConfig,
     limit: u64,
 ) -> Vec<duckdb.driver.DuckDbValue> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    let ctrl = load_tier_control(ctx, cfg.root_entity.name)?
-    let gen_id = match ctrl { .Some(c) => c.generation_id, .None => 0 }
+    get_archive_conflicts_page(ctx,cfg,limit,0)?
+}
+
+pub fn get_archive_conflicts_page(ctx: DbContext, cfg: TierRootConfig, limit: u64, offset: u64)
+    -> Vec<duckdb.driver.DuckDbValue> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let .Some(ctrl) = load_tier_control(ctx,cfg.root_entity.name)? else { return [] }
+    if ctrl.contract_hash != compute_tier_contract_hash(cfg) || ctrl.archive_uri != cfg.archive_base_uri {
+        fail ProviderError.new(.TierConflict,"Conflicts require the active archive contract")
+    }
+    let gen_id = ctrl.generation_id
     if gen_id <= 0 {
         return []
     }
@@ -937,7 +992,7 @@ pub fn get_archive_conflicts(
     let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
     let rows = execute_prepared_rows(
         ctx.connection(),
-        "SELECT ${qkey} FROM ${qroot} AS h INNER JOIN read_parquet(${quote_sql_str(cold_glob)}${hive_opt}) AS c ON ${qkey} = ${cold_key} LIMIT ${limit}",
+        "SELECT ${qkey} FROM ${qroot} AS h INNER JOIN read_parquet(${quote_sql_str(cold_glob)}${hive_opt}) AS c ON ${qkey} = ${cold_key} ORDER BY ${qkey} LIMIT ${limit} OFFSET ${offset}",
         [],
     )?
     let out: Vec<duckdb.driver.DuckDbValue> = []
@@ -953,21 +1008,38 @@ pub fn get_archive_detached_descendants(
     child_index: u64,
     limit: u64,
 ) -> Vec<duckdb.driver.DuckDbValue> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    get_archive_detached_descendants_page(ctx,cfg,child_index,limit,0)?
+}
+
+pub fn get_archive_detached_descendants_page(
+    ctx: DbContext, cfg: TierRootConfig, child_index: u64, limit: u64, offset: u64,
+) -> Vec<duckdb.driver.DuckDbValue> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     if child_index >= cfg.children.len() {
         fail ProviderError.new(.InvalidOption, "Child index ${child_index} out of range")
     }
+    let ctrl = load_tier_control(ctx,cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict,"Missing tier control record")
+    if ctrl.contract_hash != compute_tier_contract_hash(cfg) || ctrl.archive_uri != cfg.archive_base_uri {
+        fail ProviderError.new(.TierConflict,"Detached diagnostic requires the active archive contract")
+    }
+    if ctrl.generation_id <= 0 { return [] }
     let ch = cfg.children[child_index]
+    let ids = child_keys(cfg,ch)
+    let id = tier_key_sql(ids,"c.")
+    let archived = tier_key_sql(ids,"a.")
+    let parents = "${generation_root_parquet(cfg.archive_base_uri,cfg.root_entity.name,ctrl.generation_id)}/**/*.parquet"
+    let children = "${generation_child_parquet(cfg.archive_base_uri,cfg.root_entity.name,ctrl.generation_id,ch.entity.name)}/**/*.parquet"
     let qch = entity_qualified_name(ch.entity)?
     let qfk = tier_key_sql(link_keys(cfg,ch,false), "c.")
     let qpk = tier_key_sql(link_keys(cfg,ch,true), "r.")
-    let qroot = entity_qualified_name(cfg.root_entity)?
+    let qroot = tier_parent_rows(cfg,ch,0,entity_qualified_name(cfg.root_entity)?)?
+    let previous = tier_parent_rows(cfg,ch,ctrl.generation_id,"read_parquet(${quote_sql_str(parents)})")?
     let scope_pred = match ch.shared_root_scope_column {
         .Some(sc) => " AND c.${quote_ident(sc)} = ${quote_sql_str(cfg.root_entity.name)}",
         .None => "",
     }
     let rows = execute_prepared_rows(
         ctx.connection(),
-        "SELECT ${qfk} FROM ${qch} AS c WHERE NOT EXISTS (SELECT 1 FROM ${qroot} AS r WHERE ${qpk} = ${qfk})${scope_pred} LIMIT ${limit}",
+        "SELECT ${id} FROM ${qch} AS c WHERE NOT EXISTS (SELECT 1 FROM ${qroot} AS r WHERE ${qpk} = ${qfk})${scope_pred} AND EXISTS (SELECT 1 FROM ${previous} r WHERE ${qpk}=${qfk}) AND NOT EXISTS (SELECT 1 FROM read_parquet(${quote_sql_str(children)}) a WHERE ${archived}=${id}) ORDER BY ${id} LIMIT ${limit} OFFSET ${offset}",
         [],
     )?
     let out: Vec<duckdb.driver.DuckDbValue> = []
@@ -983,7 +1055,7 @@ pub fn reconcile_archive_tier(
     let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     errdefer rollback_best_effort(ctx)
     let _ = capture_archive_recovery_checkpoint(ctx, cfg)?
-    let published = rewrite_archive(ctx, cfg, opts, .None, true)?
+    let published = rewrite_archive(ctx, cfg, opts, .None, true, .None)?
     let _ = ctx.execute_sql("COMMIT")?
     published
 }
@@ -1053,7 +1125,7 @@ pub fn apply_archive_column(ctx: DbContext, cfg: TierRootConfig, plan: ArchiveCo
         "UPDATE ${qctrl} SET contract_hash = ? WHERE root_name = ?",
         [.Varchar(compute_tier_contract_hash(next)), .Varchar(cfg.root_entity.name.clone())])?
     if ctrl.generation_id > 0 {
-        let _ = rewrite_archive(ctx, next, TierReconcileOptions.default(), .Some(name.clone()), false)?
+        let _ = rewrite_archive(ctx, next, TierReconcileOptions.default(), .Some(name.clone()), false, .None)?
     } else {
         record_publication(ctx, next, 0)?
         refresh_tiered_views(ctx, next, 0)?
@@ -1068,6 +1140,7 @@ priv fn rewrite_archive(
     opts: TierReconcileOptions,
     added_column: Option<str>,
     reconcile_hot: bool,
+    restore_filter: Option<str>,
 ) -> i64 needs { duckdb.sys.DuckDbApi, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
     let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "No tier control record for '${cfg.root_entity.name}'")
     claim_generation(ctx, cfg, ctrl)?
@@ -1101,7 +1174,7 @@ priv fn rewrite_archive(
     let qroot = entity_qualified_name(cfg.root_entity)?
     let qwm = quote_ident(cfg.watermark_column)
     let scope = if scope_lits.is_empty() { "TRUE" } else { "${qkey} IN (${std.text.join(scope_lits, ", ")})" }
-    let tomb = if tomb_lits.is_empty() { "FALSE" } else { "(${scope} AND ${qkey} IN (${std.text.join(tomb_lits, ", ")}))" }
+    let tomb = if restore_filter is .Some(filter) { "(${filter})" } else if tomb_lits.is_empty() { "FALSE" } else { "(${scope} AND ${qkey} IN (${std.text.join(tomb_lits, ", ")}))" }
     let cold = if ctrl.generation_id > 0 {
         "read_parquet(${quote_sql_str(prev_glob)}${hive_opt})"
     } else { "(SELECT * FROM ${qroot} WHERE FALSE)" }
@@ -1136,9 +1209,10 @@ priv fn rewrite_archive(
             let ch_cols = std.text.join([quote_ident(c.name) for c in ch.entity.columns], ", ")
             let table = entity_qualified_name(ch.entity)?
             let old = if ctrl.generation_id > 0 { "read_parquet(${quote_sql_str(prev_ch_glob)})" } else { "(SELECT * FROM ${table} WHERE FALSE)" }
-            let parents = "read_parquet(${quote_sql_str(retained)}${hive_opt})"
-            let retained_rows = retained_children(cfg,ch,old,cold,parents)
-            let ids = ch.entity.primary_key_columns()
+            let parents = tier_parent_rows(cfg,ch,new_gen,"read_parquet(${quote_sql_str(retained)}${hive_opt})")?
+            let previous = if ctrl.generation_id > 0 { tier_parent_rows(cfg,ch,ctrl.generation_id,cold)? } else { parents.clone() }
+            let retained_rows = retained_children(cfg,ch,old,previous,parents)
+            let ids = child_keys(cfg,ch)
             let fresh = "SELECT ${ch_cols} FROM ${table} WHERE ${tier_child_predicate(cfg,ch,selected)?}"
             let old_id = tier_key_sql(ids,"o.")
             let new_id = tier_key_sql(ids,"n.")
@@ -1167,7 +1241,8 @@ priv fn rewrite_archive(
     record_publication(ctx, cfg, published_gen)?
     refresh_tiered_views(ctx, cfg, published_gen)?
     if reconcile_hot {
-        for ch in cfg.children {
+        for i in 0..cfg.children.len() {
+            let ch = cfg.children[cfg.children.len()-1-i]
             let _ = ctx.execute_sql("DELETE FROM ${entity_qualified_name(ch.entity)?} WHERE ${tier_child_predicate(cfg,ch,selected)?}")?
         }
         let _ = ctx.execute_sql("DELETE FROM ${qroot} WHERE ${selected}")?
@@ -1186,6 +1261,14 @@ pub fn restore_archive_tier(
     if keys_to_restore.is_empty() {
         return 0
     }
+    let literals: Vec<str> = []
+    for v in keys_to_restore { literals.push(sql_literal_for_tier(cfg,v)?) }
+    let key = tier_key_sql(tier_keys(cfg),"")
+    restore_archive_where(ctx,cfg,"${key} IN (${std.text.join(literals,", ")})")?
+}
+
+priv fn restore_archive_where(ctx: DbContext, cfg: TierRootConfig, filter: str)
+    -> u64 needs { duckdb.sys.DuckDbApi, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
     // Pin the generation before reading either the restore source or its
     // conflicts. Reconciliation must see that same snapshot.
     let _ = ctx.execute_sql("BEGIN TRANSACTION")?
@@ -1198,37 +1281,32 @@ pub fn restore_archive_tier(
         return 0
     }
 
-    // Fail fast if any pre-existing hot/cold conflict exists before restoring
-    let pre_conflicts = get_archive_conflicts(ctx, cfg, 1)?
-    if !pre_conflicts.is_empty() {
-        fail ProviderError.new(.TierConflict, "Restore aborted: pre-existing hot/cold conflict detected on '${cfg.root_entity.name}'")
-    }
-
     let qroot = entity_qualified_name(cfg.root_entity)?
-    let qkey = tier_key_sql(tier_keys(cfg), "")
     let col_list = restore_columns(cfg.root_entity)
     let prev_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id)}/**/*.parquet"
     let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
-    let key_lit_vec: Vec<str> = []
-    for v in keys_to_restore {
-        key_lit_vec.push(sql_literal_for_tier(cfg,v)?)
-    }
-    let key_lits = std.text.join(key_lit_vec, ", ")
-
+    // Scope the conflict check to the same cold rows as the restore.
+    // Corrections pending in an unrelated partition remain untouched.
+    let selected = "(SELECT * FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${filter})"
+    let keys = tier_keys(cfg)
+    let conflict = execute_prepared_rows(ctx.connection(),
+        "SELECT 1 FROM ${qroot} h JOIN ${selected} c ON ${tier_key_sql(keys,"h.")}=${tier_key_sql(keys,"c.")} LIMIT 1",[])?
+    if !conflict.is_empty() { fail ProviderError.new(.TierConflict,"Hot key conflicts with selected restore scope") }
     let restored_roots = ctx.execute_sql(
-        "INSERT INTO ${qroot} (${col_list}) SELECT ${col_list} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qkey} IN (${key_lits})",
+        "INSERT INTO ${qroot} (${col_list}) SELECT ${col_list} FROM ${selected}",
     )?
     for ch in cfg.children {
         let qch = entity_qualified_name(ch.entity)?
         let ch_cols = restore_columns(ch.entity)
         let prev_ch_glob = "${generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id, ch.entity.name)}/**/*.parquet"
+        let parents = tier_parent_rows(cfg,ch,ctrl.generation_id,selected)?
         let _ = ctx.execute_sql(
-            "INSERT INTO ${qch} (${ch_cols}) SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${tier_link(cfg,ch,false)} IN (SELECT ${tier_link(cfg,ch,true)} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qkey} IN (${key_lits}))",
+            "INSERT INTO ${qch} (${ch_cols}) SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${tier_membership(cfg,ch,parents)}",
         )?
     }
     if restored_roots > 0 {
         let _ = rewrite_archive(
-            ctx, cfg, TierReconcileOptions.default().with_tombstones(keys_to_restore.to_vec()).allowing_overwrite(), .None, false,
+            ctx, cfg, TierReconcileOptions.default(), .None, false, .Some(filter.clone()),
         )?
     }
     let _ = ctx.execute_sql("COMMIT")?
@@ -1237,6 +1315,7 @@ pub fn restore_archive_tier(
 
 @derive(Eq, Show)
 pub struct ArchiveRetentionPlan {
+    pub partition_scope: Option<Vec<TierPartitionValue>>
     pub root_name: str
     pub source_generation: i64
     pub drop_before_cutoff: str
@@ -1249,6 +1328,11 @@ pub fn plan_archive_retention(
     cfg: TierRootConfig,
     drop_before_cutoff: str,
 ) -> ArchiveRetentionPlan needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    retention_plan(ctx,cfg,drop_before_cutoff,.None)?
+}
+
+priv fn retention_plan(ctx: DbContext, cfg: TierRootConfig, drop_before_cutoff: str, scope: Option<Vec<TierPartitionValue>>)
+    -> ArchiveRetentionPlan needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "No tier control record")
     if ctrl.contract_hash != compute_tier_contract_hash(cfg) || ctrl.archive_uri != cfg.archive_base_uri {
         fail ProviderError.new(.TierConflict, "Cannot plan retention for a different archive")
@@ -1258,17 +1342,18 @@ pub fn plan_archive_retention(
     }
     let prev_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id)}/**/*.parquet"
     let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
-    let qwm = quote_ident(cfg.watermark_column)
+    let filter = retention_filter(cfg,drop_before_cutoff,scope)?
     let cnt_rows = execute_prepared_rows(
         ctx.connection(),
-        "SELECT COUNT(*)::BIGINT FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qwm} < ${quote_sql_str(drop_before_cutoff)}",
+        "SELECT COUNT(*)::BIGINT FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${filter}",
         [],
     )?
     let drop_cnt = match cnt_rows[0][0] { .Int64(n) if n > 0 => n.to_u64(), _ => 0u64 }
     let source = capture_archive_recovery_checkpoint(ctx, cfg)?
-    let fp_raw = "${source.fingerprint}|${cfg.root_entity.name}|${ctrl.generation_id}|${drop_before_cutoff}|${drop_cnt}|${ctrl.contract_hash}|${ctrl.archive_uri}"
+    let fp_raw = "${source.fingerprint}|${cfg.root_entity.name}|${ctrl.generation_id}|${filter.len()}:${filter}|${drop_cnt}|${ctrl.contract_hash}|${ctrl.archive_uri}"
     let fp = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(fp_raw).view_of()))
     ArchiveRetentionPlan {
+        partition_scope: scope.clone()
         root_name: cfg.root_entity.name.clone()
         source_generation: ctrl.generation_id
         drop_before_cutoff: drop_before_cutoff.clone()
@@ -1325,7 +1410,7 @@ pub fn publish_archive_retention_with_hook(
         )
     }
     // Recompute and verify BLAKE3 plan fingerprint to prevent tampering or drift
-    let fresh_plan = plan_archive_retention(ctx, cfg, plan.drop_before_cutoff)?
+    let fresh_plan = retention_plan(ctx, cfg, plan.drop_before_cutoff,plan.partition_scope)?
     if fresh_plan.plan_fingerprint != plan.plan_fingerprint {
         fail ProviderError.new(
             .TierConflict,
@@ -1347,9 +1432,9 @@ pub fn publish_archive_retention_with_hook(
     let prev_glob = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, ctrl.generation_id)}/**/*.parquet"
     let hive_opt = if cfg.partitions.is_empty() { "" } else { ", hive_partitioning = true" }
     let col_list = std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns], ", ")
-    let qwm = quote_ident(cfg.watermark_column)
+    let filter = retention_filter(cfg,plan.drop_before_cutoff,plan.partition_scope)?
     let out_dir = generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen)
-    let src_sql = "SELECT ${col_list} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE ${qwm} IS NULL OR ${qwm} >= ${quote_sql_str(plan.drop_before_cutoff)}"
+    let src_sql = "SELECT ${col_list} FROM read_parquet(${quote_sql_str(prev_glob)}${hive_opt}) WHERE NOT (${filter})"
     TierFailureHook.checkpoint("retention.before_copy")?
     let written = write_cold_root_parquet(ctx, cfg, src_sql, out_dir, "COMPRESSION ZSTD")?
     let published_gen = if written == 0 { 0i64 } else { new_gen }
@@ -1362,8 +1447,9 @@ pub fn publish_archive_retention_with_hook(
             let ch_out_dir = generation_child_parquet(cfg.archive_base_uri, cfg.root_entity.name, new_gen, ch.entity.name)
             ensure_local_dir_if_path(ch_out_dir)?
             let ch_out_file = "${ch_out_dir}/data.parquet"
+            let parents = tier_parent_rows(cfg,ch,new_gen,"read_parquet(${quote_sql_str(new_root_glob)}${hive_opt})")?
             let _ = ctx.execute_sql(
-                "COPY (SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${tier_link(cfg,ch,false)} IN (SELECT ${tier_link(cfg,ch,true)} FROM read_parquet(${quote_sql_str(new_root_glob)}${hive_opt}))) TO ${quote_sql_str(ch_out_file)} (FORMAT PARQUET, COMPRESSION ZSTD)",
+                "COPY (SELECT ${ch_cols} FROM read_parquet(${quote_sql_str(prev_ch_glob)}) WHERE ${tier_membership(cfg,ch,parents)}) TO ${quote_sql_str(ch_out_file)} (FORMAT PARQUET, COMPRESSION ZSTD)",
             )?
         }
     }
@@ -1560,7 +1646,7 @@ pub fn compact_archive(ctx: DbContext, cfg: TierRootConfig, writer: ArchiveWrite
     let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     errdefer rollback_best_effort(ctx)
     let _ = capture_archive_recovery_checkpoint(ctx,cfg)?
-    let published = rewrite_archive(ctx,cfg,opts,.None,false)?
+    let published = rewrite_archive(ctx,cfg,opts,.None,false,.None)?
     let _ = ctx.execute_sql("COMMIT")?
     published
 }

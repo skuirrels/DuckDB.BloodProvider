@@ -13,6 +13,7 @@ pub const UPSERT_DEFAULT_CELL_BUDGET: u64 = 100000
 pub enum UpsertMatchMode {
     UniqueTarget,
     LogicalKeyMerge,
+    StrictLogicalKeyMerge,
 }
 
 @derive(Copy, Eq, Show)
@@ -89,7 +90,14 @@ pub fn DbContext.bulk_insert_with_hilo(
 
     let opts = bulk_retry_options(ctx)?
     let run_res = try execute_with_retry(opts) { =>
-        try bulk_insert_attempt(ctx, ent, mut rows, hilo)
+        let pending = rows.clone()
+        match try bulk_insert_attempt(ctx, ent, mut pending, hilo) {
+            .Ok(n) => {
+                rows = move pending
+                .Ok(n)
+            },
+            .Err(e) => .Err(e),
+        }
     }
     let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
     match run_res {
@@ -137,7 +145,7 @@ priv fn bulk_insert_attempt(
     // Validate column compatibility for Appender BulkInsert (skip Computed; reject STRUCT / nested LIST / RawReaderOnly)
     let append_cols = validate_bulk_columns(ent)?
 
-    // Reserve AutoIncrement (in 8,192-row chunks) or Hi-Lo keys and write them back onto rows
+    // Reserve sequence, SQL default and Hi-Lo keys on the working rows.
     reserve_bulk_keys(ctx, ent, schema, table, mut rows, hilo, caps)?
 
     let wrap_tx = ctx.options().enable_retry_on_failure && !ctx.in_transaction()?
@@ -179,6 +187,65 @@ priv fn bulk_insert_attempt(
     }
 }
 
+// Let DuckDB evaluate the configured expression for each missing value,
+// including the same cast to the declared store type as an ordinary INSERT.
+priv fn default_key_values(ctx: DbContext, col: ColumnDef, count: u64)
+    -> Vec<duckdb.driver.DuckDbValue> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let expr = col.default_sql ?? fail ProviderError.new(.ModelValidation,"Missing SQL default on ${col.name}")
+    let values: Vec<duckdb.driver.DuckDbValue> = []
+    while values.len() < count {
+        let remaining = count - values.len()
+        let n = if remaining < KEY_RESERVE_CHUNK_SIZE { remaining } else { KEY_RESERVE_CHUNK_SIZE }
+        let rows = execute_prepared_rows(ctx.connection(),"SELECT CAST((${expr}) AS ${col.store_type}) FROM range(${n})",[])?
+        if rows.len() != n { fail ProviderError.new(.ModelValidation,"Invalid key default cardinality") }
+        for row in rows {
+            if row[0] is .Null { fail ProviderError.new(.ModelValidation,"Key default produced NULL") }
+            values.push(row[0].clone())
+        }
+    }
+    values
+}
+
+// Typed non-integer key writers receive the native store value. Assignment
+// happens on a working copy so failed appends cannot leak generated keys.
+pub fn DbContext.bulk_insert_typed_with_default_key<T: std.Clone>(
+    ctx: DbContext, ent: EntityMeta, mut rows: Vec<T>, key: str,
+    missing: (T) -> bool,
+    assign: (mut T, move duckdb.driver.DuckDbValue) -> (),
+    write_row: (T, mut duckdb.driver.Appender) -> () fails E,
+) -> u64 needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError, E } {
+    ent.validate(ctx.capabilities())?
+    let _ = bulk_retry_options(ctx)?
+    for col in ent.columns {
+        if col.name == key && col.is_primary_key && col.value_gen is .DefaultSql {
+            let indices: Vec<u64> = []
+            for i in 0..rows.len() { if missing(rows[i]) { indices.push(i) } }
+            let keys = default_key_values(ctx,col,indices.len())?
+            let pending = rows.clone()
+            for i in 0..indices.len() { assign(mut pending[indices[i]],keys[i].clone()) }
+            let count = ctx.bulk_insert_typed(ent,pending.view_of(),write_row)?
+            rows = move pending
+            return count
+        }
+    }
+    fail ProviderError.new(.ModelValidation,"Expected a primary key with an SQL default")
+}
+
+// Legacy tables may use a shared sequence in the default schema or a
+// custom sequence. Read the actual default and never execute arbitrary SQL
+// from metadata. nextval receives only the re-quoted sequence identifier.
+priv fn live_sequence(ctx: DbContext, schema: Option<str>, table: str, column: str) -> str
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let target = match schema { .Some(s) => quote_sql_str(s), .None => "current_schema()" }
+    let rows = execute_prepared_rows(ctx.connection(),
+        "SELECT column_default FROM duckdb_columns() WHERE database_name=current_database() AND lower(schema_name)=lower(${target}) AND lower(table_name)=lower(?) AND lower(column_name)=lower(?)",
+        [.Varchar(table.clone()),.Varchar(column.clone())])?
+    if rows.len() == 1 && rows[0][0] is .Varchar(expr) && sequence_default_name(expr) is .Some(name) {
+        return name.clone()
+    }
+    fail ProviderError.new(.ModelValidation,"Expected an unambiguous sequence default for ${table}.${column}")
+}
+
 priv fn reserve_bulk_keys(
     ctx: DbContext,
     ent: EntityMeta,
@@ -203,8 +270,7 @@ priv fn reserve_bulk_keys(
                         "BulkInsert key reservation for AutoIncrement column '${col.name}' is not supported on ${caps.profile}",
                     )
                 }
-                let seq = sequence_name_for(table, col.name)
-                let qseq = quote_ident(seq)
+                let qseq = live_sequence(ctx,schema,table,col.name)?
                 let offset: u64 = 0
                 while offset < missing_indices.len() {
                     let rem = missing_indices.len() - offset
@@ -213,7 +279,9 @@ priv fn reserve_bulk_keys(
                     let key_rows = execute_prepared_rows(ctx.connection(), sql, [])?
                     for ki in 0..chunk {
                         let target_row_idx = missing_indices[offset + ki]
-                        let k = match key_rows[ki][0] { .Int64(v) => v, _ => 0 }
+                        let .Int64(k) = key_rows[ki][0] else {
+                            fail ProviderError.new(.ModelValidation,"Sequence did not return an integer key")
+                        }
                         let kval = integer_key_value(col.store_type, k)?
                         let row_copy = rows[target_row_idx].clone()
                         row_copy.insert(col.name.clone(), move kval)
@@ -221,6 +289,17 @@ priv fn reserve_bulk_keys(
                     }
                     offset = offset + chunk
                 }
+            }
+        } else if col.is_primary_key && col.value_gen is .DefaultSql {
+            let indices: Vec<u64> = []
+            for i in 0..rows.len() {
+                if is_missing_or_zero_key(rows[i].get_cloned(col.name),.DefaultSql) { indices.push(i) }
+            }
+            let keys = default_key_values(ctx,col,indices.len())?
+            for i in 0..indices.len() {
+                let row = rows[indices[i]].clone()
+                row.insert(col.name.clone(),keys[i].clone())
+                vec_set(mut rows,indices[i],move row)?
             }
         } else if col.value_gen is .HiLo {
             for ri in 0..rows.len() {
@@ -237,6 +316,45 @@ priv fn reserve_bulk_keys(
 }
 
 // --- 2. High-Throughput Staged Upsert / MERGE ---
+
+// PARTITION BY groups NULLs together whereas MERGE equality never does.
+// Give each unmatched row its own partition, including partial NULL tuples.
+priv fn upsert_partition(keys: Vec<str>, ord: str, mode: UpsertMatchMode) -> str {
+    let names = std.text.join([quote_ident(k) for k in keys],", ")
+    if !(mode is .LogicalKeyMerge) { return names }
+    let nulls = std.text.join(["${quote_ident(k)} IS NULL" for k in keys]," OR ")
+    "${names}, CASE WHEN ${nulls} THEN ${ord} END"
+}
+
+priv fn upsert_batch_rows(width: u64, requested: Option<u64>) -> u64 {
+    let budget = UPSERT_DEFAULT_CELL_BUDGET / width
+    if budget == 0 { return 1 }
+    if requested is .Some(limit) && limit < budget { return limit }
+    budget
+}
+
+priv fn upsert_columns(ent: EntityMeta, conflict: Vec<str>, primary: Vec<str>) -> (Vec<ColumnDef>, Vec<str>, Vec<str>) {
+    let alternate = !same_str_list(conflict,primary)
+    let targets = Set.new<str>()
+    for name in conflict { let _ = targets.insert(name.clone()) }
+    let staged: Vec<ColumnDef> = []
+    let updates: Vec<str> = []
+    let generated: Vec<str> = []
+    for col in ent.columns {
+        if col.value_gen is .Computed { continue }
+        let target = targets.contains(col.name)
+        // On an alternate match the store owns defaults on insert and
+        // preserves them on update. A match column itself must be staged.
+        if alternate && !target && (col.value_gen is .AutoIncrement | .DefaultSql) {
+            generated.push(col.name.clone())
+            continue
+        }
+        if alternate && !target && col.value_gen is .HiLo { generated.push(col.name.clone()) }
+        staged.push(col.clone())
+        if !target && !(col.value_gen is .HiLo) && !col.is_primary_key { updates.push(col.name.clone()) }
+    }
+    (move staged,move updates,move generated)
+}
 
 pub fn DbContext.upsert(
     ctx: DbContext,
@@ -256,7 +374,16 @@ pub fn DbContext.upsert(
 
     let opts = bulk_retry_options(ctx)?
     let run_res = try execute_with_retry(opts) { =>
-        try upsert_attempt(ctx, ent, mut rows, upsert_opts)
+        // Work on a private input for each attempt. Failed batches and
+        // failed commits must never publish generated values to the caller.
+        let pending = rows.clone()
+        match try upsert_attempt(ctx, ent, mut pending, upsert_opts) {
+            .Ok(n) => {
+                rows = move pending
+                .Ok(n)
+            },
+            .Err(e) => .Err(e),
+        }
     }
     let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
     match run_res {
@@ -344,54 +471,24 @@ priv fn upsert_attempt(
         }
     }
 
-    // Reject NULL conflict keys up front (NULL = NULL is false in SQL MERGE / read-back joins)
+    // Explicit SQL NULL never matches. A missing map key is still a caller error.
     for ri in 0..rows.len() {
         for cc in conflict_cols {
-            let v = rows[ri].get_cloned(cc) ?? .Null
-            if v is .Null {
+            let v = rows[ri].get_cloned(cc) ?? fail ProviderError.new(.ModelValidation,"Missing upsert conflict column '${cc}'")
+            if v is .Null && !(upsert_opts.match_mode is .LogicalKeyMerge) {
                 fail ProviderError.new(.ModelValidation, "Upsert row $ri has NULL value for conflict column '${cc}'")
             }
         }
     }
 
-    let is_alt_target = !same_str_list(conflict_cols, pk_cols)
-    let conflict_set = Set.new<str>()
-    for c in conflict_cols { let _ = conflict_set.insert(c.clone()) }
-    let pk_set = Set.new<str>()
-    for c in pk_cols { let _ = pk_set.insert(c.clone()) }
-
-    // Determine staged columns & updateable columns:
-    // Alternate-target upserts omit AutoIncrement/DefaultSql OnAdd PK columns from staging & insert so DB applies defaults
-    let staged_cols: Vec<ColumnDef> = []
-    let update_cols: Vec<str> = []
-    let readback_gen_cols: Vec<str> = []
-
-    for col in ent.columns {
-        if col.value_gen is .Computed {
-            continue
-        }
-        let omit_for_alt_gen = is_alt_target && col.is_primary_key && (col.value_gen is .AutoIncrement | .DefaultSql)
-        if omit_for_alt_gen {
-            readback_gen_cols.push(col.name.clone())
-            continue
-        }
-        staged_cols.push(col.clone())
-        if !conflict_set.contains(col.name) && !pk_set.contains(col.name) {
-            update_cols.push(col.name.clone())
-        }
-    }
+    let (staged_cols, update_cols, readback_gen_cols) = upsert_columns(ent,conflict_cols,pk_cols)
     if staged_cols.is_empty() {
         fail ProviderError.new(.ModelValidation, "Upsert on '${ent.name}' has no stageable columns")
     }
 
-    let ncols = staged_cols.len()
-    let budget_rows = UPSERT_DEFAULT_CELL_BUDGET / ncols
-    let chunk_size = match upsert_opts.batch_size {
-        .Some(bs) => bs,
-        .None => if budget_rows > 0 { budget_rows } else { 1u64 },
-    }
+    let chunk_size = upsert_batch_rows(staged_cols.len(),upsert_opts.batch_size)
 
-    let use_merge = (upsert_opts.match_mode is .LogicalKeyMerge) || (caps.upsert_strategy is .Merge)
+    let use_merge = (upsert_opts.match_mode is .LogicalKeyMerge | .StrictLogicalKeyMerge) || (caps.upsert_strategy is .Merge)
     let needs_dedup = !(upsert_opts.input_mode is .DistinctConflictTargets)
 
     let stage_id = std.sync.next_unique_id()
@@ -408,8 +505,8 @@ priv fn upsert_attempt(
     let drop_stage_sql = "DROP TABLE IF EXISTS ${qstage}"
     defer drop_table_best_effort(ctx, drop_stage_sql)
 
-    // Wrap multi-chunk upserts or retryable upserts in a provider-owned transaction for atomicity
-    let wrap_tx = (ctx.options().enable_retry_on_failure || rows.len() > chunk_size) && !ctx.in_transaction()?
+    // Keep validation, writes and generated values on one snapshot.
+    let wrap_tx = (use_merge || !readback_gen_cols.is_empty() || ctx.options().enable_retry_on_failure || rows.len() > chunk_size) && !ctx.in_transaction()?
     if wrap_tx {
         let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     }
@@ -434,7 +531,7 @@ priv fn upsert_attempt(
             } catch { e => fail ProviderError.from_driver(e) }
 
             let col_list = std.text.join([quote_ident(c.name) for c in staged_cols], ", ")
-            let conflict_list = std.text.join([quote_ident(c) for c in conflict_cols], ", ")
+            let conflict_list = upsert_partition(conflict_cols,ord_col,upsert_opts.match_mode)
             let dedup_order = if update_cols.is_empty() { "ASC" } else { "DESC" }
             let src_select = if needs_dedup {
                 "SELECT ${col_list} FROM ${qstage} QUALIFY ROW_NUMBER() OVER (PARTITION BY ${conflict_list} ORDER BY ${ord_col} ${dedup_order}) = 1"
@@ -828,15 +925,16 @@ pub fn DbContext.bulk_insert_typed_with_keys<T>(
     }
     let _ = validate_bulk_columns(ent)?
 
-    // Reserve AutoIncrement or Hi-Lo keys on the first generated key column
+    // The integer API treats zero as missing. Undo only our assignments
+    // on failure, without requiring every typed row to be cloneable.
+    let missing_indices: Vec<u64> = []
+    for i in 0..rows.len() { if get_key(rows[i]) == 0 { missing_indices.push(i) } }
+    errdefer {
+        for i in 0..missing_indices.len() { set_key(mut rows[missing_indices[i]],0) }
+    }
+    // Reserve integer keys on the first generated key column.
     for col in ent.columns {
         if col.value_gen is .AutoIncrement {
-            let missing_indices: Vec<u64> = []
-            for ri in 0..rows.len() {
-                if get_key(rows[ri]) == 0 {
-                    missing_indices.push(ri)
-                }
-            }
             if !missing_indices.is_empty() {
                 if !caps.supports_bulk_insert_key_reservation || !caps.supports_sequences {
                     fail ProviderError.new(
@@ -844,8 +942,7 @@ pub fn DbContext.bulk_insert_typed_with_keys<T>(
                         "BulkInsert key reservation for AutoIncrement column '${col.name}' is not supported on ${caps.profile}",
                     )
                 }
-                let seq = sequence_name_for(table, col.name)
-                let qseq = quote_ident(seq)
+                let qseq = live_sequence(ctx,schema,table,col.name)?
                 let offset: u64 = 0
                 while offset < missing_indices.len() {
                     let rem = missing_indices.len() - offset
@@ -854,19 +951,32 @@ pub fn DbContext.bulk_insert_typed_with_keys<T>(
                     let key_rows = execute_prepared_rows(ctx.connection(), sql, [])?
                     for ki in 0..chunk {
                         let target_idx = missing_indices[offset + ki]
-                        let k = match key_rows[ki][0] { .Int64(v) => v, _ => 0 }
+                        let .Int64(k) = key_rows[ki][0] else {
+                            fail ProviderError.new(.ModelValidation,"Sequence did not return an integer key")
+                        }
                         set_key(mut rows[target_idx], k)
                     }
                     offset = offset + chunk
                 }
             }
             break
-        } else if col.value_gen is .HiLo {
-            for ri in 0..rows.len() {
-                if get_key(rows[ri]) == 0 {
-                    let k = hilo.next_key_in_schema(ctx, DEFAULT_HILO_TABLE, schema, table, col.name, DEFAULT_HILO_BLOCK_SIZE)?
-                    set_key(mut rows[ri], k)
+        } else if col.is_primary_key && col.value_gen is .DefaultSql {
+            let values = default_key_values(ctx,col,missing_indices.len())?
+            for i in 0..missing_indices.len() {
+                let value = match values[i] {
+                    .Int64(n) => n,
+                    .Int32(n) => n.to_i64(),
+                    .Int16(n) => n.to_i64(),
+                    .Int8(n) => n.to_i64(),
+                    _ => fail ProviderError.new(.UnsupportedOperation,"Use bulk_insert_typed_with_default_key for non-integer defaults"),
                 }
+                set_key(mut rows[missing_indices[i]],value)
+            }
+            break
+        } else if col.value_gen is .HiLo {
+            for ri in missing_indices {
+                let k = hilo.next_key_in_schema(ctx, DEFAULT_HILO_TABLE, schema, table, col.name, DEFAULT_HILO_BLOCK_SIZE)?
+                set_key(mut rows[ri], k)
             }
             break
         }
@@ -877,7 +987,7 @@ pub fn DbContext.bulk_insert_typed_with_keys<T>(
 
 // Zero-Map staged Upsert / MERGE for plain Blood structs.
 // `write_row` must append all stageable entity columns in `ent.columns` order (excluding Computed columns,
-// and for alternate-target upserts excluding AutoIncrement/DefaultSql primary key columns).
+// and for alternate-target upserts excluding non-target AutoIncrement/DefaultSql columns).
 pub fn DbContext.upsert_typed<T>(
     ctx: DbContext,
     ent: EntityMeta,
@@ -982,38 +1092,13 @@ priv fn upsert_typed_attempt<T>(
         }
     }
 
-    let is_alt_target = !same_str_list(conflict_cols, pk_cols)
-    let conflict_set = Set.new<str>()
-    for c in conflict_cols { let _ = conflict_set.insert(c.clone()) }
-    let pk_set = Set.new<str>()
-    for c in pk_cols { let _ = pk_set.insert(c.clone()) }
-
-    let staged_cols: Vec<ColumnDef> = []
-    let update_cols: Vec<str> = []
-    for col in ent.columns {
-        if col.value_gen is .Computed {
-            continue
-        }
-        let omit_for_alt_gen = is_alt_target && col.is_primary_key && (col.value_gen is .AutoIncrement | .DefaultSql)
-        if omit_for_alt_gen {
-            continue
-        }
-        staged_cols.push(col.clone())
-        if !conflict_set.contains(col.name) && !pk_set.contains(col.name) {
-            update_cols.push(col.name.clone())
-        }
-    }
+    let (staged_cols, update_cols, _readback) = upsert_columns(ent,conflict_cols,pk_cols)
     if staged_cols.is_empty() {
         fail ProviderError.new(.ModelValidation, "Upsert on '${ent.name}' has no stageable columns")
     }
 
-    let ncols = staged_cols.len()
-    let budget_rows = UPSERT_DEFAULT_CELL_BUDGET / ncols
-    let chunk_size = match upsert_opts.batch_size {
-        .Some(bs) => bs,
-        .None => if budget_rows > 0 { budget_rows } else { 1u64 },
-    }
-    let use_merge = (upsert_opts.match_mode is .LogicalKeyMerge) || (caps.upsert_strategy is .Merge)
+    let chunk_size = upsert_batch_rows(staged_cols.len(),upsert_opts.batch_size)
+    let use_merge = (upsert_opts.match_mode is .LogicalKeyMerge | .StrictLogicalKeyMerge) || (caps.upsert_strategy is .Merge)
     let needs_dedup = !(upsert_opts.input_mode is .DistinctConflictTargets)
 
     let stage_id = std.sync.next_unique_id()
@@ -1059,9 +1144,9 @@ priv fn upsert_typed_attempt<T>(
         offset = offset + count
     }
 
-    // Reject NULL conflict keys fail-closed
+    // Logical MERGE accepts NULL and preserves its ordinal during read-back.
     let null_rows = execute_prepared_rows(ctx.connection(), "SELECT COUNT(*)::BIGINT FROM ${qstage} WHERE ${null_checks}", [])?
-    if null_rows[0][0] is .Int64(null_cnt) && null_cnt > 0 {
+    if !(upsert_opts.match_mode is .LogicalKeyMerge) && null_rows[0][0] is .Int64(null_cnt) && null_cnt > 0 {
         fail ProviderError.new(.ModelValidation, "Upsert batch contains $null_cnt row(s) with NULL conflict key")
     }
     // Only deterministic SQL is replayed. The row writer ran once outside the
@@ -1075,7 +1160,7 @@ priv fn upsert_typed_attempt<T>(
                 let count = if rows.len()-start < chunk_size { rows.len()-start } else { chunk_size }
                 let batch = "(SELECT * FROM ${qstage} WHERE ${ord_col} >= ${start} AND ${ord_col} < ${start+count}) AS batch_rows"
                 let col_list = std.text.join([quote_ident(c.name) for c in staged_cols], ", ")
-                let conflict_list = std.text.join([quote_ident(c) for c in conflict_cols], ", ")
+                let conflict_list = upsert_partition(conflict_cols,ord_col,upsert_opts.match_mode)
                 let dedup_order = if update_cols.is_empty() { "ASC" } else { "DESC" }
                 let src_select = if needs_dedup {
                     "SELECT ${col_list} FROM ${batch} QUALIFY ROW_NUMBER() OVER (PARTITION BY ${conflict_list} ORDER BY ${ord_col} ${dedup_order}) = 1"
@@ -1115,7 +1200,8 @@ priv fn upsert_typed_attempt<T>(
             if !returning.is_empty() {
                 let outputs = std.text.join(["t.${quote_ident(c)}" for c in returning], ", ")
                 let on = std.text.join(["t.${quote_ident(c)} = s.${quote_ident(c)}" for c in conflict_cols], " AND ")
-                result = execute_prepared_rows(ctx.connection(), "SELECT ${outputs} FROM ${qstage} s JOIN ${qtbl} t ON ${on} ORDER BY s.${ord_col}", [])?
+                let join = if upsert_opts.match_mode is .LogicalKeyMerge { "LEFT JOIN" } else { "JOIN" }
+                result = execute_prepared_rows(ctx.connection(), "SELECT ${outputs} FROM ${qstage} s ${join} ${qtbl} t ON ${on} ORDER BY s.${ord_col}", [])?
                 if result.len() != rows.len() { fail ProviderError.new(.ConcurrencyConflict, "Ambiguous upsert readback") }
             }
             if owned { let _ = ctx.execute_sql("COMMIT")? }

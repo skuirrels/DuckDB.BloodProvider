@@ -1,0 +1,477 @@
+namespace duckdb.provider
+
+@tag("storage-parity")
+test "scope changes require an explicit archive migration" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("parity_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let cfg = history_config("orders",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let peer = history_config("returns",base)
+        ensure_tiered_stores_created(ctx,peer)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO returns VALUES (1,DATE '2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders'),(20,1,'returns')")?
+        let changed = cfg.clone()
+        let unscoped = changed.children[0].clone()
+        unscoped.shared_root_scope_column = .None
+        changed.children = [unscoped]
+        let res = try archive_tier(ctx,changed,"2025-02-01")
+        assert res.is_err()
+        assert ctx.connection().query_scalar("SELECT count(*) FROM lines WHERE kind='returns'")? is .Int64(1)
+        assert ctx.connection().query_scalar("SELECT count(*) FROM orders")? is .Int64(1)
+        assert (try preflight_tiered_storage(ctx,[changed.clone(),peer.clone()])).is_err()
+        assert (try preflight_tiered_storage(ctx,[peer.clone(),changed.clone()])).is_err()
+    }
+}
+
+@tag("storage-parity")
+test "duplicate shared root cannot double visible rows" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("parity_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let cfg = history_config("orders",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let peer = history_config("returns",base)
+        ensure_tiered_stores_created(ctx,peer)?
+        let _ = ctx.execute_sql("INSERT INTO returns VALUES (1,DATE '2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (20,1,'returns')")?
+        refresh_shared_child_tiered_view(ctx,peer.children[0].entity,[cfg.clone(),peer.clone()],.None)?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM lines_tiered")? is .Int64(2)
+        let res = try refresh_shared_child_tiered_view(ctx,peer.children[0].entity,[cfg.clone(),peer.clone(),cfg.clone()],.None)
+        assert res.is_err()
+        assert ctx.connection().query_scalar("SELECT count(*) FROM lines_tiered")? is .Int64(2)
+    }
+}
+
+@tag("storage-parity")
+test "alternate upsert preserves existing stored default" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ent = EntityMeta.table("items")
+            .with_column(ColumnDef.new("id","BIGINT").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("code","VARCHAR").as_nullable())
+            .with_column(ColumnDef.new("v","INTEGER"))
+            .with_column(ColumnDef.new("created_on","DATE").as_nullable().with_default_sql("current_date"))
+            .with_index(IndexDef { name: "ux_code", columns: ["code"], is_unique: true })
+        let models = ModelRegistry.new()
+        models.register(ent.clone())
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(),move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+        let _ = ctx.execute_sql("INSERT INTO items(code,v) VALUES ('A',1)")?
+        let rows: Vec<Map<str,duckdb.driver.DuckDbValue>> = [
+            make_row([("code",.Varchar("A")),("v",.Int32(2))]),
+            make_row([("code",.Varchar("B")),("v",.Int32(3))]),
+        ]
+        let _ = ctx.upsert(ent,mut rows,UpsertOptions.by_columns(["code"]).with_batch_size(1))?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM items WHERE code='A' AND created_on IS NOT NULL")? is .Int64(1)
+        assert rows[1].get_cloned("created_on") is .Some(.Date(_))
+        let codes: Vec<str> = ["A","C"]
+        let output = ctx.upsert_typed_returning(ent,codes.view_of(),UpsertOptions.by_columns(["code"]),["created_on"]) { code, mut app =>
+            app.append_str(code)?
+            app.append_i32(5)?
+        }?
+        assert output.len() == 2 && output[0][0] is .Date(_) && output[1][0] is .Date(_)
+    }
+}
+
+@tag("storage-parity")
+test "matched HiLo upsert returns actual primary key" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ent = EntityMeta.table("items")
+            .with_column(ColumnDef.new("id","BIGINT").as_primary_key().with_hilo())
+            .with_column(ColumnDef.new("code","VARCHAR").as_nullable())
+            .with_column(ColumnDef.new("v","INTEGER"))
+            .with_index(IndexDef { name: "ux_code", columns: ["code"], is_unique: true })
+        let models = ModelRegistry.new()
+        models.register(ent.clone())
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(),move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+        let _ = ctx.execute_sql("INSERT INTO items VALUES (42,'A',1)")?
+        let rows: Vec<Map<str,duckdb.driver.DuckDbValue>> = [make_row([("code",.Varchar("A")),("v",.Int32(2))])]
+        let _ = ctx.upsert(ent,mut rows,UpsertOptions.by_columns(["code"]))?
+        let stored = ctx.connection().query_scalar("SELECT id FROM items WHERE code='A' AND v=2")?
+        assert stored is .Int64(42) && rows[0].get_cloned("id") is .Some(.Int64(42))
+    }
+}
+
+@tag("storage-parity")
+test "failed provider owned upsert leaves no phantom keys" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ent = EntityMeta.table("items")
+            .with_column(ColumnDef.new("id","BIGINT").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("code","VARCHAR").as_nullable())
+            .with_column(ColumnDef.new("v","INTEGER"))
+            .with_index(IndexDef { name: "ux_code", columns: ["code"], is_unique: true })
+        let models = ModelRegistry.new()
+        models.register(ent.clone())
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(),move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+        let rows: Vec<Map<str,duckdb.driver.DuckDbValue>> = [
+            make_row([("code",.Varchar("A")),("v",.Int32(1))]),
+            make_row([("code",.Varchar("B")),("v",.Null)]),
+        ]
+        let res = try ctx.upsert(ent,mut rows,UpsertOptions.by_columns(["code"]).with_batch_size(1))
+        assert res.is_err()
+        assert ctx.connection().query_scalar("SELECT count(*) FROM items")? is .Int64(0)
+        assert rows[0].get_cloned("id").is_none()
+    }
+}
+
+@tag("storage-parity")
+test "reconciliation respects stable child business identity" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("parity_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let child = EntityMeta.table("parts")
+            .with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("pid","INTEGER"))
+            .with_column(ColumnDef.new("code","VARCHAR"))
+            .with_column(ColumnDef.new("val","INTEGER"))
+            .with_index(IndexDef { name: "ux_parts", columns: ["pid","code"], is_unique: true })
+        let cfg = archive_events("id",base).including(TierChildConfig {
+            entity: move child
+            parent_fk_column: "pid"
+            parent_key_column: "id"
+            shared_root_scope_column: .None
+            view_name: .None
+        }).with_child_match("parts",["pid","code"])
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,DATE '2025-01-01',1)")?
+        let _ = ctx.execute_sql("INSERT INTO parts VALUES (10,1,'A',12)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,DATE '2025-01-01',1)")?
+        let _ = ctx.execute_sql("INSERT INTO parts VALUES (11,1,'A',99)")?
+        let _ = reconcile_archive_tier(ctx,cfg,TierReconcileOptions.default().allowing_overwrite())?
+        let n = ctx.connection().query_scalar("SELECT count(*) FROM parts_tiered WHERE pid=1 AND code='A'")?
+        let restored = try restore_archive_tier(ctx,cfg,[.Int32(1)])
+        assert n is .Int64(1)
+        assert restored.is_ok()
+        assert ctx.connection().query_scalar("SELECT val FROM parts WHERE pid=1 AND code='A'")? is .Int32(99)
+    }
+}
+
+@tag("storage-parity")
+test "date pruning agrees with unpruned query" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("parity_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let cfg = history_config("orders",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let plain = QueryBuilder.from_table("orders_tiered").filter(col("day").eq(lit_str("2025-1-1")))
+        let pruned = plain.clone().with_tier_partition_pruning(cfg)
+        let full = ctx.execute_query(plain)?.collect_and_close()?
+        let fast = ctx.execute_query(pruned)?.collect_and_close()?
+        assert full.len() == 1
+        assert fast.len() == full.len()
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (2,DATE '2025-02-01')")?
+        for bound in ["2025-1-1","2025-01-01","2025-02-01","2025-2-1"] {
+            let q = QueryBuilder.from_table("orders_tiered").filter(col("day").ge(lit_str(bound.clone()))).order_by(col("id"),false)
+            let a = ctx.execute_query(q)?.collect_and_close()?
+            let b = ctx.execute_query(q.clone().with_tier_partition_pruning(cfg))?.collect_and_close()?
+            assert a.len() == b.len()
+        }
+    }
+}
+
+@tag("storage-parity")
+test "identical archive replay succeeds" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("parity_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let cfg = history_config("orders",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM orders")? is .Int64(0)
+        assert ctx.connection().query_scalar("SELECT count(*) FROM orders_lines")? is .Int64(1)
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01')")?
+        assert (try archive_tier(ctx,cfg,"2025-02-01")) is .Err(e) && e.kind is .TierConflict
+        assert ctx.connection().query_scalar("SELECT count(*) FROM orders")? is .Int64(1)
+    }
+}
+
+@tag("storage-parity")
+test "detached diagnostic excludes archived child keys" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("parity_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let cfg = history_config("orders",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders'),(11,1,'orders'),(12,1,'orders'),(13,99,'orders')")?
+        let detached = get_archive_detached_descendants(ctx,cfg,0,10)?
+        assert detached.len() == 2 && detached[0] is .Int32(11)
+        let page = get_archive_detached_descendants_page(ctx,cfg,0,1,1)?
+        assert page.len() == 1 && page[0] is .Int32(12)
+    }
+}
+
+@tag("storage-parity")
+test "bulk insert reserves nonsequence default keys" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ent = EntityMeta.table("items")
+            .with_column(ColumnDef.new("id","VARCHAR").as_primary_key().with_default_sql("CAST(uuid() AS VARCHAR)"))
+            .with_column(ColumnDef.new("code","VARCHAR"))
+        let models = ModelRegistry.new()
+        models.register(ent.clone())
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(),move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+        let rows: Vec<Map<str,duckdb.driver.DuckDbValue>> = [make_row([("code",.Varchar("A"))])]
+        let _ = ctx.bulk_insert(ent,mut rows)?
+        assert rows[0].get_cloned("id") is .Some(.Varchar(_))
+        let ids: Vec<str> = ["","supplied"]
+        let count = ctx.bulk_insert_typed_with_default_key(ent,mut ids,"id",
+            |value| value.is_empty(),
+            |mut id,move value| { if value is .Varchar(v) { id = v.clone() } },
+        ) { id, mut app =>
+            app.append_str(id)?
+            app.append_str("typed")?
+        }?
+        assert count == 2 && !ids[0].is_empty() && ids[1] == "supplied"
+        assert ctx.connection().query_scalar("SELECT count(DISTINCT id) FROM items")? is .Int64(3)
+    }
+}
+
+@tag("storage-parity")
+test "logical merge inserts unmatched null keys" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ent = EntityMeta.table("items")
+            .with_column(ColumnDef.new("id","BIGINT").as_primary_key().with_auto_increment())
+            .with_column(ColumnDef.new("code","VARCHAR").as_nullable())
+            .with_column(ColumnDef.new("v","INTEGER"))
+        let models = ModelRegistry.new()
+        models.register(ent.clone())
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(),move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+        let _ = ctx.execute_sql("INSERT INTO items(code,v) VALUES (NULL,1)")?
+        let rows: Vec<Map<str,duckdb.driver.DuckDbValue>> = [make_row([("code",.Null),("v",.Int32(2))]), make_row([("code",.Null),("v",.Int32(3))])]
+        let _ = ctx.upsert(ent,mut rows,UpsertOptions.by_columns(["code"]).with_match_mode(.LogicalKeyMerge))?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM items WHERE code IS NULL")? is .Int64(3)
+        assert rows[0].get_cloned("id").is_none()
+        assert (try ctx.upsert(ent,mut rows,UpsertOptions.by_columns(["code"]).with_match_mode(.StrictLogicalKeyMerge))).is_err()
+        let values: Vec<i32> = [7,7]
+        let options = UpsertOptions.by_columns(["code","v"]).with_match_mode(.LogicalKeyMerge)
+        let output = ctx.upsert_typed_returning(ent,values.view_of(),options,["id"]) { value, mut app =>
+            app.append_null()?
+            app.append_i32(value)?
+        }?
+        assert output.len() == 2 && output[0][0] is .Null && output[1][0] is .Null
+        assert ctx.connection().query_scalar("SELECT count(*) FROM items WHERE v=7")? is .Int64(2)
+    }
+}
+
+@tag("storage-parity")
+test "foreign key save can order child before parent input" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let parent = EntityMeta.table("parents").with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+        let child = EntityMeta.table("children")
+            .with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("pid","INTEGER"))
+            .with_foreign_key(ForeignKeyDef { name: "fk_parent", columns: ["pid"], principal_table: "parents", principal_columns: ["id"], is_struct_fk: false })
+        let models = ModelRegistry.new()
+        models.register(parent.clone())
+        models.register(child.clone())
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(),move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+        let ct = ChangeTracker.new()
+        let _ = ct.add("children",make_row([("id",.Int32(13)),("pid",.Int32(1))]))
+        let _ = ct.add("parents",make_row([("id",.Int32(1))]))
+        let _ = ctx.save_changes(mut ct)?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM children JOIN parents ON children.pid=parents.id")? is .Int64(1)
+        let deletions = ChangeTracker.new()
+        let p = deletions.attach_unchanged("parents",make_row([("id",.Int32(1))]))
+        let c = deletions.attach_unchanged("children",make_row([("id",.Int32(13)),("pid",.Int32(1))]))
+        deletions.mark_deleted(p)?
+        deletions.mark_deleted(c)?
+        let planned = order_tracked_writes(deletions,ctx.models(),[p,c],true)?
+        assert planned[0] == c && planned[1] == p
+    }
+}
+
+@tag("storage-parity")
+test "legacy ownership upgrade verifies files and preserves the active generation" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("ownership_upgrade_")?
+        defer dir.close()?
+        let cfg = history_config("orders",dir.join("archive")?)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+        let before = archive_tier(ctx,cfg,"2025-02-01")?
+        // Recreate the ledger shape written by v2.3 from the actual files.
+        let legacy = tier_contract_hash(cfg,false)
+        let files = archive_files(ctx,cfg,before.generation_id)?
+        let old_hash = publication_fingerprint(cfg,before.generation_id,.Some(before.watermark_cutoff.clone()),files,legacy)
+        let _ = ctx.execute_sql("DROP TABLE __blood_tier_ownership")?
+        let _ = execute_prepared_non_query(ctx.connection(),"UPDATE __duckdb_tier_control SET contract_hash=?",[.Varchar(legacy.clone())])?
+        assert (try ensure_tiered_stores_created(ctx,cfg)).is_err()
+        assert (try upgrade_archive_child_contract(ctx,cfg)).is_err()
+        let _ = execute_prepared_non_query(ctx.connection(),"UPDATE __duckdb_tier_publications SET fingerprint=? WHERE active",[.Varchar(old_hash.clone())])?
+        let after = upgrade_archive_child_contract(ctx,cfg)?
+        assert after.generation_id == before.generation_id && after.files == checkpoint_evidence(files)
+        assert after.contract_hash == compute_tier_contract_hash(cfg)
+        assert (try upgrade_archive_child_contract(ctx,cfg)).is_err()
+        ensure_tiered_stores_created(ctx,cfg)?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM orders_lines")? is .Int64(1)
+    }
+}
+
+@tag("storage-parity")
+test "replayed stable parent and child keys ignore new surrogate IDs but preserve changes" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("stable_replay_")?
+        defer dir.close()?
+        let cfg = history_config("orders",dir.join("archive")?).with_child_match("lines",["code"])
+        cfg.key_column = "code"
+        cfg.root_entity = cfg.root_entity.clone()
+            .with_column(ColumnDef.new("code","VARCHAR"))
+            .with_index(IndexDef { name: "order_code", columns: ["code"], is_unique: true })
+        let child = cfg.children[0].clone()
+        child.entity = child.entity.clone()
+            .with_column(ColumnDef.new("code","VARCHAR"))
+            .with_column(ColumnDef.new("qty","INTEGER"))
+            .with_index(IndexDef { name: "line_code", columns: ["code"], is_unique: true })
+        cfg.children = [child]
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-01','A')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders','L',6)")?
+        let first = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (2,'2025-01-01','A')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (11,2,'orders','L',7)")?
+        assert (try archive_tier(ctx,cfg,"2025-02-01")) is .Err(e) && e.kind is .TierConflict
+        assert ctx.connection().query_scalar("SELECT qty FROM lines")? is .Int32(7)
+        let _ = ctx.execute_sql("UPDATE lines SET qty=6")?
+        let retried = archive_tier(ctx,cfg,"2025-02-01")?
+        assert retried.generation_id == first.generation_id
+        assert ctx.connection().query_scalar("SELECT count(*) FROM lines")? is .Int64(0)
+        assert ctx.connection().query_scalar("SELECT id FROM orders_lines")? is .Int32(10)
+    }
+}
+
+@tag("storage-parity")
+test "a tracked cycle fails before writes in a caller transaction" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let model = EntityMeta.table("nodes")
+            .with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("parent","INTEGER").as_nullable())
+            .with_foreign_key(ForeignKeyDef { name: "node_parent", columns: ["parent"], principal_table: "nodes", principal_columns: ["id"], is_struct_fk: false })
+        let models = ModelRegistry.new()
+        models.register(model.clone())
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory().with_bulk_insert_batching(), move models)?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE nodes(id INTEGER PRIMARY KEY, parent INTEGER REFERENCES nodes(id))")?
+        let _ = ctx.execute_sql("BEGIN")?
+        let ct = ChangeTracker.new()
+        let _ = ct.add("nodes",make_row([("id",.Int32(1)),("parent",.Int32(2))]))
+        let second = ct.add("nodes",make_row([("id",.Int32(2)),("parent",.Int32(1))]))
+        assert (try ctx.save_changes(mut ct)) is .Err(e) && e.kind is .ModelValidation
+        assert ctx.connection().query_scalar("SELECT count(*) FROM nodes")? is .Int64(0)
+        ct.set_value(second,"parent",.Null)?
+        assert ctx.save_changes(mut ct)?.inserted == 2
+        let _ = ctx.execute_sql("ROLLBACK")?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM nodes")? is .Int64(0)
+    }
+}
+
+@tag("storage-parity")
+test "DuckLake alternate match returns stored HiLo IDs in input order after reopen" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("lake_matched_")?
+        defer dir.close()?
+        let lake = DuckLakeOptions.local("lake",dir.join("matched.ducklake")?,.Some(dir.join("data")?))
+        let ent = EntityMeta.table("items")
+            .with_column(ColumnDef.new("id","BIGINT").as_primary_key().with_hilo())
+            .with_column(ColumnDef.new("code","VARCHAR"))
+            .with_column(ColumnDef.new("v","INTEGER"))
+        let rows: Vec<Map<str,duckdb.driver.DuckDbValue>> = [
+            make_row([("code",.Varchar("A")),("v",.Int32(2))]),
+            make_row([("code",.Varchar("B")),("v",.Int32(3))]),
+        ]
+        {
+            let ctx = open_ducklake(ProviderOptions.in_memory(),lake,ModelRegistry.new())?
+            defer ctx.close()
+            let _ = ctx.execute_sql("CREATE TABLE items(id BIGINT,code VARCHAR,v INTEGER)")?
+            let _ = ctx.execute_sql("INSERT INTO items VALUES (42,'A',1)")?
+            let _ = ctx.upsert(ent,mut rows,UpsertOptions.by_columns(["code"]).with_match_mode(.LogicalKeyMerge))?
+        }
+        let reopened = open_ducklake(ProviderOptions.in_memory(),lake,ModelRegistry.new())?
+        defer reopened.close()
+        let stored = reopened.sql_query_dynamic_raw("SELECT id,v FROM items ORDER BY code",[])?.collect_and_close()?
+        assert stored.len() == 2 && stored[0][0] is .Int64(42) && stored[0][1] is .Int32(2)
+        for i in 0..stored.len() {
+            let key = rows[i].get_cloned("id") ?? .Null
+            assert values_equal(key,stored[i][0])
+        }
+    }
+}
+
+@tag("storage-parity")
+test "native UUID default keys round trip and failed typed appends leave inputs unchanged" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let ids = EntityMeta.table("identities")
+            .with_column(ColumnDef.new("id","UUID").as_primary_key().with_default_sql("uuid()"))
+            .with_column(ColumnDef.new("label","VARCHAR"))
+        let _ = ctx.ensure_entity_created(ids)?
+        let rows: Vec<Map<str,duckdb.driver.DuckDbValue>> = [
+            make_row([("label",.Varchar("a"))]),make_row([("label",.Varchar("b"))])
+        ]
+        assert ctx.bulk_insert(ids,mut rows)? == 2
+        let actual = ctx.sql_query_dynamic_raw("SELECT id FROM identities ORDER BY label",[])?.collect_and_close()?
+        for i in 0..rows.len() {
+            assert actual[i][0] is .Uuid(_)
+            assert values_equal(actual[i][0],rows[i].get_cloned("id") ?? .Null)
+        }
+        let numbered = EntityMeta.table("numbered")
+            .with_column(ColumnDef.new("id","BIGINT").as_primary_key().with_default_sql("42"))
+        let _ = ctx.ensure_entity_created(numbered)?
+        let input: Vec<i64> = [0,42]
+        let hilo = HiLoAllocator.new()
+        defer hilo.close()
+        let rejected: Option<u64> = try ctx.bulk_insert_typed_with_keys(numbered,mut input,hilo,
+            |id| id, |mut id,k| { id = k },
+        ) { id,mut app => app.append_i64(id)? }
+        assert rejected.is_none() && input[0] == 0 && input[1] == 42
+    }
+}

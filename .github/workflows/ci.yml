@@ -98,9 +98,12 @@ jobs:
       - name: Check provider and local DuckLake host registry
         run: |
           blood check --all-errors
-          # Fail immediately if either regression group drops out of discovery.
+          # Fail immediately if a regression group drops out of discovery.
           blood test --list --tag archive-integrity
           blood test --list --tag write-integrity
+          blood test --list --tag storage-parity
+          blood test --list --tag release-regressions
+          blood test --list --tag object-storage
           cc -Wall -Wextra -Werror -pthread -fsyntax-only pkg/duckdb/sys/lake_hosts.c
 
       - name: Run workspace tests including archive integrity, transaction ownership, computed values and migration guards
@@ -116,7 +119,7 @@ jobs:
           scripts/test-minio.sh distributed
           scripts/test-minio.sh distributed --asan
 
-      - name: Test scoped archive corrections, shared history and DuckLake against MinIO
+      - name: Test partition restore, retention, shared history and DuckLake against MinIO
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: |

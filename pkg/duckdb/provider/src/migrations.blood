@@ -10,7 +10,7 @@ namespace duckdb.provider
 
 pub const MIGRATIONS_HISTORY_TABLE: str = "__blood_migrations_history"
 pub const MIGRATIONS_LOCK_TABLE: str = "__blood_migrations_lock"
-pub const MIGRATIONS_PRODUCT_VERSION: str = "duckdb-blood-provider-2.3.0"
+pub const MIGRATIONS_PRODUCT_VERSION: str = "duckdb-blood-provider-2.4.0"
 
 @derive(Eq, Show)
 pub enum MigrationOp {

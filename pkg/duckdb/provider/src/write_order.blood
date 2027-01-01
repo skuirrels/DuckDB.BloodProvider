@@ -1,0 +1,77 @@
+namespace duckdb.provider
+
+// An FK target must already exist when DuckDB checks a statement.
+// Do not collapse successive levels of a self-reference into one batch.
+priv fn has_self_reference(entity: EntityMeta) -> bool {
+    for fk in entity.foreign_keys {
+        if references_table(entity,fk,entity) { return true }
+    }
+    false
+}
+
+// Drain independent tables together, preserving input order within a layer.
+// Work on indices so generated values still reach the original tracker slot.
+priv fn order_tracked_writes(tracker: ChangeTracker, models: ModelRegistry, indices: Vec<u64>, deleting: bool)
+    -> Vec<u64> fails { ProviderError } {
+    if indices.len() < 2 { return indices.clone() }
+    let pending = indices.clone()
+    let ordered: Vec<u64> = []
+    while !pending.is_empty() {
+        let active = Set.new<str>()
+        for i in pending { let _ = active.insert(tracker.entries[i].entity_name.clone()) }
+        let blocked = Set.new<str>()
+        for child in models.entities {
+            if !active.contains(child.name) { continue }
+            for fk in child.foreign_keys {
+                if fk.is_struct_fk { continue }
+                for parent in models.entities {
+                    if !active.contains(parent.name) { continue }
+                    if references_table(child,fk,parent) {
+                        let _ = blocked.insert(if deleting { parent.name.clone() } else { child.name.clone() })
+                    }
+                }
+            }
+        }
+        let next: Vec<u64> = []
+        for i in pending {
+            if blocked.contains(tracker.entries[i].entity_name) { next.push(i) } else { ordered.push(i) }
+        }
+        if next.len() == pending.len() {
+            // Self references and optional back links can form a schema
+            // cycle with no cycle in the actual rows.
+            next.clear()
+            for i in pending {
+                if has_pending_dependency(tracker,models,pending,i,deleting)? { next.push(i) } else { ordered.push(i) }
+            }
+            if next.len() == pending.len() {
+                fail ProviderError.new(.ModelValidation,"Cyclic foreign-key dependency in pending writes")
+            }
+        }
+        pending = move next
+    }
+    ordered
+}
+
+priv fn has_pending_dependency(tracker: ChangeTracker, models: ModelRegistry, pending: Vec<u64>, index: u64, deleting: bool)
+    -> bool fails { ProviderError } {
+    for other in pending {
+        let child = tracker.entries[if deleting { other } else { index }]
+        let parent = tracker.entries[if deleting { index } else { other }]
+        let entity = require_entity(models,child.entity_name)?
+        for fk in entity.foreign_keys {
+            if !references_table(entity,fk,require_entity(models,parent.entity_name)?) { continue }
+            if fk.columns.len() != fk.principal_columns.len() || fk.columns.is_empty() {
+                fail ProviderError.new(.ModelValidation,"Invalid foreign key '${fk.name}'")
+            }
+            let matches = true
+            for k in 0..fk.columns.len() {
+                let a = if deleting { child.original.get_cloned(fk.columns[k]) } else { child.current.get_cloned(fk.columns[k]) }
+                let b = if deleting { parent.original.get_cloned(fk.principal_columns[k]) } else { parent.current.get_cloned(fk.principal_columns[k]) }
+                let v = a ?? .Null
+                if v is .Null || !values_equal(v,b ?? .Null) { matches = false }
+            }
+            if matches { return true }
+        }
+    }
+    false
+}

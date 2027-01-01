@@ -1,0 +1,218 @@
+namespace duckdb.provider
+
+@tag("release-regressions")
+test "pruning ignores a date bound on the joined table" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("parity_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let cfg = history_config("orders",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("CREATE TABLE shipments(order_id INTEGER,day DATE)")?
+        let _ = ctx.execute_sql("INSERT INTO shipments VALUES (1,'2025-03-04')")?
+        let q = QueryBuilder.from_table("orders_tiered").with_alias("o")
+            .join(.Inner,.Table {schema:.None,name:"shipments"},.Some("s"),.Some(qcol("o","id").eq(qcol("s","order_id"))))
+            .filter(qcol("s","day").eq(lit_str("2025-03-04")))
+            .select([select_expr(qcol("o","id"))])
+        assert ctx.execute_query(q)?.collect_and_close()?.len() == 1
+        assert ctx.execute_query(q.clone().with_tier_partition_pruning(cfg))?.collect_and_close()?.len() == 1
+    }
+}
+
+@tag("release-regressions")
+test "shared child projections bind by column name in either order" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("parity_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let cfg = history_config("orders",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let peer = history_config("returns",base)
+        let child = peer.children[0].clone()
+        child.entity = EntityMeta.table("lines")
+            .with_column(ColumnDef.new("parent_id","INTEGER"))
+            .with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("kind","VARCHAR"))
+        peer.children = [child]
+        ensure_tiered_stores_created(ctx,peer)?
+        let _ = ctx.execute_sql("INSERT INTO returns VALUES (1,DATE '2025-03-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (20,1,'returns')")?
+        refresh_shared_child_tiered_view(ctx,cfg.children[0].entity,[cfg.clone(),peer.clone()],.None)?
+        assert ctx.connection().query_scalar("SELECT id FROM lines_tiered WHERE kind='returns'")? is .Int32(20)
+        refresh_shared_child_tiered_view(ctx,cfg.children[0].entity,[peer.clone(),cfg.clone()],.None)?
+        assert ctx.connection().query_scalar("SELECT parent_id FROM lines_tiered WHERE kind='orders'")? is .Int32(1)
+    }
+}
+
+@tag("release-regressions")
+test "reject colliding partition aliases before creating storage" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("parity_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let wrong = archive_events("id",base.clone()).with_partition(TierPartitionColumn.by_month("day","ID"))
+        assert (try ensure_tiered_stores_created(ctx,wrong)) is .Err(e) && e.kind is .ModelValidation
+        let duplicate = history_config("orders",base).with_partition(TierPartitionColumn.by_day("day","YM"))
+        assert (try ensure_tiered_stores_created(ctx,duplicate)) is .Err(e) && e.kind is .ModelValidation
+    }
+}
+
+@tag("release-regressions")
+test "schema creation and tracked writes allow child registration first" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let parent = EntityMeta.table("parents").with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+        let child = EntityMeta.table("children")
+            .with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("pid","INTEGER"))
+            .with_foreign_key(ForeignKeyDef { name: "fk_parent", columns: ["pid"], principal_table: "parents", principal_columns: ["id"], is_struct_fk: false })
+        let models = ModelRegistry.new()
+        models.register(child.clone())
+        models.register(parent.clone())
+        let ctx = DbContext.open_with_models(ProviderOptions.in_memory(),move models)?
+        defer ctx.close()
+        let _ = ctx.ensure_created()?
+        let ct = ChangeTracker.new()
+        let _ = ct.add("children",make_row([("id",.Int32(13)),("pid",.Int32(1))]))
+        let _ = ct.add("parents",make_row([("id",.Int32(1))]))
+        assert ctx.save_changes(mut ct)?.inserted == 2
+    }
+}
+
+@tag("release-regressions")
+test "generated sequences are isolated by schema and do not follow the search path" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        for schema in ["west","east"] {
+            let ent = EntityMeta.table_in_schema(schema.clone(),"events").with_column(ColumnDef.new("id","BIGINT").as_primary_key().with_auto_increment())
+            let _ = ctx.ensure_entity_created(ent)?
+            let rows: Vec<Map<str,duckdb.driver.DuckDbValue>> = [Map.new<str,duckdb.driver.DuckDbValue>()]
+            assert ctx.bulk_insert(ent,mut rows)? == 1
+            assert rows[0].get_cloned("id") is .Some(.Int64(1))
+        }
+        let _ = ctx.execute_sql("INSERT INTO east.events DEFAULT VALUES")?
+        assert ctx.connection().query_scalar("SELECT max(id) FROM east.events")? is .Int64(2)
+    }
+}
+
+@tag("release-regressions")
+test "bulk key reservation follows the live column default" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let ent = EntityMeta.table("items").with_column(ColumnDef.new("id","BIGINT").as_primary_key().with_auto_increment())
+        let _ = ctx.execute_sql("CREATE SEQUENCE imported_key START 731")?
+        let _ = ctx.execute_sql("CREATE TABLE items(id BIGINT DEFAULT nextval('imported_key') PRIMARY KEY)")?
+        let rows: Vec<Map<str,duckdb.driver.DuckDbValue>> = [Map.new<str,duckdb.driver.DuckDbValue>()]
+        assert ctx.bulk_insert(ent,mut rows)? == 1
+        assert rows[0].get_cloned("id") is .Some(.Int64(731))
+        let _ = ctx.execute_sql("INSERT INTO items DEFAULT VALUES")?
+        assert ctx.connection().query_scalar("SELECT max(id) FROM items")? is .Int64(732)
+    }
+}
+
+@tag("release-regressions")
+test "explicit upsert limits never override the cell budget" {
+    assert upsert_batch_rows(3,.Some(500)) == 500
+    assert upsert_batch_rows(3,.Some(100000)) == 33333
+    assert upsert_batch_rows(50,.Some(100000)) == 2000
+    assert upsert_batch_rows(100001,.Some(100000)) == 1
+}
+
+@tag("release-regressions")
+test "schema changes cannot redirect the archive or conflict checks" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("bound_archive_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let cfg = archive_events("id",dir.join("cold")?)
+        cfg.root_entity.source = .Physical { schema: .Some("west"), table:"events" }
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO west.events VALUES (1,'2025-01-01',1)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let other = cfg.clone()
+        other.root_entity.source = .Physical { schema: .Some("east"), table:"events" }
+        let _ = ctx.ensure_entity_created(other.root_entity)?
+        let _ = ctx.execute_sql("INSERT INTO east.events VALUES (2,'2025-02-15',2)")?
+        assert (try archive_tier(ctx,other,"2025-03-01")) is .Err(e) && e.kind is .TierConflict
+        assert (try get_archive_conflicts(ctx,other,5)) is .Err(e) && e.kind is .TierConflict
+        assert ctx.connection().query_scalar("SELECT count(*) FROM east.events")? is .Int64(1)
+        assert ctx.connection().query_scalar("SELECT id FROM events_tiered")? is .Int32(1)
+    }
+}
+
+@tag("release-regressions")
+test "paged conflicts do not block an unrelated restore" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("scoped_restore_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let cfg = archive_events("id",dir.join("cold")?).with_partition(TierPartitionColumn.by_month("day","ym"))
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (3,'2025-02-20',3),(1,'2025-01-01',1),(2,'2025-02-15',2)")?
+        let _ = archive_tier(ctx,cfg,"2025-03-01")?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (3,'2025-02-20',30),(2,'2025-02-15',20)")?
+        assert get_archive_conflicts_page(ctx,cfg,1,0)?[0] is .Int32(2)
+        assert get_archive_conflicts_page(ctx,cfg,1,1)?[0] is .Int32(3)
+        assert (try restore_archive_tier(ctx,cfg,[.Int32(2)])) is .Err(e) && e.kind is .TierConflict
+        assert restore_archive_partition(ctx,cfg,[TierPartitionValue {alias:"ym",value:.Varchar("2025-01")}])? == 1
+        assert get_archive_conflicts(ctx,cfg,5)?.len() == 2
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events WHERE v IN (1,20,30)")? is .Int64(3)
+    }
+}
+
+@tag("release-regressions")
+test "logical aliases cannot bypass physical child ownership" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("physical_ownership_")?
+        defer dir.close()?
+        let base = dir.join("history")?
+        let cfg = history_config("orders",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let other = history_config("returns",base)
+        let child = other.children[0].clone()
+        child.entity.name = "other_lines"
+        child.entity.source = .Physical { schema:.Some("main"), table:"LINES" }
+        child.shared_root_scope_column = .None
+        other.children = [child]
+        assert (try preflight_tiered_storage(ctx,[cfg.clone(),other.clone()])).is_err()
+        assert (try ensure_tiered_stores_created(ctx,other)) is .Err(e) && e.kind is .TierConflict
+    }
+}
+
+@tag("release-regressions")
+test "root unique values cannot be reused across cold generations" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let dir = std.r#test.TempDir.with_prefix("root_uniqueness_")?
+        defer dir.close()?
+        let cfg = archive_events("id",dir.join("archive")?)
+        cfg.root_entity.indexes.push(IndexDef {name:"ux_event_value",columns:["v"],is_unique:true})
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-31',12),(2,'2025-01-30',NULL)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (3,'2025-02-10',12),(4,'2025-02-20',NULL)")?
+        assert (try archive_tier(ctx,cfg,"2025-03-01")) is .Err(e) && e.kind is .TierConflict
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events")? is .Int64(2)
+        let _ = ctx.execute_sql("UPDATE events SET v=13 WHERE id=3")?
+        let _ = archive_tier(ctx,cfg,"2025-03-01")?
+        assert restore_archive_tier(ctx,cfg,[.Int32(1),.Int32(2),.Int32(3),.Int32(4)])? == 4
+    }
+}
