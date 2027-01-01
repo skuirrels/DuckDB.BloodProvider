@@ -165,12 +165,17 @@ pub linear struct QuackClient {
 // transaction control must all go through the same remote session.
 pub fn QuackClient.open(opts: QuackClientOptions) -> QuackClient
     needs { DbDiagnostics, duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    QuackClient.open_with_models(opts, ModelRegistry.new())?
+}
+
+pub fn QuackClient.open_with_models(opts: QuackClientOptions, move models: ModelRegistry) -> QuackClient
+    needs { DbDiagnostics, duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let .Some(token) = opts.auth_token else { fail ProviderError.new(.InvalidOption, "Missing Quack token") }
     let endpoint = opts.endpoint
     if !endpoint.starts_with("quack:") || opts.connection_name.trim().is_empty() || token.is_empty() {
         fail ProviderError.new(.InvalidOption, "Invalid Quack client configuration")
     }
-    let host = DbContext.open(ProviderOptions.in_memory().with_profile(.Quack).with_extension("quack", .LoadOnly))?
+    let host = DbContext.open_with_models(ProviderOptions.in_memory().with_profile(.Quack).with_extension("quack", .LoadOnly), move models)?
     errdefer host.close()
     let catalog = quote_ident(opts.connection_name)
     // Only an exact loopback host and numeric port may use plaintext.
@@ -199,11 +204,19 @@ pub fn QuackClient.open(opts: QuackClientOptions) -> QuackClient
     let _ = host.execute_sql(sql) catch { err => {
         fail ProviderError.new(err.kind, redact_secret(err.message, token))
     } }
+    host.remote_catalog = .Some(opts.connection_name.clone())
     QuackClient { catalog: opts.connection_name.clone(), host: move host }
+}
+
+pub fn QuackClient.context(c: QuackClient) -> view DbContext from { c } {
+    c.host
 }
 
 pub fn QuackClient.query(c: QuackClient, sql: str) -> Vec<Vec<duckdb.driver.DuckDbValue>>
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if duckdb.driver.is_commit_sql(sql) {
+        let _ = execute_prepared_rows(c.host.connection(), "FROM quack_query_by_name(?, 'SELECT 1')", [.Varchar(c.catalog.clone())])?
+    }
     execute_prepared_rows(c.host.connection(), "FROM quack_query_by_name(?, ?)", [.Varchar(c.catalog.clone()), .Varchar(sql.clone())])?
 }
 
@@ -212,27 +225,117 @@ pub fn QuackClient.execute_plan(c: QuackClient, plan: CommandPlan) -> Vec<Vec<du
     c.query(render_quack_literal_sql(plan)?)?
 }
 
-// A single remote statement is atomic and participates in any transaction
-// already held by this client. Omitted columns retain their remote defaults.
-pub fn QuackClient.bulk_insert(
-    c: QuackClient,
-    table: str,
-    columns: [str],
-    rows: [Vec<duckdb.driver.DuckDbValue>],
-) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    if rows.is_empty() { return }
-    if columns.is_empty() { fail ProviderError.new(.InvalidOption, "Missing remote columns") }
-    let names = std.text.join([quote_ident(col) for col in columns], ", ")
-    let tuples: Vec<str> = []
-    for row in rows {
-        if row.len() != columns.len() {
-            fail ProviderError.new(.ModelValidation, "Remote insert row width differs from column count")
-        }
-        let values: Vec<str> = []
-        for value in row { values.push(format_quack_sql_literal(value)?) }
-        tuples.push("(${std.text.join(values, ", ")})")
+pub fn QuackClient.diagnostics(c: QuackClient) -> QuackDiagnosticsSnapshot
+    needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
+    let start = std.perf.now_ns()
+    let identity = c.query("SELECT to_json(identity_row)::VARCHAR FROM whoami() AS identity_row")?
+    let latency = (std.perf.now_ns() - start)/1000u64
+    let .Varchar(name) = identity[0][0] else { fail ProviderError.new(.Driver, "Missing remote identity") }
+    let servers: Vec<str> = []
+    for row in c.query("SELECT listen_uri FROM quack_server_list()")? {
+        if row[0] is .Varchar(uri) { servers.push(uri.clone()) }
     }
-    let _ = c.query("INSERT INTO ${quote_ident(table)} (${names}) VALUES ${std.text.join(tuples, ", ")}")?
+    let sessions = c.query("SELECT count(*) FROM quack_active_connections()")?
+    let .Int64(n) = sessions[0][0] else { fail ProviderError.new(.Driver, "Missing remote session count") }
+    let events: Vec<str> = []
+    for row in c.query("SELECT message_type::VARCHAR FROM duckdb_logs_parsed('Quack') ORDER BY timestamp DESC LIMIT 10")? {
+        if row[0] is .Varchar(event) { events.push(event.clone()) }
+    }
+    capture_quack_diagnostics(c.catalog, name, servers, n.to_u64(), latency, events)
+}
+
+pub fn QuackClient.bulk_insert(c: QuackClient, table: str, columns: [str], rows: [Vec<duckdb.driver.DuckDbValue>])
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let _ = c.bulk_insert_with_strategy(table, columns, rows)?
+}
+
+pub fn QuackClient.bulk_insert_with_strategy(c: QuackClient, table: str, columns: [str], rows: [Vec<duckdb.driver.DuckDbValue>])
+    -> RemoteBulkInsertStrategy needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if rows.is_empty() { return .MultiRowValuesFallback }
+    validate_remote_batch(columns, rows)?
+    let tx = c.host.in_transaction()?
+    let qtable = quote_ident(table)
+    let names = std.text.join([quote_ident(col) for col in columns], ", ")
+    let fields = "SELECT column_name, data_type, coalesce(column_default,'') FROM duckdb_columns() WHERE schema_name='main' AND table_name=${quote_sql_str(table)} AND database_name="
+    let remote = c.query("${fields}current_database() ORDER BY column_index")?
+    let attached = try execute_prepared_rows(c.host.connection(), "DESCRIBE ${quote_ident(c.catalog)}.main.${qtable}", [])
+    let sequence = false
+    for col in remote {
+        if col[2] is .Varchar(expr) && std.text.ascii_lower_str(expr).contains("nextval") { sequence = true }
+    }
+    let strategy = choose_remote_bulk_insert_strategy(c.host.capabilities(), RemoteBulkInsertContext { in_transaction: tx, has_sequence_default: sequence })
+    // The attached catalog may be older than the server. Never retry an
+    // ambiguous write through another transport after starting the INSERT.
+    if strategy is .TempTableAppender && !tx && !remote.is_empty() && attached is .Ok(fields_seen) && schema_matches(remote, fields_seen) {
+        let target = "${quote_ident(c.catalog)}.main.${qtable}"
+        let stage = "__blood_quack_${std.sync.next_unique_id()}"
+        let conn = c.host.connection()
+        let _ = conn.execute("CREATE TEMP TABLE ${stage} AS SELECT ${names} FROM ${target} LIMIT 0") catch { e => fail ProviderError.from_driver(e) }
+        defer { let _ = try conn.execute("DROP TABLE IF EXISTS temp.main.${stage}") }
+        let _ = conn.with_appender_ext(.Some("temp"), .Some("main"), stage) { mut app =>
+            for row in rows {
+                app.begin_row()?
+                for value in row { app.append_value(value)? }
+                app.end_row()?
+            }
+            rows.len()
+        } catch { e => fail ProviderError.from_driver(e) }
+        let _ = conn.execute("INSERT INTO ${target} (${names}) SELECT * FROM temp.main.${stage}") catch { e => fail ProviderError.from_driver(e) }
+        return .TempTableAppender
+    }
+    if !tx { let _ = c.query("BEGIN")? }
+    errdefer { if !tx { rollback_best_effort(c.host) } }
+    remote_chunks(c, qtable, names, rows)?
+    if !tx { let _ = c.query("COMMIT")? }
+    .MultiRowValuesFallback
+}
+
+priv fn validate_remote_batch(columns: [str], rows: [Vec<duckdb.driver.DuckDbValue>]) fails { ProviderError } {
+    if columns.is_empty() { fail ProviderError.new(.InvalidOption, "Missing remote columns") }
+    for row in rows {
+        if row.len() != columns.len() { fail ProviderError.new(.ModelValidation, "Remote insert row width differs from column count") }
+    }
+}
+
+priv fn remote_chunks(c: QuackClient, target: str, names: str, rows: [Vec<duckdb.driver.DuckDbValue>])
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let offset = 0u64
+    while offset < rows.len() {
+        let tuples: Vec<str> = []
+        while offset < rows.len() && tuples.len() < c.host.options().max_batch_size {
+            let values: Vec<str> = []
+            for value in rows[offset] { values.push(format_quack_sql_literal(value)?) }
+            tuples.push("(${std.text.join(values, ", ")})")
+            offset = offset + 1
+        }
+        let _ = c.query("INSERT INTO ${target} (${names}) VALUES ${std.text.join(tuples, ", ")}")?
+    }
+}
+
+pub fn QuackClient.upsert(c: QuackClient, table: str, columns: [str], rows: [Vec<duckdb.driver.DuckDbValue>],
+    conflicts: [str], returning: [str]) -> Vec<Vec<duckdb.driver.DuckDbValue>>
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if rows.is_empty() { return [] }
+    validate_remote_batch(columns, rows)?
+    if conflicts.is_empty() || returning.is_empty() { fail ProviderError.new(.InvalidOption, "Expected conflict and readback columns") }
+    let names = std.text.join([quote_ident(col) for col in columns], ", ")
+    let keys = std.text.join([quote_ident(col) for col in conflicts], ", ")
+    let outputs = std.text.join([quote_ident(col) for col in returning], ", ")
+    let sets: Vec<str> = []
+    for col in columns {
+        if !conflicts.to_vec().contains(col) { sets.push("${quote_ident(col)}=excluded.${quote_ident(col)}") }
+    }
+    if sets.is_empty() { sets.push("${quote_ident(conflicts[0])}=excluded.${quote_ident(conflicts[0])}") }
+    let stage = "__blood_quack_stage_${std.sync.next_unique_id()}"
+    let tx = c.host.in_transaction()?
+    if !tx { let _ = c.query("BEGIN")? }
+    errdefer { if !tx { rollback_best_effort(c.host) } }
+    let _ = c.query("CREATE TEMP TABLE ${stage} AS SELECT ${names} FROM ${quote_ident(table)} LIMIT 0")?
+    remote_chunks(c, stage, names, rows)?
+    let result = c.query("INSERT INTO ${quote_ident(table)} (${names}) SELECT ${names} FROM ${stage} ON CONFLICT (${keys}) DO UPDATE SET ${std.text.join(sets, ", ")} RETURNING ${outputs}")?
+    let _ = c.query("DROP TABLE ${stage}")?
+    if !tx { let _ = c.query("COMMIT")? }
+    result
 }
 
 pub fn QuackClient.close(move c: QuackClient) needs { duckdb.sys.DuckDbApi } {
@@ -307,6 +410,17 @@ pub fn choose_remote_bulk_insert_strategy(
 // --- SQL String/Comment-Aware Literal CommandPlan Replay (Fail-Closed) ---
 
 pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError } {
+    render_remote_sql(plan, [])?
+}
+
+priv fn render_remote_raw(sql: str, params: [duckdb.driver.DuckDbValue]) -> str fails { ProviderError } {
+    if params.is_empty() { return sql.clone() }
+    render_remote_sql(CommandPlan { command_text: sql.clone(), parameters: [] }, params)?
+}
+
+priv fn render_remote_sql(plan: CommandPlan, positional: [duckdb.driver.DuckDbValue]) -> str fails { ProviderError } {
+    let position = 0u64
+    let used = Set.new<u64>()
     let param_map = Map.new<str, str>()
     for p in plan.parameters {
         let lit = format_quack_sql_literal(p.value)?
@@ -448,7 +562,25 @@ pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError 
             }
         }
 
-        // Fail closed on positional parameters ($1 or ?)
+        // Positional arguments are allowed only by the raw context API.
+        if !positional.is_empty() && b == 63u8 {
+            if position >= positional.len() { fail ProviderError.new(.QueryTranslation, "Missing positional value") }
+            out.push_str(format_quack_sql_literal(positional[position])?)
+            let _ = used.insert(position)
+            position = position + 1
+            i = i + 1
+            continue
+        }
+        if !positional.is_empty() && b == 36u8 && i+1 < src.len() && src.byte(i+1) >= 48u8 && src.byte(i+1) <= 57u8 {
+            let end = i+1
+            while end < src.len() && src.byte(end) >= 48u8 && src.byte(end) <= 57u8 { end = end+1 }
+            let index = std.num.parse_u64(src[(i+1)..end]) ?? 0
+            if index == 0 || index > positional.len() { fail ProviderError.new(.QueryTranslation, "Invalid positional index") }
+            let _ = used.insert(index-1)
+            out.push_str(format_quack_sql_literal(positional[index-1])?)
+            i = end
+            continue
+        }
         if b == 36u8 && i + 1 < src.len() && src.byte(i + 1) >= 48u8 && src.byte(i + 1) <= 57u8 {
             fail ProviderError.new(.QueryTranslation, "Quack literal replay does not accept positional '$$N' parameters")
         }
@@ -477,6 +609,7 @@ pub fn render_quack_literal_sql(plan: CommandPlan) -> str fails { ProviderError 
         i = i + 1
     }
 
+    if used.len() != positional.len() { fail ProviderError.new(.QueryTranslation, "Unused positional value") }
     bytes_to_sql(out)?
 }
 
@@ -611,4 +744,14 @@ pub fn capture_quack_diagnostics(
         last_latency_us
         protocol_log_tail: protocol_log_tail.clone()
     }
+}
+
+priv fn schema_matches(a: Vec<Vec<duckdb.driver.DuckDbValue>>, b: Vec<Vec<duckdb.driver.DuckDbValue>>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        for j in 0..2 {
+            if !(a[i][j] is .Varchar(x) && b[i][j] is .Varchar(y) && x == y) { return false }
+        }
+    }
+    true
 }

@@ -1,0 +1,77 @@
+namespace duckdb.provider
+
+@derive(Show)
+pub struct SplitCollection {
+    pub query: QueryBuilder
+    pub foreign_key: str
+}
+
+@derive(Show)
+pub struct SplitRow {
+    pub root: Vec<duckdb.driver.DuckDbValue>
+    // One row set per requested collection, including empty sets.
+    pub collections: Vec<Vec<Vec<duckdb.driver.DuckDbValue>>>
+}
+
+pub fn DbContext.execute_split_query(ctx: DbContext, roots: QueryBuilder, key: str, children: [SplitCollection])
+    -> Vec<SplitRow> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !roots.is_split_query || children.is_empty() {
+        fail ProviderError.new(.QueryTranslation, "A split root and at least one collection are required")
+    }
+    if (roots.limit.is_some() || roots.offset.is_some()) && roots.order_by.is_empty() {
+        fail ProviderError.new(.QueryTranslation, "Paged split queries require explicit ordering")
+    }
+    let owned = !ctx.in_transaction()?
+    if owned { let _ = ctx.execute_sql("BEGIN")? }
+    errdefer { if owned { rollback_best_effort(ctx) } }
+    let page = roots.clone()
+    page.is_split_query = false
+    let result: Vec<SplitRow> = []
+    let keys: Vec<duckdb.driver.DuckDbValue> = []
+    {
+        let data = ctx.execute_query(page)?
+        defer data.close()
+        let index: Option<u64> = .None
+        for i in 0..data.column_count() {
+            if data.columns()[i].name == key {
+                if index.is_some() { fail ProviderError.new(.QueryTranslation, "Ambiguous root key") }
+                index = .Some(i)
+            }
+        }
+        let id = index ?? fail ProviderError.new(.QueryTranslation, "Root key missing from projection")
+        loop {
+            let .Some(row) = data.next_row()? else { break }
+            if row[id] is .Null { fail ProviderError.new(.QueryTranslation, "Null split root key") }
+            keys.push(row[id].clone())
+            result.push(SplitRow { root: move row, collections: [] })
+        }
+    }
+    // Bind the actual page keys. Do not re-run a non-deterministic root
+    // projection or apply the root LIMIT to the collection.
+    for child in children {
+        if keys.is_empty() { break }
+        let plan = ctx.get_command_plan(child.query)?
+        let values: Vec<str> = []
+        for i in 0..keys.len() {
+            let name = "__blood_page_${i}"
+            values.push("(${i}::BIGINT, $$${name})")
+            plan.parameters.push(CommandParameter { name, value: keys[i].clone() })
+        }
+        let sql = "SELECT p.ord, c.* FROM (${plan.command_text}) c JOIN (VALUES ${std.text.join(values, ", ")}) p(ord,id) ON c.${quote_ident(child.foreign_key)}=p.id ORDER BY p.ord"
+        let rows = ctx.sql_query_dynamic_command(sql, plan.parameters.view_of())?
+        defer rows.close()
+        let current = rows.next_row()?
+        for i in 0..result.len() {
+            let group: Vec<Vec<duckdb.driver.DuckDbValue>> = []
+            loop {
+                let .Some(row) = current else { break }
+                if !(row[0] is .Int64(n) && n == i.to_i64()) { break }
+                group.push(row[1..row.len()].to_vec())
+                current = rows.next_row()?
+            }
+            result[i].collections.push(move group)
+        }
+    }
+    if owned { let _ = ctx.execute_sql("COMMIT")? }
+    result
+}

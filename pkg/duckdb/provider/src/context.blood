@@ -71,6 +71,7 @@ pub fn DynamicQueryResult.close(move r: DynamicQueryResult) needs { duckdb.sys.D
 
 // Core Analytical DbContext owning its Connection, ProviderOptions, EngineCapabilities, and ModelRegistry.
 pub linear struct DbContext {
+    priv remote_catalog: Option<str>
     priv instance_id: u64
     priv conn: duckdb.driver.Connection
     priv options: ProviderOptions
@@ -93,21 +94,32 @@ pub fn DbContext.open_with_models(
     let cs = duckdb.driver.ConnectionString.parse(options.connection_string) catch { e => {
         fail ProviderError.from_driver(e)
     } }
-    let cs = match options.storage_compatibility_version {
-        .Some(sv) => cs.with_option("storage_compatibility_version", sv.clone()),
-        .None => cs,
+    let version = storage_version(options, cs)?
+    if version is .Some(v) {
+        options.storage_compatibility_version = .Some(v.clone())
+        cs = cs.with_option("storage_compatibility_version", v.clone())
     }
 
     let conn = duckdb.driver.Connection.open_with_connection_string(cs) catch { e => {
         fail ProviderError.from_driver(e)
     } }
 
+    context_from_connection(move conn, move options, move models, caps)?
+}
+
+priv fn context_from_connection(
+    move conn: duckdb.driver.Connection,
+    move options: ProviderOptions,
+    move models: ModelRegistry,
+    caps: EngineCapabilities,
+) -> DbContext needs { duckdb.sys.DuckDbApi, DbDiagnostics, std.Unsafe } fails { ProviderError } {
     apply_connection_setup(conn, options) catch { e => {
         conn.close()
         fail e
     } }
 
     DbContext {
+        remote_catalog: .None
         instance_id: std.sync.next_unique_id()
         conn: move conn
         options: move options
@@ -190,6 +202,14 @@ pub fn DbContext.sql_query_dynamic_command(
     sql: str,
     params: [CommandParameter],
 ) -> DynamicQueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if ctx.remote_catalog is .Some(catalog) {
+        let inner = render_quack_literal_sql(CommandPlan { command_text: sql.clone(), parameters: params.to_vec() })?
+        let envelope = remote_envelope(ctx, catalog, inner)?
+        let stmt = ctx.conn.prepare(envelope) catch { e => fail ProviderError.from_driver(e) }
+        defer stmt.close()
+        let qr = stmt.execute_streaming() catch { e => fail ProviderError.from_driver(e) }
+        return DynamicQueryResult.from_result(move qr)
+    }
     let stmt = ctx.conn.prepare(sql) catch { e => fail ProviderError.from_driver(e) }
     defer stmt.close()
     for p in params {
@@ -205,6 +225,14 @@ pub fn DbContext.sql_query_dynamic_raw(
     sql: str,
     params: [duckdb.driver.DuckDbValue],
 ) -> DynamicQueryResult needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if ctx.remote_catalog is .Some(catalog) {
+        let inner = render_remote_raw(sql, params)?
+        let envelope = remote_envelope(ctx, catalog, inner)?
+        let stmt = ctx.conn.prepare(envelope) catch { e => fail ProviderError.from_driver(e) }
+        defer stmt.close()
+        let qr = stmt.execute_streaming() catch { e => fail ProviderError.from_driver(e) }
+        return DynamicQueryResult.from_result(move qr)
+    }
     let stmt = ctx.conn.prepare(sql) catch { e => fail ProviderError.from_driver(e) }
     defer stmt.close()
     for i in 0..params.len() {
@@ -215,6 +243,11 @@ pub fn DbContext.sql_query_dynamic_raw(
 }
 
 pub fn DbContext.execute_sql(ctx: DbContext, sql: str) -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if ctx.remote_catalog is .Some(catalog) {
+        let rows = execute_prepared_rows(ctx.conn, remote_envelope(ctx, catalog, sql)?, [])?
+        if rows.len() == 1 && rows[0].len() == 1 && rows[0][0] is .Int64(n) && n >= 0 { return n.to_u64() }
+        return 0
+    }
     ctx.conn.execute(sql) catch { e => fail ProviderError.from_driver(e) }
 }
 
@@ -293,4 +326,71 @@ priv fn load_extension(
             fail ProviderError.from_driver(e)
         },
     }
+}
+
+priv fn remote_envelope(ctx: DbContext, catalog: str, sql: str) -> str
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if duckdb.driver.is_commit_sql(sql) {
+        let _ = execute_prepared_rows(ctx.conn, "FROM quack_query_by_name(?, 'SELECT 1')", [.Varchar(catalog.clone())])?
+    }
+    build_quack_query_by_name_sql(catalog, sql)
+}
+
+priv fn context_rows(ctx: DbContext, sql: str, params: [duckdb.driver.DuckDbValue])
+    -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if ctx.remote_catalog.is_some() { return ctx.sql_query_dynamic_raw(sql, params)?.collect_and_close()? }
+    execute_prepared_rows(ctx.conn, sql, params)?
+}
+
+priv fn context_non_query(ctx: DbContext, sql: str, params: [duckdb.driver.DuckDbValue])
+    -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if ctx.remote_catalog.is_some() { return ctx.execute_sql(render_remote_raw(sql, params)?)? }
+    execute_prepared_non_query(ctx.conn, sql, params)?
+}
+
+priv fn context_named_non_query(ctx: DbContext, sql: str, params: [CommandParameter])
+    -> u64 needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if ctx.remote_catalog.is_some() {
+        return ctx.execute_sql(render_quack_literal_sql(CommandPlan { command_text: sql.clone(), parameters: params.to_vec() })?)?
+    }
+    execute_named_non_query(ctx.conn, sql, params)?
+}
+
+// An explicit transaction keeps its ID across statements. Probe the actual
+// session so BEGIN sent through the raw connection is also respected.
+pub fn DbContext.in_transaction(ctx: DbContext) -> bool needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let sql = "SELECT current_transaction_id()::BIGINT"
+    let a = context_rows(ctx, sql, [])?
+    let b = context_rows(ctx, sql, [])?
+    a[0][0] is .Int64(x) && b[0][0] is .Int64(y) && x == y
+}
+
+priv fn storage_version(opts: ProviderOptions, cs: duckdb.driver.ConnectionString) -> Option<str> fails { ProviderError } {
+    let selected = cs.config.get_cloned("storage_compatibility_version")
+    if opts.storage_compatibility_version.is_none() && selected.is_none() { return .None }
+    if opts.profile is .Quack | .DuckLake {
+        fail ProviderError.new(.InvalidOption, "Storage compatibility requires a native DuckDB database")
+    }
+    let version: Option<str> = .None
+    if selected is .Some(v) { version = .Some(canonical_storage_version(v)?) }
+    if opts.storage_compatibility_version is .Some(v) {
+        let configured = canonical_storage_version(v)?
+        if version is .Some(other) && other != configured {
+            fail ProviderError.new(.InvalidOption, "Storage version conflicts with the connection string")
+        }
+        version = .Some(move configured)
+    }
+    version
+}
+
+priv fn canonical_storage_version(raw: str) -> str fails { ProviderError } {
+    let ver = std.text.ascii_lower_str(raw)
+    if ver == "latest" { return ver }
+    if ver.starts_with("v") {
+        let parts = ver[1..ver.len()].clone().split(".")
+        if parts.len() == 3 && valid_version_part(parts[0]) && valid_version_part(parts[1]) && valid_version_part(parts[2]) {
+            return ver
+        }
+    }
+    fail ProviderError.new(.InvalidOption, "Expected storage version vMAJOR.MINOR.PATCH or latest")
 }

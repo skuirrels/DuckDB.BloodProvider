@@ -39,6 +39,10 @@ keys = race("writer", 6)
 if len(keys) != 72 or len(set(keys)) != len(keys) or min(keys) <= 1:
     raise RuntimeError(f"Invalid concurrent HiLo reservations {keys}")
 print("Six writers reserved 72 distinct keys")
+tracked = list(map(int, subprocess.check_output([sys.argv[1], "tracked"], text=True, timeout=90).splitlines()))
+if len(tracked) != 5 or len(set(tracked)) != 5 or min(tracked) <= max(keys):
+    raise RuntimeError(f"Tracked keys overlap reservations {tracked}")
+print("Five tracked writes received new keys after concurrent reservations")
 if sum(race("migrate", 4)) != 2:
     raise RuntimeError("Concurrent migration applied the wrong number of operations")
 subprocess.run([sys.argv[1], "read"], check=True, timeout=90)

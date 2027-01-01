@@ -202,3 +202,38 @@ pub fn Transaction.abort_and_close(move tx: Transaction) needs { duckdb.sys.Duck
     let conn = tx.rollback()
     conn.close()
 }
+
+// DuckDB may accept COMMIT on an aborted transaction and silently roll it
+// back. Probe the actual session, including errors outside the tracker.
+pub fn is_commit_sql(sql: str) -> bool {
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == 59 || b == 32 || (b >= 9 && b <= 13) { i = i + 1; continue }
+        if b == 45 && i+1 < sql.len() && sql.byte(i+1) == 45 {
+            while i < sql.len() && sql.byte(i) != 10 && sql.byte(i) != 13 { i = i + 1 }
+            continue
+        }
+        if b == 47 && i+1 < sql.len() && sql.byte(i+1) == 42 {
+            let depth = 1u64
+            i = i + 2
+            while depth > 0 && i+1 < sql.len() {
+                if sql.byte(i) == 47 && sql.byte(i+1) == 42 { depth = depth + 1; i = i + 2 }
+                else if sql.byte(i) == 42 && sql.byte(i+1) == 47 { depth = depth - 1; i = i + 2 }
+                else { i = i + 1 }
+            }
+            if depth > 0 { return false }
+            continue
+        }
+        if b != 67 && b != 99 && b != 69 && b != 101 { return false }
+        let start = i
+        while i < sql.len() {
+            let c = sql.byte(i)
+            if !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) { break }
+            i = i + 1
+        }
+        let keyword = std.text.ascii_lower_str(sql[start..i].clone())
+        return keyword == "commit" || keyword == "end"
+    }
+    false
+}

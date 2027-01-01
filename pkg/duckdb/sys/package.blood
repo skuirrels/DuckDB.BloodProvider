@@ -2,15 +2,17 @@ Package {
     name: "duckdb.sys"
     version: "2.1.0"
     ffi: Ffi {
-        symbols: ["duckdb_*", "dlopen", "dlsym", "dlclose", "@indirect"]
+        symbols: ["duckdb_*", "blood_lake_*", "dlopen", "dlsym", "dlclose", "@indirect"]
         links: [
             Link {
                 target: "macos"
+                c_sources: ["lake_hosts.c"]
                 libs: ["duckdb"]
                 ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
             }
             Link {
                 target: "linux"
+                c_sources: ["lake_hosts.c"]
                 libs: ["duckdb", "dl"]
                 ld_flags: ["-L/usr/local/lib"]
             }

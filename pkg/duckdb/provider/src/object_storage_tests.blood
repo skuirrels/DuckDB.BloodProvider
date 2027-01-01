@@ -203,6 +203,9 @@ test "archive failures restart cleanly and reconciliation preserves schema and s
         provide { TierFailureHook.Noop } {
             assert (try add_nullable_archive_column(ctx, cfg, "note", "VARCHAR DEFAULT 'bad'")).is_err()
             assert (try add_nullable_archive_column(ctx, cfg, "YM", "VARCHAR")) is .Err(e) && e.kind is .InvalidOption
+            let stale = plan_archive_column(ctx, cfg, "note", "VARCHAR")?
+            let _ = compact_archive(ctx, cfg, ArchiveWriter { compression: .Snappy, row_group_size: .Some(4096) })?
+            assert (try apply_archive_column(ctx, cfg, stale)).is_err()
             let evolved = add_nullable_archive_column(ctx, cfg, "note", "VARCHAR")?
             let _ = ctx.execute_sql("INSERT INTO orders VALUES (2, DATE '2025-02-01', 'new')")?
             let _ = archive_tier(ctx, evolved, "2025-03-01")?
@@ -263,6 +266,8 @@ test "retention interrupted at every phase leaves a restartable, complete archiv
                 assert capture_archive_recovery_checkpoint(ctx, cfg)?.generation_id == 1
                 let abandoned = plan_archive_generation_cleanup(ctx, cfg)?
                 assert revalidate_archive_generation_cleanup_plan(ctx, cfg, abandoned)?
+                let inventory = inspect_archive_generations(ctx, cfg)?
+                assert inventory.len() == 2 && inventory[0].state is .Active && inventory[1].state is .Candidate
                 if is_remote_uri(cfg.archive_base_uri) {
                     // Never infer that an unregistered remote object can be deleted.
                     assert abandoned.obsolete_generations.is_empty()
@@ -286,6 +291,8 @@ test "retention interrupted at every phase leaves a restartable, complete archiv
                 let original = "${cfg.archive_base_uri}/orders/gen_1/root/**/*.parquet"
                 assert ctx.sql_query_dynamic_raw("SELECT count(*) FROM read_parquet(?)", [.Varchar(original)])?.collect_and_close()?[0][0] is .Int64(2)
                 let cleanup = plan_archive_generation_cleanup(ctx, cfg)?
+                assert cleanup.obsolete_generations.contains(1)
+                let checkpoint = capture_archive_recovery_checkpoint(ctx, cfg)?
                 assert revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup)?
                 let forged = cleanup.clone()
                 forged.obsolete_generations.push(gen)
@@ -294,8 +301,50 @@ test "retention interrupted at every phase leaves a restartable, complete archiv
                 assert !revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup)?
                 assert (try plan_archive_generation_cleanup(ctx, cfg)) is .Err(e) && e.kind is .TierConflict
                 assert (try ensure_tiered_stores_created(ctx, cfg)) is .Err(e) && e.kind is .TierConflict
+                apply_archive_recovery(ctx, cfg, plan_archive_recovery(ctx, cfg, checkpoint)?)?
                 assert ctx.connection().query_scalar("SELECT id FROM orders_tiered")? is .Int32(2)
             }
         }
+    }
+}
+
+test "stale archive plan after later publish" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("recovery_probe")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let cfg = history_config("orders", dir.join("cold")?)
+        ensure_tiered_stores_created(ctx, cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,DATE '2025-01-01'),(2,DATE '2025-02-01')")?
+        let _ = archive_tier(ctx, cfg, "2025-02-01")?
+        let cp = capture_archive_recovery_checkpoint(ctx,cfg)?
+        let plan = plan_archive_recovery(ctx,cfg,cp)?
+        let _ = archive_tier(ctx, cfg, "2025-03-01")?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM orders_tiered")? is .Int64(2)
+        let result = try apply_archive_recovery(ctx,cfg,plan)
+        assert result.is_err()
+        assert ctx.connection().query_scalar("SELECT count(*) FROM orders_tiered")? is .Int64(2)
+        let current = capture_archive_recovery_checkpoint(ctx, cfg)?
+        assert !current.files.is_empty()
+        let _ = ctx.execute_sql("DELETE FROM __duckdb_tier_control WHERE root_name='orders'")?
+        assert (try plan_archive_recovery(ctx, cfg, cp)).is_err()
+        let lost = plan_archive_recovery(ctx,cfg,current)?
+        apply_archive_recovery(ctx,cfg,lost)?
+        assert (try apply_archive_recovery(ctx,cfg,lost)).is_err()
+        let _ = ctx.execute_sql("DROP TABLE __duckdb_tier_control")?
+        apply_archive_recovery(ctx,cfg,plan_archive_recovery(ctx,cfg,current)?)?
+        assert capture_archive_recovery_checkpoint(ctx, cfg)? == current
+        let cleanup = plan_archive_generation_cleanup(ctx,cfg)?
+        assert cleanup.obsolete_generations.contains(1)
+        let changed = "${cfg.archive_base_uri}/orders/gen_1/root/unexpected.parquet"
+        let _ = ctx.execute_sql("COPY (SELECT 1 AS id) TO ${quote_sql_str(changed)} (FORMAT PARQUET)")?
+        assert !revalidate_archive_generation_cleanup_plan(ctx,cfg,cleanup)?
+        assert inspect_archive_generations(ctx,cfg)?[0].state is .Changed
+        let valid = plan_archive_recovery(ctx,cfg,current)?
+        let extra = "${cfg.archive_base_uri}/orders/gen_2/root/extra.parquet"
+        let _ = ctx.execute_sql("COPY (SELECT 1 AS id) TO ${quote_sql_str(extra)} (FORMAT PARQUET)")?
+        assert (try apply_archive_recovery(ctx,cfg,valid)).is_err()
+        assert (try capture_archive_recovery_checkpoint(ctx, cfg)).is_err()
     }
 }

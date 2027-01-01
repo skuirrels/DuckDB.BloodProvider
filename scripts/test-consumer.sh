@@ -26,7 +26,7 @@ Package {
 }
 PACKAGE
 cd "$work"
-echo 'CREATE TABLE readings(id INTEGER PRIMARY KEY, label VARCHAR NOT NULL);' > create.sql
+echo 'CREATE TABLE readings(id INTEGER PRIMARY KEY, label VARCHAR NOT NULL, payload STRUCT(code VARCHAR, location STRUCT(x INTEGER, y INTEGER)));' > create.sql
 ./cli migrations script --migration 001_readings create.sql --output schema.sql
 "${DUCKDB_CLI:-duckdb}" -bail source.duckdb < schema.sql
 ./cli scaffold source.duckdb --namespace consumer --output consumer/src/model.blood
@@ -40,7 +40,11 @@ pub fn main() fails { duckdb.provider.ProviderError } {
         let ctx = duckdb.provider.DbContext.open_with_models(duckdb.provider.ProviderOptions.in_memory(), move models)?
         defer ctx.close()
         let _ = ctx.ensure_created()?
-        let _ = ctx.execute_sql("INSERT INTO readings VALUES (1, 'first')")?
+        let payload = ReadingsPayload { code: .Some("sample"), location: .Some(ReadingsPayloadLocation { x: .Some(7), y: .Some(3) }) }
+        let _ = ctx.sql_query_dynamic_raw("INSERT INTO readings VALUES (1, 'first', ?) RETURNING id", [payload.to_value()])?.collect_and_close()?
+        let data = ctx.sql_query_dynamic_raw("SELECT payload FROM readings", [])?.collect_and_close()?
+        let decoded = ReadingsPayload.from_value(data[0][0])?
+        assert decoded.code is .Some("sample") && decoded.location is .Some(point) && point.x is .Some(7)
         let _ = ctx.execute_sql("UPDATE readings SET label='changed' WHERE id=1")?
         let rows = ctx.execute_query(duckdb.provider.QueryBuilder.from_table("readings")
             .select([duckdb.provider.select_expr(duckdb.provider.col("label"))]))?.collect_and_close()?

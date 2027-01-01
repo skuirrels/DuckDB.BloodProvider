@@ -348,10 +348,9 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
         assert cleanup_plan.obsolete_generations.len() == 5
         assert revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup_plan)?
 
-        // 8. Recovery plan & apply restores control table & views to checkpoint gen 1
-        let rec_plan = plan_archive_recovery(ctx, cfg, cp)?
-        apply_archive_recovery(ctx, cfg, rec_plan)?
-        assert !revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup_plan)?
+        // A retention publication of generation zero also supersedes old plans.
+        assert (try plan_archive_recovery(ctx, cfg, cp)).is_err()
+        assert revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup_plan)?
 
         // 9. BLAKE3 contract drift fails closed
         let drifted_cfg = cfg.clone().with_granularity(.Day)
@@ -452,5 +451,52 @@ test "Quack command replay preserves signed integers, nanoseconds and timezone-f
         let duplicate = plan.clone()
         duplicate.parameters.push(CommandParameter { name: "WIDE", value: .Int32(7) })
         assert (try render_quack_literal_sql(duplicate)).is_err()
+    }
+}
+
+test "same local metadata writer conflicts" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("localducklake_probe")?
+        defer dir.close()?
+        let lake = DuckLakeOptions.local("lake", dir.join("x.ducklake")?, .Some(dir.join("store")?))
+        {
+            let setup = open_ducklake(ProviderOptions.in_memory(), lake, ModelRegistry.new())?
+            defer setup.close()
+            let _ = setup.execute_sql("CREATE TABLE counters(id INTEGER, n INTEGER)")?
+            let _ = setup.execute_sql("INSERT INTO counters VALUES (1,0)")?
+        }
+        let both = false
+        {
+            let first = open_ducklake(ProviderOptions.in_memory(), lake, ModelRegistry.new())?
+            defer first.close()
+            let second = open_ducklake(ProviderOptions.in_memory(), lake, ModelRegistry.new())?
+            defer second.close()
+            let _ = first.execute_sql("CREATE TABLE memory.main.host_marker(x INTEGER)")?
+            assert second.connection().query_scalar("SELECT count(*) FROM duckdb_tables() WHERE table_name='host_marker'")? is .Int64(1)
+            {
+                let reader = open_ducklake(ProviderOptions.in_memory(), lake.clone().as_read_only(), ModelRegistry.new())?
+                defer reader.close()
+                assert reader.connection().query_scalar("SELECT n FROM counters")? is .Int32(0)
+                assert reader.connection().query_scalar("SELECT count(*) FROM duckdb_tables() WHERE table_name='host_marker'")? is .Int64(0)
+                assert (try reader.execute_sql("UPDATE counters SET n=3")).is_err()
+            }
+            let _ = first.execute_sql("BEGIN")?
+            let _ = second.execute_sql("BEGIN")?
+            let _ = first.execute_sql("UPDATE counters SET n=1 WHERE id=1")?
+            let result = try {
+                let _ = second.execute_sql("UPDATE counters SET n=2 WHERE id=1")?
+                let _ = second.execute_sql("COMMIT")?
+            }
+            if result.is_err() { let _ = try second.execute_sql("ROLLBACK") }
+            let first_result = try first.execute_sql("COMMIT")
+            assert result.is_ok() || first_result.is_ok()
+            both = result.is_ok() && first_result.is_ok()
+        }
+        let check = open_ducklake(ProviderOptions.in_memory(), lake, ModelRegistry.new())?
+        defer check.close()
+        let n = check.connection().query_scalar("SELECT n FROM counters WHERE id=1")?
+        assert n is .Int32(1) | .Int32(2)
+        assert check.connection().query_scalar("SELECT count(*) FROM duckdb_tables() WHERE table_name='host_marker'")? is .Int64(0)
+        assert !both
     }
 }

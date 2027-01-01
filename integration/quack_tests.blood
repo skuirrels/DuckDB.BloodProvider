@@ -16,6 +16,7 @@ priv fn remote_roundtrip(port: u16) needs { duckdb.sys.DuckDbApi, std.Unsafe, Db
             ]
         })?
         assert exact[0][0] is .Varchar("-1") && exact[0][1] is .Int64(1700000000123456789)
+        let _ = client.context().execute_sql("CREATE TABLE numbers(id INTEGER PRIMARY KEY, label VARCHAR)")?
         let _ = client.query("CREATE SEQUENCE ids START 1")?
         let _ = client.query("CREATE TABLE events(id BIGINT PRIMARY KEY DEFAULT nextval('ids'), label VARCHAR UNIQUE)")?
         let batch: Vec<Vec<duckdb.driver.DuckDbValue>> = []
@@ -35,12 +36,45 @@ priv fn remote_roundtrip(port: u16) needs { duckdb.sys.DuckDbApi, std.Unsafe, Db
         let repeated = client.execute_plan(plan)?
         assert key[0][0] is .Int64(k) && repeated[0][0] is .Int64(r) && k == r
     }
-    let fresh = QuackClient.open(config)?
+    let models = ModelRegistry.new()
+    models.register(EntityMeta.table("events")
+        .with_column(ColumnDef.new("id", "BIGINT").as_primary_key().with_auto_increment())
+        .with_column(ColumnDef.new("label", "VARCHAR")))
+    let fresh = QuackClient.open_with_models(config, move models)?
     defer fresh.close()
     assert fresh.query("SELECT count(DISTINCT id) FROM events")?[0][0] is .Int64(4098)
+    let ctx = fresh.context()
+    assert !ctx.in_transaction()?
+    let typed: Vec<Vec<duckdb.driver.DuckDbValue>> = [[.Int32(1), .Varchar("first")]]
+    let strategy = fresh.bulk_insert_with_strategy("numbers", ["id", "label"], typed.view_of())?
+    assert strategy is .TempTableAppender
+    let values = ctx.sql_query_dynamic_raw("SELECT label FROM numbers WHERE id=? AND '?'='?'", [.Int32(1)])?.collect_and_close()?
+    assert values[0][0] is .Varchar("first")
+    let keys = fresh.upsert("events", ["label"], [[.Varchar("O'Brien")], [.Varchar("new")]], ["label"], ["label","id"])?
+    assert keys.len() == 2
+    let tracker = ChangeTracker.new()
+    let record = Map.new<str,duckdb.driver.DuckDbValue>()
+    record.insert("label",.Varchar("tracked"))
+    let index = tracker.add("events", move record)
+    assert ctx.save_changes(mut tracker)?.inserted == 1
+    let persisted = ctx.execute_query(QueryBuilder.from_table("events").filter(col("label").eq(lit_str("tracked"))).select([select_expr(col("id"))]))?.collect_and_close()?
+    assert persisted[0][0] is .Int64(id) && tracker.entry(index).get("id") is .Some(.Int64(key)) && key == id
+    let snapshot = fresh.diagnostics()?
+    assert snapshot.active_sessions > 0 && !snapshot.active_servers.is_empty()
+    let _ = ctx.execute_sql("BEGIN")?
+    assert ctx.in_transaction()?
+    let _ = ctx.execute_sql("INSERT INTO numbers VALUES (2, 'rollback')")?
+    assert (try ctx.execute_sql("SELECT CAST('bad' AS INTEGER)")).is_err()
+    assert (try ctx.execute_sql("COMMIT")).is_err()
+    let _ = try ctx.execute_sql("ROLLBACK")
+    assert fresh.query("SELECT count(*) FROM numbers")?[0][0] is .Int64(1)
+    let _ = fresh.query("CREATE TABLE late(id BIGINT DEFAULT nextval('ids'), body VARCHAR)")?
+    assert fresh.bulk_insert_with_strategy("late", ["body"], [[.Varchar("server-default")]])? is .MultiRowValuesFallback
+    assert fresh.query("SELECT count(id) FROM late")?[0][0] is .Int64(1)
     let _ = fresh.query("BEGIN")?
     let _ = fresh.query("INSERT INTO events(label) VALUES ('rolled back')")?
     assert (try fresh.query("INSERT INTO events(label) VALUES ('item-1')")).is_err()
+    assert (try fresh.query("/* check aborted remote session */ COMMIT;")).is_err()
     let _ = try fresh.query("ROLLBACK")
     assert fresh.query("SELECT count(*) FROM events WHERE label='rolled back'")?[0][0] is .Int64(0)
 }

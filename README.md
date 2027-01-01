@@ -459,13 +459,29 @@ Prefer `bulk_insert_typed` / `upsert_typed` over the `Map`-based overloads for h
 
 ---
 
+## Transaction and recovery behaviour
+
+- Send transaction boundaries as individual commands. Direct and prepared commits probe the session for an aborted transaction, including over Quack. On failure, roll back before reusing the session.
+- Writable local DuckLake opens share an in-process host keyed by the canonical metadata path. Keep attachment options consistent. The host closes when the last connection or duplicate closes. Readers use independent hosts. The registry is a small POSIX C source compiled by Blood on Linux and macOS.
+- Use `open_ducklake_with_initializer` with trusted setup statements to create temporary secrets before attachment. Writable secondary catalogs inherit the DuckLake version. Historical and read-only catalogs cannot select a writer version.
+- Keep a trusted copy of `capture_archive_recovery_checkpoint` after each publication. To restore lost control metadata, call `plan_archive_recovery` and then `apply_archive_recovery`. Application rechecks the current publication, contract, location, cutoff and complete file catalogue inside a transaction. Verification reads Parquet contents to check SHA-256 and metadata for row counts. Budget for the extra object-store reads.
+- Use `inspect_archive_generations` to identify active, superseded, changed and unpublished generations. Remote cleanup excludes unregistered and changed files. `compact_archive` accepts an `ArchiveWriter` with compression and row-group settings. Use `plan_archive_column` and `apply_archive_column` to review a nullable root-column addition before rewriting the generation.
+
+### Provider APIs
+
+- `QuackClient.open_with_models` exposes a borrowed remote `context()` for queries, tracked writes and set-based operations. Use `QuackClient.bulk_insert` and `QuackClient.upsert` for remote batches. Typed transfers require a matching attached schema and no sequence defaults or active transaction. The fallback writes bounded batches on the server session. `diagnostics()` queries that session.
+- With retries enabled, typed writes stage input once and replay only SQL on a write conflict. Caller-owned transactions retain commit and rollback responsibility. `upsert_typed_returning` returns the requested columns in input order, including repeated conflict keys.
+- `execute_split_query` takes an ordered, optionally paged root marked with `as_split_query()`, its projected key name and one or more `SplitCollection` queries. It materializes the page and binds its keys in a separate command per collection. Use `execute_update_from` with qualified `qcol` expressions for joined updates.
+- `plan_struct_column` builds a physical column from ordered leaf paths for DDL and migrations. Scaffolding emits nested Blood types with `to_value()` and `from_value()` methods. Unsupported leaves use `DuckDbValue` to preserve their data.
+- Native storage pins accept `vMAJOR.MINOR.PATCH` or `latest` and must agree with the connection string. Choose catalog versions independently with `with_ducklake_version`.
+
 ## Compatibility & Limitations
 
 - **DuckDB 1.5.6 vs 2.0.x:** `EngineCapabilities` detects the loaded `libduckdb` version at runtime (`duckdb_library_version()`). DuckDB 2.0-only C API symbols (`duckdb_create_timestamp_tz_ns`) are resolved dynamically via `dlsym`, so binaries link and run cleanly on both DuckDB 1.5.6 and DuckDB 2.0.x.
 - **WAL recovery on DuckDB 2.0.0 and 2.0.1** — [duckdb/duckdb#30811](https://github.com/duckdb/duckdb/issues/30811) can lose committed updates to nullable text and binary columns on replay. The driver disables DICT_FSST compression after opening a database on these two releases, including cached opens. This affects new checkpoints and can increase storage use. It cannot repair existing compressed segments or restore previously lost data.
 - **Concurrent writers** — Connections to the same database can update different rows concurrently. Competing writes to the same row can abort a transaction. Roll it back and retry the whole operation.
 - **Historical DuckLake catalogs** — Use `with_automatic_migration()` for an intentional upgrade. When relocating a local catalog, supply the new data directory and opt in with `with_data_path_override()`.
-- **Archive recovery** — If Parquet generations survive but the control record is missing, initialization and cleanup planning fail. Restore the control metadata before continuing. Use `add_nullable_archive_column` with a simple type name to evolve the hot table and publish a new cold generation together.
+- **Archive recovery** — If Parquet generations survive but the control record is missing, initialization and cleanup planning fail. Restore the control metadata with a verified checkpoint before continuing. Use `add_nullable_archive_column` with a simple type name to evolve the hot table and publish a new cold generation together.
 - **Upgrading to 2.1.0** — Regenerate pending retention plans because fingerprints now include the archive URI. Cleanup revalidation compares the exact inventory and requires `std.sys.Fs`. If you construct `DuckLakeOptions` directly, set the new `override_data_path` field to `false` for the previous behavior.
 - **DuckLake profile:** Does not physically enforce PK/FK/UNIQUE/CHECK/INDEX constraints and does not support sequences, `RETURNING`, `ensure_deleted`, or tiered storage; use `HiLoAllocator` for client-side integer keys.
 - **Migrations scripts:** `--idempotent` SQL scripts are explicitly rejected because DuckDB does not provide procedural `IF` blocks; use `ctx.migrate(...)` for idempotent upgrades.
@@ -499,7 +515,7 @@ scripts/test-consumer.sh           # migrate, scaffold, compile and run a separa
 
 # Docker, Python 3 and the Azure CLI (az) are required for the complete matrix.
 duckdb -c "INSTALL httpfs; INSTALL postgres; INSTALL azure;"
-scripts/test-minio.sh distributed # PostgreSQL metadata, six HiLo writers and four migrators
+scripts/test-minio.sh distributed # PostgreSQL metadata, six HiLo writers, tracked inserts and four migrators
 scripts/test-minio.sh             # S3 paths
 scripts/test-minio.sh gcs         # GCS paths against the same S3-compatible service
 scripts/test-azurite.sh           # Azure Blob paths

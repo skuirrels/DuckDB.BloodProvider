@@ -280,3 +280,46 @@ pub fn ModelRegistry.validate_all(reg: ModelRegistry, caps: EngineCapabilities) 
         e.validate(caps)?
     }
 }
+
+// Compile mapped leaves into one physical column for CreateTable/AddColumn.
+// Root nullability is independent of the optional members of the STRUCT.
+pub fn plan_struct_column(root: str, leaves: [ColumnDef], nullable: bool) -> ColumnDef fails { ProviderError } {
+    if root.trim().is_empty() || leaves.is_empty() { fail ProviderError.new(.ModelValidation, "Missing STRUCT root or fields") }
+    for col in leaves {
+        if col.struct_path.len() < 2 || col.struct_path[0] != root || col.default_sql.is_some() || col.is_primary_key {
+            fail ProviderError.new(.ModelValidation, "Invalid STRUCT leaf ${col.name}")
+        }
+        for segment in col.struct_path {
+            if segment.trim().is_empty() { fail ProviderError.new(.ModelValidation, "Empty STRUCT path segment") }
+        }
+    }
+    let column = ColumnDef.new(root.clone(), struct_sql(leaves, 1)?)
+    column.nullable = nullable
+    column
+}
+
+priv fn struct_sql(leaves: [ColumnDef], depth: u64) -> str fails { ProviderError } {
+    let seen = Set.new<str>()
+    let fields: Vec<str> = []
+    for col in leaves {
+        let segment = col.struct_path[depth]
+        let key = std.text.ascii_lower_str(segment)
+        if !seen.insert(key.clone()) { continue }
+        let group: Vec<ColumnDef> = []
+        let scalar: Option<str> = .None
+        for leaf in leaves {
+            if std.text.ascii_lower_str(leaf.struct_path[depth]) != key { continue }
+            if leaf.struct_path[depth] != segment || scalar.is_some() {
+                fail ProviderError.new(.ModelValidation, "Conflicting STRUCT field ${segment}")
+            }
+            if leaf.struct_path.len() == depth+1 {
+                let info = inspect_store_type(leaf.store_type)
+                if !group.is_empty() || info.blood_type.is_none() { fail ProviderError.new(.ModelValidation, "Invalid STRUCT leaf ${segment}") }
+                scalar = .Some(info.store_type)
+            } else { group.push(leaf.clone()) }
+        }
+        let ty = match scalar { .Some(t) => t, .None => struct_sql(group.view_of(), depth+1)? }
+        fields.push("${quote_ident(segment)} ${ty}")
+    }
+    "STRUCT(${std.text.join(fields, ", ")})"
+}
