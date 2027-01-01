@@ -283,27 +283,41 @@ pub fn QuackClient.bulk_insert_with_strategy(c: QuackClient, table: str, columns
         let _ = conn.execute("INSERT INTO ${target} (${names}) SELECT * FROM temp.main.${stage}") catch { e => fail ProviderError.from_driver(e) }
         return .TempTableAppender
     }
+    if tx { validate_remote_literals(rows)? }
     if !tx { let _ = c.query("BEGIN")? }
     errdefer { if !tx { rollback_best_effort(c.host) } }
-    remote_chunks(c, qtable, names, rows)?
+    remote_chunks(c, qtable, names, rows, false)?
     if !tx { let _ = c.query("COMMIT")? }
     .MultiRowValuesFallback
 }
 
 priv fn validate_remote_batch(columns: [str], rows: [Vec<duckdb.driver.DuckDbValue>]) fails { ProviderError } {
     if columns.is_empty() { fail ProviderError.new(.InvalidOption, "Missing remote columns") }
+    let names = Set.new<str>()
+    for name in columns {
+        if !names.insert(std.text.ascii_lower_str(name)) { fail ProviderError.new(.InvalidOption, "Duplicate remote column") }
+    }
     for row in rows {
         if row.len() != columns.len() { fail ProviderError.new(.ModelValidation, "Remote insert row width differs from column count") }
     }
 }
 
-priv fn remote_chunks(c: QuackClient, target: str, names: str, rows: [Vec<duckdb.driver.DuckDbValue>])
+// A caller can still commit after a client-side conversion failure. Check
+// every value before sending the first chunk into their transaction.
+priv fn validate_remote_literals(rows: [Vec<duckdb.driver.DuckDbValue>]) fails { ProviderError } {
+    for row in rows {
+        for value in row { let _ = format_quack_sql_literal(value)? }
+    }
+}
+
+priv fn remote_chunks(c: QuackClient, target: str, names: str, rows: [Vec<duckdb.driver.DuckDbValue>], include_ordinal: bool)
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let offset = 0u64
     while offset < rows.len() {
         let tuples: Vec<str> = []
         while offset < rows.len() && tuples.len() < c.host.options().max_batch_size {
             let values: Vec<str> = []
+            if include_ordinal { values.push("${offset}") }
             for value in rows[offset] { values.push(format_quack_sql_literal(value)?) }
             tuples.push("(${std.text.join(values, ", ")})")
             offset = offset + 1
@@ -320,19 +334,43 @@ pub fn QuackClient.upsert(c: QuackClient, table: str, columns: [str], rows: [Vec
     if conflicts.is_empty() || returning.is_empty() { fail ProviderError.new(.InvalidOption, "Expected conflict and readback columns") }
     let names = std.text.join([quote_ident(col) for col in columns], ", ")
     let keys = std.text.join([quote_ident(col) for col in conflicts], ", ")
-    let outputs = std.text.join([quote_ident(col) for col in returning], ", ")
+    let outputs = std.text.join(["t.${quote_ident(col)}" for col in returning], ", ")
     let sets: Vec<str> = []
-    for col in columns {
-        if !conflicts.to_vec().contains(col) { sets.push("${quote_ident(col)}=excluded.${quote_ident(col)}") }
+    let key_names = Set.new<str>()
+    for key in conflicts {
+        if !key_names.insert(std.text.ascii_lower_str(key)) { fail ProviderError.new(.InvalidOption, "Duplicate conflict column") }
     }
+    let supplied_keys = 0u64
+    for i in 0..columns.len() {
+        let col = columns[i]
+        if key_names.contains(std.text.ascii_lower_str(col)) {
+            supplied_keys = supplied_keys+1
+            for row in rows {
+                if row[i] is .Null { fail ProviderError.new(.ModelValidation, "Null remote upsert key") }
+            }
+        } else {
+            sets.push("${quote_ident(col)}=excluded.${quote_ident(col)}")
+        }
+    }
+    if supplied_keys != conflicts.len() { fail ProviderError.new(.InvalidOption, "Missing conflict column") }
     if sets.is_empty() { sets.push("${quote_ident(conflicts[0])}=excluded.${quote_ident(conflicts[0])}") }
     let stage = "__blood_quack_stage_${std.sync.next_unique_id()}"
     let tx = c.host.in_transaction()?
+    if tx { validate_remote_literals(rows)? }
     if !tx { let _ = c.query("BEGIN")? }
     errdefer { if !tx { rollback_best_effort(c.host) } }
-    let _ = c.query("CREATE TEMP TABLE ${stage} AS SELECT ${names} FROM ${quote_ident(table)} LIMIT 0")?
-    remote_chunks(c, stage, names, rows)?
-    let result = c.query("INSERT INTO ${quote_ident(table)} (${names}) SELECT ${names} FROM ${stage} ON CONFLICT (${keys}) DO UPDATE SET ${std.text.join(sets, ", ")} RETURNING ${outputs}")?
+    let ord = "${stage}_ord"
+    let target = quote_ident(table)
+    // Validate projected columns before touching a caller-owned transaction.
+    let _ = c.query("SELECT ${outputs} FROM ${target} AS t LIMIT 0")?
+    let _ = c.query("CREATE TEMP TABLE ${stage} AS SELECT 0::BIGINT AS ${ord}, ${names} FROM ${target} LIMIT 0")?
+    errdefer { if tx { let _ = try c.query("DROP TABLE IF EXISTS temp.main.${stage}") } }
+    remote_chunks(c, stage, "${ord}, ${names}", rows, true)?
+    let source = "SELECT ${names} FROM ${stage} QUALIFY row_number() OVER (PARTITION BY ${keys} ORDER BY ${ord} DESC) = 1"
+    let _ = c.query("INSERT INTO ${target} (${names}) ${source} ON CONFLICT (${keys}) DO UPDATE SET ${std.text.join(sets, ", ")}")?
+    let on = std.text.join(["t.${quote_ident(k)} = s.${quote_ident(k)}" for k in conflicts], " AND ")
+    let result = c.query("SELECT ${outputs} FROM ${stage} s JOIN ${target} t ON ${on} ORDER BY s.${ord}")?
+    if result.len() != rows.len() { fail ProviderError.new(.ConcurrencyConflict, "Ambiguous remote upsert readback") }
     let _ = c.query("DROP TABLE ${stage}")?
     if !tx { let _ = c.query("COMMIT")? }
     result
@@ -512,7 +550,7 @@ priv fn render_remote_sql(plan: CommandPlan, positional: [duckdb.driver.DuckDbVa
                 let c = src.byte(i)
                 out.push_byte(c)
                 i = i + 1
-                if c == 10u8 { break }
+                if c == 10u8 || c == 13u8 { break }
             }
             continue
         }
@@ -550,7 +588,7 @@ priv fn render_remote_sql(plan: CommandPlan, positional: [duckdb.driver.DuckDbVa
                 out.push_str(tag)
                 i = i + tag_len
                 while i < src.len() {
-                    if i + tag_len <= src.len() && src[i..(i + tag_len)] == tag {
+                    if src.byte(i) == 36u8 && i + tag_len <= src.len() && src.is_char_boundary(i + tag_len) && src[i..(i + tag_len)] == tag {
                         out.push_str(tag)
                         i = i + tag_len
                         break
@@ -576,6 +614,7 @@ priv fn render_remote_sql(plan: CommandPlan, positional: [duckdb.driver.DuckDbVa
             while end < src.len() && src.byte(end) >= 48u8 && src.byte(end) <= 57u8 { end = end+1 }
             let index = std.num.parse_u64(src[(i+1)..end]) ?? 0
             if index == 0 || index > positional.len() { fail ProviderError.new(.QueryTranslation, "Invalid positional index") }
+            if index > position { position = index }
             let _ = used.insert(index-1)
             out.push_str(format_quack_sql_literal(positional[index-1])?)
             i = end

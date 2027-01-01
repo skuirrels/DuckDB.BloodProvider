@@ -191,8 +191,8 @@ pub fn ensure_tiered_stores_created(
             let root = "${trim_trailing_slash(cfg.archive_base_uri)}/${cfg.root_entity.name}"
             let evidence = execute_prepared_rows(ctx.connection(), "SELECT 1 FROM glob(?) LIMIT 1",
                 [.Varchar("${root}/gen_*/**/*.parquet")])?
-            if !evidence.is_empty() {
-                fail ProviderError.new(.TierConflict, "Archive files exist without a tier control record")
+            if !evidence.is_empty() || active_publication(ctx, cfg)?.is_some() {
+                fail ProviderError.new(.TierConflict, "Archive files or publication history exist without a tier control record")
             }
             let _ = execute_prepared_non_query(
                 ctx.connection(),
@@ -207,6 +207,10 @@ pub fn ensure_tiered_stores_created(
                     .TierConflict,
                     "Tiered storage contract hash mismatch for '${cfg.root_entity.name}': expected ${rec.contract_hash}, computed ${hash} (schema or partition contract drifted)",
                 )
+            }
+            // Do not replace an existing view with one over a partial generation.
+            if active_publication(ctx, cfg)?.is_some() {
+                let _ = capture_archive_recovery_checkpoint(ctx, cfg)?
             }
             rec.generation_id
         },
@@ -1216,7 +1220,8 @@ pub fn plan_archive_retention(
         [],
     )?
     let drop_cnt = match cnt_rows[0][0] { .Int64(n) if n > 0 => n.to_u64(), _ => 0u64 }
-    let fp_raw = "${cfg.root_entity.name}|${ctrl.generation_id}|${drop_before_cutoff}|${drop_cnt}|${ctrl.contract_hash}|${ctrl.archive_uri}"
+    let source = capture_archive_recovery_checkpoint(ctx, cfg)?
+    let fp_raw = "${source.fingerprint}|${cfg.root_entity.name}|${ctrl.generation_id}|${drop_before_cutoff}|${drop_cnt}|${ctrl.contract_hash}|${ctrl.archive_uri}"
     let fp = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(fp_raw).view_of()))
     ArchiveRetentionPlan {
         root_name: cfg.root_entity.name.clone()
@@ -1273,7 +1278,6 @@ pub fn publish_archive_retention_with_hook(
             "Retention plan is stale: planned against generation ${plan.source_generation}, active generation is ${ctrl.generation_id}",
         )
     }
-    let _ = capture_archive_recovery_checkpoint(ctx, cfg)?
     // Recompute and verify BLAKE3 plan fingerprint to prevent tampering or drift
     let fresh_plan = plan_archive_retention(ctx, cfg, plan.drop_before_cutoff)?
     if fresh_plan.plan_fingerprint != plan.plan_fingerprint {
@@ -1365,6 +1369,7 @@ pub fn purge_archive_older_than(
 pub struct ArchiveGenerationCleanupPlan {
     pub root_name: str
     pub active_generation: i64
+    pub publication_fingerprint: str
     pub obsolete_generations: Vec<i64>
 }
 
@@ -1417,17 +1422,19 @@ pub fn plan_archive_generation_cleanup(
     if ctrl.contract_hash != compute_tier_contract_hash(cfg) || ctrl.archive_uri != cfg.archive_base_uri {
         fail ProviderError.new(.TierConflict, "Cannot plan cleanup for a different archive")
     }
-    let active = ctrl.generation_id
-    let inv = inspect_archive_generations(ctx, cfg)?
+    let cp = capture_archive_recovery_checkpoint(ctx, cfg)?
+    let inv = inspect_generations_at(ctx, cfg, cp.generation_id)?
     let obsolete: Vec<i64> = []
     for g in inv {
-        if g.state is .Superseded || (g.state is .Candidate && !is_remote_uri(cfg.archive_base_uri)) {
+        // An unpublished prefix can be an in-flight COPY, even on local disk.
+        if g.state is .Superseded {
             obsolete.push(g.generation_id)
         }
     }
     ArchiveGenerationCleanupPlan {
         root_name: cfg.root_entity.name.clone()
-        active_generation: active
+        active_generation: cp.generation_id
+        publication_fingerprint: cp.fingerprint
         obsolete_generations: move obsolete
     }
 }
@@ -1442,8 +1449,7 @@ pub fn revalidate_archive_generation_cleanup_plan(
         || ctrl.archive_uri != cfg.archive_base_uri || ctrl.contract_hash != compute_tier_contract_hash(cfg) {
         return false
     }
-    // Validate the exact list, including the remote policy of never
-    // selecting unregistered objects for deletion.
+    // Bind the reviewed list to the same publication and verified files.
     plan_archive_generation_cleanup(ctx, cfg)? == plan
 }
 
@@ -1510,6 +1516,11 @@ pub struct ArchiveGeneration {
 pub fn inspect_archive_generations(ctx: DbContext, cfg: TierRootConfig) -> Vec<ArchiveGeneration>
     needs { duckdb.sys.DuckDbApi, std.sys.Fs, std.Unsafe } fails { ProviderError } {
     let cp = capture_archive_recovery_checkpoint(ctx, cfg)?
+    inspect_generations_at(ctx, cfg, cp.generation_id)?
+}
+
+priv fn inspect_generations_at(ctx: DbContext, cfg: TierRootConfig, active: i64) -> Vec<ArchiveGeneration>
+    needs { duckdb.sys.DuckDbApi, std.sys.Fs, std.Unsafe } fails { ProviderError } {
     let registered = Map.new<i64, str>()
     if active_publication(ctx, cfg)?.is_some() {
         let rows = execute_prepared_rows(ctx.connection(),
@@ -1521,7 +1532,7 @@ pub fn inspect_archive_generations(ctx: DbContext, cfg: TierRootConfig) -> Vec<A
     }
     let result: Vec<ArchiveGeneration> = []
     for id in get_archive_generation_inventory(ctx, cfg)? {
-        let state: ArchiveGenerationState = if id == cp.generation_id {
+        let state: ArchiveGenerationState = if id == active {
             .Active
         } else if registered.get_cloned(id) is .Some(expected) {
             let actual = try archive_files(ctx, cfg, id)

@@ -136,3 +136,57 @@ test "simultaneous first DuckLake opens share a host" {
         }
     }
 }
+
+test "writable DuckLake secondary catalogs exclude independent hosts until last close" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("secondary_lake_")?
+        defer dir.close()?
+        let path = dir.join("secondary.ducklake")?
+        let primary = DuckLakeOptions.local("a", dir.join("primary.ducklake")?, .None)
+            .also_attach("b", path.clone(), .None, false)
+        let secondary = DuckLakeOptions.local("b", path.clone(), .None)
+        {
+            let ctx = open_ducklake(ProviderOptions.in_memory(), primary, ModelRegistry.new())?
+            defer ctx.close()
+            let _ = ctx.execute_sql("CREATE TABLE b.main.counter(n INTEGER)")?
+            let separate = try open_ducklake(ProviderOptions.in_memory(), secondary, ModelRegistry.new())
+            match move separate {
+                .Ok(other) => { other.close(); assert false },
+                .Err(e) => assert e.kind is .InvalidOption | .Driver,
+            }
+        }
+        let reopened = open_ducklake(ProviderOptions.in_memory(), secondary, ModelRegistry.new())?
+        defer reopened.close()
+        assert reopened.connection().query_scalar("SELECT count(*) FROM counter")? is .Int64(0)
+    }
+}
+
+test "remote positional replay handles Unicode dollar quotes without slicing code points" {
+    assert render_remote_raw(r#"SELECT $1, ?"#, [.Int32(1), .Int32(2)])? == "SELECT CAST('1' AS INTEGER), CAST('2' AS INTEGER)"
+    let sql = r#"SELECT $tag$東京🌍?$tag$, ?"#
+    assert render_remote_raw(sql, [.Int32(42)])? == r#"SELECT $tag$東京🌍?$tag$, CAST('42' AS INTEGER)"#
+}
+
+test "DuckLake initializer failures redact statement contents and release the host" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime } {
+        let dir = std.r#test.TempDir.with_prefix("lake_setup_")?
+        defer dir.close()?
+        let opts = DuckLakeOptions.local("lake", dir.join("local.ducklake")?, .None)
+        let sink = DiagnosticsSink.new()
+        defer sink.close()
+        provide { DbDiagnostics.Capture(sink) } {
+            let marker = "private-setup-literal"
+            let failed = try open_ducklake_with_initializer(ProviderOptions.in_memory(), opts, ModelRegistry.new(),
+                ["SELECT CAST(${quote_sql_str(marker)} AS INTEGER)"])
+            match move failed {
+                .Ok(ctx) => { ctx.close(); assert false },
+                .Err(e) => assert !e.message.contains(marker),
+            }
+            for event in sink.snapshot() {
+                if event.error_message is .Some(msg) { assert !msg.contains(marker) }
+            }
+            let next = open_ducklake(ProviderOptions.in_memory(), opts, ModelRegistry.new())?
+            next.close()
+        }
+    }
+}

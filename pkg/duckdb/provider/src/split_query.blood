@@ -52,12 +52,23 @@ pub fn DbContext.execute_split_query(ctx: DbContext, roots: QueryBuilder, key: s
         if keys.is_empty() { break }
         let plan = ctx.get_command_plan(child.query)?
         let values: Vec<str> = []
+        let reserved = Set.new<str>()
+        for arg in plan.parameters {
+            let token = if arg.name.starts_with("$") { arg.name[1..arg.name.len()].clone() } else { arg.name.clone() }
+            let _ = reserved.insert(std.text.ascii_lower_str(token))
+        }
+        let suffix = 0u64
         for i in 0..keys.len() {
-            let name = "__blood_page_${i}"
+            while reserved.contains("__blood_page_${suffix}") { suffix = suffix + 1 }
+            let name = "__blood_page_${suffix}"
+            suffix = suffix + 1
             values.push("(${i}::BIGINT, $$${name})")
             plan.parameters.push(CommandParameter { name, value: keys[i].clone() })
         }
-        let sql = "SELECT p.ord, c.* FROM (${plan.command_text}) c JOIN (VALUES ${std.text.join(values, ", ")}) p(ord,id) ON c.${quote_ident(child.foreign_key)}=p.id ORDER BY p.ord"
+        // Joins need not preserve the child ORDER BY. Capture its ordinal
+        // before joining and restore it within each collection.
+        let seq = "__blood_child_${std.sync.next_unique_id()}"
+        let sql = "SELECT p.ord, c.* FROM (SELECT row_number() OVER () AS ${seq}, src.* FROM (${plan.command_text}) src) c JOIN (VALUES ${std.text.join(values, ", ")}) p(ord,id) ON c.${quote_ident(child.foreign_key)}=p.id ORDER BY p.ord, c.${seq}"
         let rows = ctx.sql_query_dynamic_command(sql, plan.parameters.view_of())?
         defer rows.close()
         let current = rows.next_row()?
@@ -66,7 +77,7 @@ pub fn DbContext.execute_split_query(ctx: DbContext, roots: QueryBuilder, key: s
             loop {
                 let .Some(row) = current else { break }
                 if !(row[0] is .Int64(n) && n == i.to_i64()) { break }
-                group.push(row[1..row.len()].to_vec())
+                group.push(row[2..row.len()].to_vec())
                 current = rows.next_row()?
             }
             result[i].collections.push(move group)

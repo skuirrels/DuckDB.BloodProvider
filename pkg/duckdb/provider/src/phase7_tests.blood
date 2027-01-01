@@ -342,10 +342,10 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
         let s3_cfg = TierRootConfig.new(orders.clone(), "id", "order_date", "s3://bucket/prefix")
         assert (try purge_archive_older_than(ctx, s3_cfg, "2026-01-01")).is_err()
 
-        // 7. Generation inventory & cleanup plan revalidation (all 5 old generations are obsolete when active == 0)
+        // 7. Only previously published generations qualify. The aborted COPY at generation 2 stays protected.
         let cleanup_plan = plan_archive_generation_cleanup(ctx, cfg)?
         assert cleanup_plan.active_generation == 0
-        assert cleanup_plan.obsolete_generations.len() == 5
+        assert cleanup_plan.obsolete_generations.len() == 4 && !cleanup_plan.obsolete_generations.contains(2)
         assert revalidate_archive_generation_cleanup_plan(ctx, cfg, cleanup_plan)?
 
         // A retention publication of generation zero also supersedes old plans.

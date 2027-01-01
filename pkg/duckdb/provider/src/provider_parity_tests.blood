@@ -359,12 +359,16 @@ test "paged split collections share the root snapshot and joined updates bind so
         let q = QueryBuilder.from_table("parents").order_by(col("id"),false).offset(1).limit(2).as_split_query()
         let _ = ctx.execute_sql("BEGIN")?
         let rows = ctx.execute_split_query(q, "id", [
-            SplitCollection { query: QueryBuilder.from_table("items"), foreign_key: "parent_id" },
+            SplitCollection { query: QueryBuilder.from_table("items").order_by(col("n"), true), foreign_key: "parent_id" },
             SplitCollection { query: QueryBuilder.from_table("totals"), foreign_key: "parent_id" },
         ])?
         assert rows.len() == 2 && rows[0].root[1] is .Int32(17)
+        assert rows[0].collections[0][0][1] is .Int32(9) && rows[0].collections[0][1][1] is .Int32(8)
         assert rows[0].collections[0].len() == 2 && rows[0].collections[1].len() == 1
         assert rows[1].root[0] is .Int32(3) && rows[1].collections[0].is_empty()
+        let filtered = QueryBuilder.from_table("items").filter(col("n").eq(named_param("__blood_page_0", .Int32(9))))
+        let subset = ctx.execute_split_query(q, "id", [SplitCollection { query: move filtered, foreign_key: "parent_id" }])?
+        assert subset[0].collections[0].len() == 1 && subset[0].collections[0][0][1] is .Int32(9)
         assert ctx.in_transaction()?
         let _ = ctx.execute_sql("ROLLBACK")?
     }

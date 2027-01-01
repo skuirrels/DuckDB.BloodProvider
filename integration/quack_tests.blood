@@ -48,10 +48,20 @@ priv fn remote_roundtrip(port: u16) needs { duckdb.sys.DuckDbApi, std.Unsafe, Db
     let typed: Vec<Vec<duckdb.driver.DuckDbValue>> = [[.Int32(1), .Varchar("first")]]
     let strategy = fresh.bulk_insert_with_strategy("numbers", ["id", "label"], typed.view_of())?
     assert strategy is .TempTableAppender
+    // A temporary table shadows the persistent main table on the server.
+    let _ = fresh.query("CREATE TEMP TABLE numbers(id INTEGER, label VARCHAR)")?
+    fresh.bulk_insert("numbers", ["id", "label"], [[.Int32(42), .Varchar("temp")]])?
+    assert fresh.query("SELECT count(*) FROM temp.main.numbers WHERE id=42")?[0][0] is .Int64(1)
+    let _ = fresh.query("DROP TABLE temp.main.numbers")?
     let values = ctx.sql_query_dynamic_raw("SELECT label FROM numbers WHERE id=? AND '?'='?'", [.Int32(1)])?.collect_and_close()?
     assert values[0][0] is .Varchar("first")
     let keys = fresh.upsert("events", ["label"], [[.Varchar("O'Brien")], [.Varchar("new")]], ["label"], ["label","id"])?
     assert keys.len() == 2
+    let repeated_keys = fresh.upsert("numbers", ["id","label"],
+        [[.Int32(3), .Varchar("initial")], [.Int32(1), .Varchar("existing")], [.Int32(3), .Varchar("final")]],
+        ["id"], ["id","label"])?
+    assert repeated_keys.len() == 3 && repeated_keys[0][0] is .Int32(3) && repeated_keys[1][0] is .Int32(1)
+    assert repeated_keys[0][1] is .Varchar("final") && repeated_keys[2][1] is .Varchar("final")
     let tracker = ChangeTracker.new()
     let record = Map.new<str,duckdb.driver.DuckDbValue>()
     record.insert("label",.Varchar("tracked"))
@@ -63,15 +73,22 @@ priv fn remote_roundtrip(port: u16) needs { duckdb.sys.DuckDbApi, std.Unsafe, Db
     assert snapshot.active_sessions > 0 && !snapshot.active_servers.is_empty()
     let _ = ctx.execute_sql("BEGIN")?
     assert ctx.in_transaction()?
+    assert ctx.execute_update("numbers", [SetAssignment { column: "label", expr: lit_str("edited") }], .Some(col("id").eq(lit_i64(1))))? == 1
+    assert fresh.query("SELECT label FROM numbers WHERE id=1")?[0][0] is .Varchar("edited")
     let _ = ctx.execute_sql("INSERT INTO numbers VALUES (2, 'rollback')")?
     assert (try ctx.execute_sql("SELECT CAST('bad' AS INTEGER)")).is_err()
     assert (try ctx.execute_sql("COMMIT")).is_err()
     let _ = try ctx.execute_sql("ROLLBACK")
-    assert fresh.query("SELECT count(*) FROM numbers")?[0][0] is .Int64(1)
+    assert fresh.query("SELECT count(*) FROM numbers WHERE id=2")?[0][0] is .Int64(0)
     let _ = fresh.query("CREATE TABLE late(id BIGINT DEFAULT nextval('ids'), body VARCHAR)")?
     assert fresh.bulk_insert_with_strategy("late", ["body"], [[.Varchar("server-default")]])? is .MultiRowValuesFallback
     assert fresh.query("SELECT count(id) FROM late")?[0][0] is .Int64(1)
     let _ = fresh.query("BEGIN")?
+    let invalid: Vec<Vec<duckdb.driver.DuckDbValue>> = []
+    for i in 0..ctx.options().max_batch_size { invalid.push([.Varchar("partial-${i}")]) }
+    invalid.push([.Struct([])])
+    assert (try fresh.bulk_insert("events", ["label"], invalid.view_of())).is_err()
+    assert fresh.query("SELECT count(*) FROM events WHERE label LIKE 'partial-%'")?[0][0] is .Int64(0)
     let _ = fresh.query("INSERT INTO events(label) VALUES ('rolled back')")?
     assert (try fresh.query("INSERT INTO events(label) VALUES ('item-1')")).is_err()
     assert (try fresh.query("/* check aborted remote session */ COMMIT;")).is_err()

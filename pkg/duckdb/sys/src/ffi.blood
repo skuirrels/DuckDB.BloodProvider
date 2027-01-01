@@ -9,6 +9,7 @@ pub shareable extern service DuckDbApi {
     fn free(ptr: u64) -> () = "duckdb_free"
 
     fn lake_acquire(path: std.ffi.CStr, options: std.ffi.CStr) -> u64 = "blood_lake_acquire"
+    fn lake_reserve(host: u64, path: std.ffi.CStr) -> i32 = "blood_lake_reserve"
     fn lake_database(host: u64) -> u64 = "blood_lake_database"
     fn lake_discard(host: u64) -> () = "blood_lake_discard"
     fn lake_publish(host: u64, db: u64) -> () = "blood_lake_publish"

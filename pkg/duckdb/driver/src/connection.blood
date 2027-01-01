@@ -472,6 +472,14 @@ pub fn LocalLakeLease.acquire(path: str, signature: str) -> LocalLakeLease needs
     LocalLakeLease { host }
 }
 
+pub fn LocalLakeLease.reserve(lease: LocalLakeLease, path: str) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { DuckDbError } {
+    provide { std.mem.Arena } {
+        if duckdb.sys.DuckDbApi.lake_reserve(lease.host, to_cstr(path)?) == 0 {
+            fail DuckDbError.new(.Connection, "Local DuckLake attachment conflicts with another writable catalog")
+        }
+    }
+}
+
 pub fn LocalLakeLease.is_new(lease: LocalLakeLease) -> bool needs { duckdb.sys.DuckDbApi } {
     duckdb.sys.DuckDbApi.lake_database(lease.host) == 0
 }

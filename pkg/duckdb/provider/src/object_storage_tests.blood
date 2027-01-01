@@ -268,12 +268,7 @@ test "retention interrupted at every phase leaves a restartable, complete archiv
                 assert revalidate_archive_generation_cleanup_plan(ctx, cfg, abandoned)?
                 let inventory = inspect_archive_generations(ctx, cfg)?
                 assert inventory.len() == 2 && inventory[0].state is .Active && inventory[1].state is .Candidate
-                if is_remote_uri(cfg.archive_base_uri) {
-                    // Never infer that an unregistered remote object can be deleted.
-                    assert abandoned.obsolete_generations.is_empty()
-                } else {
-                    assert abandoned.obsolete_generations.len() == 1 && abandoned.obsolete_generations[0] == 2
-                }
+                assert abandoned.obsolete_generations.is_empty()
             } else if i < stages.len() {
                 let stage = "retention.${stages[i]}"
                 let failed = try { provide { FailAtStage(stage.clone()) } {
@@ -337,6 +332,9 @@ test "stale archive plan after later publish" {
         assert capture_archive_recovery_checkpoint(ctx, cfg)? == current
         let cleanup = plan_archive_generation_cleanup(ctx,cfg)?
         assert cleanup.obsolete_generations.contains(1)
+        let different = cleanup.clone()
+        different.publication_fingerprint = cp.fingerprint.clone()
+        assert !revalidate_archive_generation_cleanup_plan(ctx, cfg, different)?
         let changed = "${cfg.archive_base_uri}/orders/gen_1/root/unexpected.parquet"
         let _ = ctx.execute_sql("COPY (SELECT 1 AS id) TO ${quote_sql_str(changed)} (FORMAT PARQUET)")?
         assert !revalidate_archive_generation_cleanup_plan(ctx,cfg,cleanup)?
@@ -346,5 +344,6 @@ test "stale archive plan after later publish" {
         let _ = ctx.execute_sql("COPY (SELECT 1 AS id) TO ${quote_sql_str(extra)} (FORMAT PARQUET)")?
         assert (try apply_archive_recovery(ctx,cfg,valid)).is_err()
         assert (try capture_archive_recovery_checkpoint(ctx, cfg)).is_err()
+        assert (try ensure_tiered_stores_created(ctx, cfg)).is_err()
     }
 }

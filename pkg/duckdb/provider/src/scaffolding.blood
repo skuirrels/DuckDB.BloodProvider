@@ -644,6 +644,9 @@ priv fn safe_blood_ident(name: str) -> str {
 
 // STRUCT children may be null independently of their enclosing column.
 priv fn emit_complex_type(mut out: std.bytes.Bytes, name: str, store: str) fails { ProviderError } {
+    if store.len() <= 8 || !std.text.ascii_lower_str(store).starts_with("struct(") || !store.ends_with(")") {
+        fail ProviderError.new(.ModelValidation, "Expected named STRUCT fields for ${name}")
+    }
     let fields = split_sql_csv_top_level(store[7..(store.len()-1)])
     let members = std.bytes.Bytes.with_capacity(256)
     let encode = std.bytes.Bytes.with_capacity(256)

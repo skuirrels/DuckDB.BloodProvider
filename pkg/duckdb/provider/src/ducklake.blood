@@ -286,9 +286,20 @@ pub fn open_ducklake_with_initializer(
     let caps = EngineCapabilities.resolve(.DuckLake, EngineVersion.parse(duckdb.driver.library_version()))
     let sql = build_ducklake_attach_sql(lake_opts, caps)?
     let additional = build_secondary_attachments(lake_opts, caps)?
+    let paths: Vec<str> = []
     if lake_opts.attach_mode is .LocalMetadata { metadata_path, .. } && !lake_opts.read_only {
-        let path = if metadata_path.starts_with("ducklake:") { metadata_path[9..metadata_path.len()].clone() } else { metadata_path.clone() }
-        let key = sql.replace(quote_sql_str("ducklake:${path}"), "'ducklake:'")
+        paths.push(local_metadata_path(metadata_path))
+    }
+    for sec in lake_opts.secondary_attaches {
+        if sec.attach_mode is .LocalMetadata { metadata_path, .. } && !sec.read_only {
+            paths.push(local_metadata_path(metadata_path))
+        }
+    }
+    if !paths.is_empty() {
+        let path = paths[0]
+        let key = if !lake_opts.read_only && lake_opts.attach_mode is .LocalMetadata { .. } {
+            sql.replace(quote_sql_str("ducklake:${path}"), "'ducklake:'")
+        } else { sql.clone() }
         let identity = std.bytes.Bytes.with_capacity(256)
         identity.push_str("${key.len()}:${key}|${base_opts.threads}|${base_opts.memory_limit}|${base_opts.checkpoint_threshold}|${base_opts.file_search_path}")
         for stmt in additional { identity.push_str("${stmt.len()}:${stmt}") }
@@ -297,6 +308,9 @@ pub fn open_ducklake_with_initializer(
         let signature = std.enc.hex_32(std.hash.blake3(identity.view_of()))
         let guard = duckdb.driver.LocalLakeLease.acquire(path, signature) catch { e => fail ProviderError.from_driver(e) }
         defer guard.finish()
+        for i in 1..paths.len() {
+            guard.reserve(paths[i]) catch { e => fail ProviderError.from_driver(e) }
+        }
         let fresh = guard.is_new()
         let conn = guard.connect() catch { e => {
             if fresh { guard.discard_failed_attach() }
@@ -309,6 +323,10 @@ pub fn open_ducklake_with_initializer(
         return ctx
     }
     attach_lakes(move base_opts, lake_opts, move models, setup, sql, additional, .None, true)?
+}
+
+priv fn local_metadata_path(path: str) -> str {
+    if path.starts_with("ducklake:") { path[9..path.len()].clone() } else { path.clone() }
 }
 
 pub fn build_secondary_attachments(lake: DuckLakeOptions, caps: EngineCapabilities) -> Vec<str> fails { ProviderError } {
@@ -378,7 +396,13 @@ priv fn attach_lakes(
 
     let attach_res = try {
         if fresh {
-            for statement in setup { let _ = ctx.execute_sql(statement)? }
+            for i in 0..setup.len() {
+                let _ = ctx.execute_sql(setup[i]) catch { e => {
+                    // The engine can echo both a statement and bound values.
+                    // Keep the failure category, never the secret-bearing text.
+                    fail ProviderError { message: "DuckLake initializer statement ${i+1} failed", ..e }
+                } }
+            }
             let _ = ctx.execute_sql(primary_sql)?
             for sec_sql in additional { let _ = ctx.execute_sql(sec_sql)? }
         }

@@ -1,6 +1,6 @@
 Package {
     name: "duckdb.sys"
-    version: "2.1.0"
+    version: "2.2.0"
     ffi: Ffi {
         symbols: ["duckdb_*", "blood_lake_*", "dlopen", "dlsym", "dlclose", "@indirect"]
         links: [
