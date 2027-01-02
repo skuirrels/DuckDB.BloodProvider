@@ -545,3 +545,78 @@ test "remote inventory separates interrupted writes from unknown prefixes" {
         assert (try plan_archive_generation_cleanup(ctx,cfg)).is_err()
     }
 }
+
+layer ExtraCandidateObject(ctx: DbContext, path: str): TierFailureHook needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    fn checkpoint(stage: str) fails { ProviderError } {
+        if stage == "archive.before_control_publish" {
+            let _ = ctx.execute_sql("COPY (SELECT 9 AS id,DATE '2025-01-02' AS day,10 AS v) TO ${quote_sql_str(path)} (FORMAT PARQUET)")?
+        }
+    }
+}
+
+@tag("object-storage")
+test "an object added between verification and publication rolls back hot deletes" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("candidate_drift_")?
+        defer dir.close()?
+        let hot = dir.join("hot.db")?
+        for pass in 0..2 {
+            let ctx = DbContext.open(ProviderOptions.file(hot.clone(),false))?
+            defer ctx.close()
+            let base = storage_test_path(ctx,dir.join("cold")?,"publication_drift")?
+            let cfg = archive_events("id",base.clone())
+            ensure_tiered_stores_created(ctx,cfg)?
+            if pass == 0 {
+                let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-01',10)")?
+                let extra = "${base}/events/gen_1/root/unlisted.parquet"
+                let result = try { provide { ExtraCandidateObject(ctx,extra) } { archive_tier(ctx,cfg,"2025-02-01")? } }
+                assert result is .Err(e) && e.kind is .TierConflict
+            } else {
+                assert capture_archive_recovery_checkpoint(ctx,cfg)?.generation_id == 0
+                assert ctx.connection().query_scalar("SELECT id FROM events")? is .Int32(1)
+                let retry = archive_tier(ctx,cfg,"2025-02-01")?
+                assert retry.generation_id > 1
+                assert ctx.connection().query_scalar("SELECT count(*) FROM events_tiered")? is .Int64(1)
+            }
+        }
+    }
+}
+
+@tag("object-storage")
+test "shared membership ownership and bootstrap evidence survive reopening" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("shared_reopen_")?
+        defer dir.close()?
+        let hot = dir.join("hot.db")?
+        for pass in 0..3 {
+            let ctx = DbContext.open(ProviderOptions.file(hot.clone(),false))?
+            defer ctx.close()
+            let base = storage_test_path(ctx,dir.join("cold")?,"shared_reopen")?
+            let orders = history_config("orders",base.clone()).with_granularity(.Month)
+            let returns = history_config("returns",base.clone()).with_granularity(.Month)
+            orders.children[0].view_name = .Some("history")
+            returns.children[0].view_name = .Some("history")
+            if pass == 0 {
+                ensure_tiered_stores_created(ctx,orders)?
+                let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-01')")?
+                let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+                let _ = bootstrap_archive_tier(ctx,orders,"2025-01-01","2025-02-01")?
+                let _ = ctx.execute_sql("INSERT INTO orders VALUES (2,'2025-01-02')")?
+            } else if pass == 1 {
+                ensure_tiered_stores_created(ctx,returns)?
+                let _ = ctx.execute_sql("INSERT INTO returns VALUES (1,'2025-01-01')")?
+                let _ = ctx.execute_sql("INSERT INTO lines VALUES (20,1,'returns')")?
+                let _ = archive_tier(ctx,returns,"2025-02-01")?
+            } else {
+                ensure_tiered_stores_created(ctx,orders.clone().as_read_only_view())?
+                let alias = orders.clone()
+                alias.root_entity.name = "alias"
+                assert (try ensure_tiered_stores_created(ctx,alias)).is_err()
+                assert bootstrap_archive_tier(ctx,orders,"2025-01-01","2025-02-01")?.archived_root_rows == 0
+                assert ctx.connection().query_scalar("SELECT id FROM orders")? is .Int32(2)
+                assert plan_archive_retention(ctx,orders,"2025-01-15")?.rows_to_drop == 0
+                assert ctx.connection().query_scalar("SELECT sum(id)::BIGINT FROM history")? is .Int64(30)
+            }
+        }
+    }
+}

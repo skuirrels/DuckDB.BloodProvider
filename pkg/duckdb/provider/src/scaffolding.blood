@@ -79,12 +79,8 @@ pub fn DbContext.introspect_schema(
     result
 }
 
-priv fn introspect_single_table(
-    ctx: DbContext,
-    schema: str,
-    table: str,
-    keyless: bool,
-) -> ScaffoldedTable needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+priv fn generated_column_names(ctx: DbContext, schema: str, table: str, keyless: bool)
+    -> Set<str> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     // 1. Generated-column lookup via information_schema.columns (scoped to current_database)
     let gen_set = Set.new<str>()
     let gen_rows = execute_prepared_rows(
@@ -109,6 +105,16 @@ priv fn introspect_single_table(
         }
     }
 
+    gen_set
+}
+
+priv fn introspect_single_table(
+    ctx: DbContext,
+    schema: str,
+    table: str,
+    keyless: bool,
+) -> ScaffoldedTable needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let gen_set = generated_column_names(ctx,schema,table,keyless)?
     // 2. Constraints (PK, FK, UNIQUE) unless in DuckLake keyless mode
     let pk_set = Set.new<str>()
     let fk_col_set = Set.new<str>()

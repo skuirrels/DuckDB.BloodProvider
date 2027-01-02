@@ -148,7 +148,7 @@ priv fn bulk_insert_attempt(
     // Reserve sequence, SQL default and Hi-Lo keys on the working rows.
     reserve_bulk_keys(ctx, ent, schema, table, mut rows, hilo, caps)?
 
-    let wrap_tx = ctx.options().enable_retry_on_failure && !ctx.in_transaction()?
+    let wrap_tx = !ctx.in_transaction()?
     if wrap_tx {
         let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     }
@@ -856,6 +856,12 @@ priv fn bulk_insert_typed_attempt<T>(
     let dest_schema: Option<str> = if opts.enable_retry_on_failure { .Some("main") } else { schema.clone() }
     let dest = if opts.enable_retry_on_failure { stage.clone() } else { table.clone() }
 
+    // Native appenders can flush several chunks before close. Keep direct
+    // appends atomic even when the row writer itself fails. Retry mode
+    // targets a private stage and publishes with one atomic INSERT.
+    let owned = !opts.enable_retry_on_failure && !ctx.in_transaction()?
+    if owned { let _ = ctx.execute_sql("BEGIN TRANSACTION")? }
+    errdefer { if owned { rollback_best_effort(ctx) } }
     let count: u64 = 0
     {
         let app = ctx.connection().create_appender_ext(catalog, dest_schema, dest) catch { e => fail ProviderError.from_driver(e) }
@@ -884,6 +890,7 @@ priv fn bulk_insert_typed_attempt<T>(
             try ctx.execute_sql("INSERT INTO ${target} (${names}) SELECT ${names} FROM temp.main.${stage}")
         }?
     }
+    if owned { let _ = ctx.execute_sql("COMMIT")? }
     count
 }
 

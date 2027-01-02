@@ -5,6 +5,15 @@ namespace duckdb.provider
 priv fn validate_hot_table(ctx: DbContext, entity: EntityMeta)
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let table = entity_qualified_name(entity)?
+    if entity.source is .Physical { schema, table: physical } {
+        let (_, current) = active_catalog_and_schema(ctx.connection())?
+        let generated = generated_column_names(ctx,schema ?? current,physical,false)?
+        for col in entity.columns {
+            if generated.contains(col.name) != (col.value_gen is .Computed) {
+                fail ProviderError.new(.TierConflict,"Generated column mapping changed for ${table}.${col.name}")
+            }
+        }
+    }
     let live = execute_prepared_rows(ctx.connection(),"DESCRIBE SELECT * FROM ${table}",[])?
     let projection = std.text.join(["CAST(NULL AS ${c.store_type}) AS ${quote_ident(c.name)}" for c in entity.columns],", ")
     let expected = execute_prepared_rows(ctx.connection(),"DESCRIBE SELECT ${projection}",[])?
@@ -101,4 +110,31 @@ priv fn check_archive_bindings(ctx: DbContext, views: Map<str,str>, existing_own
             }
         }
     }
+}
+
+// Verify the engine's actual computed values before removing the cold copy.
+// The live expression can change without changing a column name or type.
+priv fn verify_generated_restore(ctx: DbContext, entity: EntityMeta, keys: Vec<str>, source: str)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    for col in entity.columns {
+        if col.value_gen is .Computed {
+            let cols = std.text.join([quote_ident(c.name) for c in entity.columns],", ")
+            let key = tier_key_sql(keys,"")
+            let live = "SELECT ${cols} FROM ${entity_qualified_name(entity)?} WHERE ${key} IN (SELECT ${key} FROM ${source})"
+            verify_replay(ctx,live,"SELECT ${cols} FROM ${source}")?
+            return
+        }
+    }
+}
+
+// A successful SELECT alone also accepts hot tables, temporary shadows
+// and unrelated views. Resolve the exact registered binding in this schema.
+priv fn require_tier_reader(ctx: DbContext, name: str, owner: str)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let key = std.text.ascii_lower_str(name)
+    let rows = execute_prepared_rows(ctx.connection(),
+        "SELECT 1 FROM __blood_tier_views b JOIN duckdb_views() v ON lower(v.view_name)=b.view_name WHERE v.database_name=current_database() AND v.schema_name=current_schema() AND b.view_name=? AND b.owner=? AND NOT EXISTS (SELECT 1 FROM duckdb_tables() WHERE temporary AND lower(table_name)=b.view_name) AND NOT EXISTS (SELECT 1 FROM duckdb_views() WHERE temporary AND lower(view_name)=b.view_name)",
+        [.Varchar(key.clone()),.Varchar(owner.clone())])?
+    if rows.len() != 1 { fail ProviderError.new(.TierConflict,"Missing registered archive view '${name}'") }
+    let _ = execute_prepared_rows(ctx.connection(),"SELECT * FROM ${quote_ident(name)} LIMIT 0",[])?
 }

@@ -116,9 +116,15 @@ priv fn file_catalogue(files: Vec<ArchiveFile>) -> str fails { ProviderError } {
 // A failed COPY can leave files, but cannot mark them as published.
 priv fn record_publication(ctx: DbContext, cfg: TierRootConfig, gen: i64)
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    record_verified_publication(ctx,cfg,gen,archive_files(ctx,cfg,gen)?)?
+}
+
+// Bind the ledger to the exact candidate verified by the writer. A new
+// listing after a publication hook could silently adopt a partial generation.
+priv fn record_verified_publication(ctx: DbContext, cfg: TierRootConfig, gen: i64, files: Vec<ArchiveFile>)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "Missing publication")
     if ctrl.generation_id != gen { fail ProviderError.new(.TierConflict, "Archive generation changed") }
-    let files = archive_files(ctx, cfg, gen)?
     let hash = archive_fingerprint(cfg, gen, ctrl.watermark_cutoff, files)
     let _ = ctx.execute_sql("CREATE TABLE IF NOT EXISTS __duckdb_tier_publications(root_name VARCHAR, archive_uri VARCHAR, generation_id BIGINT, fingerprint VARCHAR, catalogue VARCHAR, active BOOLEAN, PRIMARY KEY(root_name, archive_uri, generation_id))")?
     let _ = execute_prepared_non_query(ctx.connection(), "UPDATE __duckdb_tier_publications SET active=false WHERE root_name=? AND archive_uri=? AND active",
@@ -179,6 +185,7 @@ pub fn plan_archive_recovery(ctx: DbContext, cfg: TierRootConfig, checkpoint: Ar
         checkpoint.contract_hash != compute_tier_contract_hash(cfg) || gen < 0 {
         fail ProviderError.new(.TierConflict, "Recovery checkpoint target changed")
     }
+    if checkpoint.watermark_cutoff is .Some(bound) { let _ = aligned_boundary(ctx,cfg,bound,true)? }
     let current = load_tier_control(ctx, cfg.root_entity.name)?
     if current is .Some(c) && (c.generation_id != gen || c.watermark_cutoff != checkpoint.watermark_cutoff ||
         c.contract_hash != checkpoint.contract_hash || c.archive_uri != cfg.archive_base_uri) {
@@ -216,7 +223,7 @@ pub fn apply_archive_recovery(ctx: DbContext, cfg: TierRootConfig, plan: Archive
             "INSERT INTO ${quote_ident(TIER_CONTROL_TABLE)} (root_name,generation_id,watermark_cutoff,archive_uri,contract_hash,updated_at) VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)",
             [.Varchar(cfg.root_entity.name.clone()), .Int64(plan.checkpoint.generation_id), move wm, .Varchar(cfg.archive_base_uri.clone()), .Varchar(plan.checkpoint.contract_hash.clone())])?
     }
-    register_child_ownership(ctx,cfg)?
+    register_tier_ownership(ctx,cfg)?
     record_publication(ctx, cfg, plan.checkpoint.generation_id)?
     refresh_tiered_views(ctx, cfg, plan.checkpoint.generation_id)?
     if active_publication(ctx, cfg)? != .Some(plan.checkpoint.fingerprint.clone()) {

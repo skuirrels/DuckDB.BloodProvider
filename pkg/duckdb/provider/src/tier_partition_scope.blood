@@ -128,3 +128,22 @@ priv fn retention_filter(cfg: TierRootConfig, cutoff: str, scope: Option<Vec<Tie
     }
     "(${quote_ident(cfg.watermark_column)} < ${quote_sql_str(cutoff)} AND ${selected}) IS TRUE"
 }
+
+// Match DuckDB calendar arithmetic. Preserve non-temporal lifecycle
+// boundaries and validate exact lower bounds before a bootstrap.
+priv fn aligned_boundary(ctx: DbContext, cfg: TierRootConfig, value: str, exact: bool)
+    -> str needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    for column in cfg.root_entity.columns {
+        if column.name != cfg.watermark_column { continue }
+        let ty = inspect_store_type(column.store_type).store_type
+        if ty != "DATE" && !ty.starts_with("TIMESTAMP") { return value.clone() }
+        let unit = if cfg.granularity is .Month { "month" } else { "day" }
+        let input = if ty.starts_with("TIMESTAMPTZ") { "TIMESTAMPTZ" } else { "TIMESTAMP" }
+        let rows = execute_prepared_rows(ctx.connection(),
+            "SELECT boundary::DATE::VARCHAR, boundary=stamp FROM (SELECT stamp,date_trunc('${unit}',stamp) AS boundary FROM (SELECT ?::${input} AS stamp))",
+            [.Varchar(value.clone())])?
+        if rows[0][0] is .Varchar(bound) && (!exact || rows[0][1] is .Bool(true)) { return bound.clone() }
+        fail ProviderError.new(.InvalidOption,"Archive boundary must align to a ${unit}")
+    }
+    fail ProviderError.new(.ModelValidation,"Unknown archive lifecycle column")
+}
