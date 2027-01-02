@@ -112,7 +112,11 @@ jobs:
         run: blood test --show-output
 
       - name: Run full test suite under AddressSanitizer
-        run: blood test --asan --show-output
+        # This case reopens the database after each injected failure before
+        # testing reconciliation. Allow extra time only for it under ASan.
+        run: >-
+          blood test --asan --show-output --slowest 5
+          --timeout='duckdb.provider.archive failures restart cleanly and reconciliation preserves schema and shared children=120'
 
       - name: Check concurrent reservations, tracked writes and migrations against PostgreSQL and MinIO
         if: runner.os == 'Linux'
