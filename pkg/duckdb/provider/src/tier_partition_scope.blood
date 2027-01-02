@@ -16,14 +16,27 @@ impl std.Eq for TierPartitionValue {
 
 priv fn validate_partition_aliases(cfg: TierRootConfig) fails { ProviderError } {
     let aliases = Set.new<str>()
+    let sources = Set.new<str>()
+    let calendar = false
     for part in cfg.partitions {
+        if !sources.insert(std.text.ascii_lower_str(part.source_column)) {
+            fail ProviderError.new(.ModelValidation,"Repeated partition source '${part.source_column}'")
+        }
+        if !(part.transform is .Identity) { calendar = true }
         let alias = std.text.ascii_lower_str(part.alias)
-        if alias.trim().is_empty() || !aliases.insert(alias.clone()) {
+        if alias.starts_with("__blood_") || alias.contains("/") || alias.contains("=") || alias.contains("\\") || alias.trim().is_empty() || !aliases.insert(alias.clone()) {
             fail ProviderError.new(.ModelValidation,"Empty or repeated partition alias '${part.alias}'")
         }
         let found = false
         for column in cfg.root_entity.columns {
-            if column.name == part.source_column { found = true }
+            if column.name == part.source_column {
+                let ty = inspect_store_type(column.store_type).store_type
+                if !(part.transform is .Identity) && !(ty == "DATE" || ty == "TIMESTAMP" || ty == "TIMESTAMPTZ" ||
+                    ty == "TIMESTAMP_NS" || ty == "TIMESTAMP_MS" || ty == "TIMESTAMP_S" || ty == "TIMESTAMPTZ_NS") {
+                    fail ProviderError.new(.ModelValidation,"Calendar partition requires a date or timestamp")
+                }
+                found = true
+            }
             if std.text.ascii_lower_str(column.name) == alias &&
                 !(part.transform is .Identity && column.name == part.alias && part.alias == part.source_column) {
                 fail ProviderError.new(.ModelValidation,"Partition alias conflicts with '${column.name}'")
@@ -31,6 +44,25 @@ priv fn validate_partition_aliases(cfg: TierRootConfig) fails { ProviderError } 
         }
         if !found { fail ProviderError.new(.ModelValidation,"Unknown partition source '${part.source_column}'") }
     }
+    if calendar && !sources.contains(std.text.ascii_lower_str(cfg.watermark_column)) {
+        fail ProviderError.new(.ModelValidation,"Ordered calendar partitions require a lifecycle bucket")
+    }
+}
+
+// Identity-only shorthand gets a physical lifecycle bucket without adding
+// a column to the public view or changing the legacy model fingerprint.
+priv fn archive_layout(cfg: TierRootConfig) -> Vec<TierPartitionColumn> {
+    let parts = cfg.partitions.clone()
+    if parts.is_empty() { return parts }
+    for part in parts { if part.source_column == cfg.watermark_column { return parts } }
+    let alias = "__blood_lifecycle"
+    let mapped = Set.new<str>()
+    for column in cfg.root_entity.columns { let _ = mapped.insert(std.text.ascii_lower_str(column.name)) }
+    while mapped.contains(alias) { alias = "_${alias}" }
+    let source = cfg.watermark_column.clone()
+    if cfg.granularity is .Month { parts.push(TierPartitionColumn.by_month(source,alias)) }
+    else { parts.push(TierPartitionColumn.by_day(source,alias)) }
+    parts
 }
 
 priv fn partition_expression(part: TierPartitionColumn) -> str {

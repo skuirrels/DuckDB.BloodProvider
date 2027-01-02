@@ -1,0 +1,68 @@
+namespace duckdb.provider
+
+@derive(Copy, Eq, Show)
+pub enum ArchiveCapability { Untested, Supported, Failed }
+
+@derive(Copy, Eq, Show)
+pub struct ArchiveStorageReport {
+    pub listing: ArchiveCapability
+    pub reading: ArchiveCapability
+    pub writing: ArchiveCapability
+    pub deletion: ArchiveCapability
+}
+
+// Never infer permissions from a URI. Probe a unique local file only on
+// request. Remote stores have no portable DuckDB object deletion operation.
+pub fn inspect_archive_storage(ctx: DbContext, cfg: TierRootConfig, probe_local_write: bool)
+    -> ArchiveStorageReport needs { duckdb.sys.DuckDbApi, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    preflight_tiered_storage(ctx,[cfg.clone()])?
+    let base = trim_trailing_slash(cfg.archive_base_uri)
+    let glob = "${base}/${cfg.root_entity.name}/gen_*/**/*.parquet"
+    let report = ArchiveStorageReport { listing:.Untested,reading:.Untested,writing:.Untested,deletion:.Untested }
+    let listing = try execute_prepared_rows(ctx.connection(),"SELECT file FROM glob(?) LIMIT 1",[.Varchar(glob)])
+    if listing is .Ok(files) {
+        report.listing = .Supported
+        if !files.is_empty() && files[0][0] is .Varchar(path) {
+            let read = try execute_prepared_rows(ctx.connection(),"SELECT * FROM read_parquet(?,hive_partitioning=false) LIMIT 1",[.Varchar(path.clone())])
+            report.reading = if read.is_ok() { .Supported } else { .Failed }
+        }
+    } else { report.listing = .Failed }
+    if !probe_local_write || cfg.read_only_view_mode || is_remote_uri(base) { return report }
+    require_archive_writer(ctx,cfg)?
+    let rows = execute_prepared_rows(ctx.connection(),"SELECT uuid()::VARCHAR",[])?
+    let .Varchar(id) = rows[0][0] else { fail ProviderError.new(.Driver,"Missing archive probe id") }
+    let path = "${base}/.blood-probe-${id}.parquet"
+    report.writing = .Failed
+    if (try ensure_local_dir_if_path(base)).is_err() { return report }
+    let written = try ctx.execute_sql("COPY (SELECT 1 AS probe) TO ${quote_sql_str(path)} (FORMAT PARQUET)")
+    if std.sys.Fs.exists(path) ?? false {
+        if written.is_ok() { report.writing = .Supported }
+        report.deletion = if (try std.sys.Fs.remove(path)).is_ok() { .Supported } else { .Failed }
+    }
+    report
+}
+
+// Interrupted remote writes can outlive the transaction. Bind the marker
+// to the location, contract and generation, outside the data file glob.
+priv fn candidate_binding(cfg: TierRootConfig, gen: i64) -> str {
+    archive_path_hash("${compute_tier_contract_hash(cfg)}|${gen}|${cfg.archive_base_uri}")
+}
+
+priv fn mark_candidate(ctx: DbContext, cfg: TierRootConfig, gen: i64)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !is_remote_uri(cfg.archive_base_uri) { return }
+    let marker = "${generation_dir(cfg.archive_base_uri,cfg.root_entity.name,gen)}/_blood_candidate"
+    let _ = ctx.execute_sql("COPY (SELECT '${candidate_binding(cfg,gen)}' AS binding) TO ${quote_sql_str(marker)} (FORMAT PARQUET)")?
+}
+
+priv fn verified_candidate(ctx: DbContext, cfg: TierRootConfig, gen: i64) -> bool
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } {
+    if !is_remote_uri(cfg.archive_base_uri) { return true }
+    let marker = "${generation_dir(cfg.archive_base_uri,cfg.root_entity.name,gen)}/_blood_candidate"
+    let result = try execute_prepared_rows(ctx.connection(),
+        "SELECT binding FROM read_parquet(?,hive_partitioning=false) LIMIT 2",[.Varchar(marker)])
+    if result is .Ok(rows) && rows.len() == 1 && rows[0][0] is .Varchar(hash) {
+        return hash == candidate_binding(cfg,gen)
+    }
+    false
+}

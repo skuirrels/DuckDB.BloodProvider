@@ -160,11 +160,19 @@ test "legacy NULL match keys block destructive rewrites" {
             .with_index(IndexDef { name: "event_code", columns: ["code"], is_unique: true })
         let cfg = TierRootConfig.new(move root,"code","day",dir.join("archive")?)
         ensure_tiered_stores_created(ctx,cfg)?
-        // Simulate a pre-validation publication, independent of the new writer.
+        // Start with a real empty publication. Populate its catalogue from
+        // the pre-validation files below, bypassing today's graph checks.
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
         let root_dir = generation_root_parquet(cfg.archive_base_uri,"events",1)
         ensure_local_dir_if_path(root_dir)?
         let _ = ctx.execute_sql("COPY (SELECT * FROM (VALUES (1, DATE '2025-01-01',NULL),(2, DATE '2025-01-02',20),(3, DATE '2025-01-03',30)) AS t(id,day,code)) TO '${root_dir}/data.parquet' (FORMAT PARQUET)")?
         let _ = ctx.execute_sql("UPDATE __duckdb_tier_control SET generation_id=1,watermark_cutoff='2025-02-01'")?
+        let files = archive_files(ctx,cfg,1)?
+        let fingerprint = archive_fingerprint(cfg,1,.Some("2025-02-01"),files)
+        let _ = execute_prepared_non_query(ctx.connection(),
+            "UPDATE __duckdb_tier_publications SET generation_id=1,catalogue=?,fingerprint=? WHERE active",
+            [.Varchar(file_catalogue(files)?),.Varchar(fingerprint.clone())])?
+        assert capture_archive_recovery_checkpoint(ctx,cfg)?.fingerprint == fingerprint
         refresh_tiered_views(ctx,cfg,1)?
         let deletion = TierReconcileOptions.default().with_tombstones([.Int32(20)])
         assert (try reconcile_archive_tier(ctx,cfg,deletion)) is .Err(e) && e.kind is .TierConflict

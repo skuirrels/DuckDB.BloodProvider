@@ -445,6 +445,10 @@ pub fn set_ducklake_commit_message(
     message: str,
     extra_info: Option<str>,
 ) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !(ctx.capabilities().profile is .DuckLake) || !ctx.in_transaction()? {
+        fail ProviderError.new(.InvalidOption,"DuckLake commit messages require an active transaction")
+    }
+    require_writable_lake(ctx,catalog_name)?
     let sql = match extra_info {
         .Some(info) => {
             "CALL ducklake_set_commit_message(${quote_sql_str(catalog_name)}, ${quote_sql_str(author)}, ${quote_sql_str(message)}, extra_info => ${quote_sql_str(info)})"
@@ -534,6 +538,7 @@ pub fn DuckLakeMaintenance.expire_snapshots(
     older_than_iso: Option<str>,
     opts: DuckLakeMaintenanceOptions,
 ) -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    require_writable_lake(ctx,m.catalog_name)?
     execute_prepared_rows(ctx.connection(), m.expire_snapshots_sql(older_than_iso, opts), [])?
 }
 
@@ -542,7 +547,7 @@ pub fn DuckLakeMaintenance.cleanup_old_files_sql(
     opts: DuckLakeMaintenanceOptions,
 ) -> str {
     let dry = if opts.dry_run { ", dry_run => true" } else { "" }
-    "CALL ducklake_cleanup_old_files(${quote_sql_str(m.catalog_name)}, cleanup_all => true${dry})"
+    "CALL ducklake_cleanup_old_files(${quote_sql_str(m.catalog_name)}${dry})"
 }
 
 pub fn DuckLakeMaintenance.cleanup_old_files(
@@ -550,6 +555,7 @@ pub fn DuckLakeMaintenance.cleanup_old_files(
     ctx: DbContext,
     opts: DuckLakeMaintenanceOptions,
 ) -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    require_writable_lake(ctx,m.catalog_name)?
     execute_prepared_rows(ctx.connection(), m.cleanup_old_files_sql(opts), [])?
 }
 
@@ -558,7 +564,7 @@ pub fn DuckLakeMaintenance.delete_orphaned_files_sql(
     opts: DuckLakeMaintenanceOptions,
 ) -> str {
     let dry = if opts.dry_run { ", dry_run => true" } else { "" }
-    "CALL ducklake_delete_orphaned_files(${quote_sql_str(m.catalog_name)}, cleanup_all => true${dry})"
+    "CALL ducklake_delete_orphaned_files(${quote_sql_str(m.catalog_name)}${dry})"
 }
 
 pub fn DuckLakeMaintenance.delete_orphaned_files(
@@ -566,6 +572,7 @@ pub fn DuckLakeMaintenance.delete_orphaned_files(
     ctx: DbContext,
     opts: DuckLakeMaintenanceOptions,
 ) -> Vec<Vec<duckdb.driver.DuckDbValue>> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    require_writable_lake(ctx,m.catalog_name)?
     execute_prepared_rows(ctx.connection(), m.delete_orphaned_files_sql(opts), [])?
 }
 
@@ -573,6 +580,7 @@ pub fn DuckLakeMaintenance.flush_inlined_data(
     m: DuckLakeMaintenance,
     ctx: DbContext,
 ) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    require_writable_lake(ctx,m.catalog_name)?
     let _ = ctx.execute_sql("CALL ducklake_flush_inlined_data(${quote_sql_str(m.catalog_name)})")?
 }
 
@@ -580,6 +588,7 @@ pub fn DuckLakeMaintenance.merge_adjacent_files(
     m: DuckLakeMaintenance,
     ctx: DbContext,
 ) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    require_writable_lake(ctx,m.catalog_name)?
     let _ = ctx.execute_sql("CALL ducklake_merge_adjacent_files(${quote_sql_str(m.catalog_name)})")?
 }
 
@@ -587,6 +596,7 @@ pub fn DuckLakeMaintenance.rewrite_data_files(
     m: DuckLakeMaintenance,
     ctx: DbContext,
 ) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    require_writable_lake(ctx,m.catalog_name)?
     let _ = ctx.execute_sql("CALL ducklake_rewrite_data_files(${quote_sql_str(m.catalog_name)})")?
 }
 

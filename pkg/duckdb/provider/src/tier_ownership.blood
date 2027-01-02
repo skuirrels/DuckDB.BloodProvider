@@ -53,6 +53,7 @@ pub fn upgrade_archive_contract(ctx: DbContext, cfg: TierRootConfig)
     if !cfg.parents.is_empty() || tier_contract_hash(cfg,false) == compute_tier_contract_hash(cfg) {
         fail ProviderError.new(.InvalidOption,"Expected a legacy model with children or an explicit physical mapping")
     }
+    require_archive_writer(ctx,cfg)?
     let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     errdefer rollback_best_effort(ctx)
     let ctrl = load_tier_control(ctx,cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict,"Missing archive control")

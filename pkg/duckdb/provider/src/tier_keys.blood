@@ -126,8 +126,7 @@ priv fn check_tier_graph(ctx: DbContext, cfg: TierRootConfig, gen: i64, predicat
     let roots = if gen == 0 {
         "SELECT * FROM ${entity_qualified_name(cfg.root_entity)?} WHERE ${predicate}"
     } else {
-        let files = "${generation_root_parquet(cfg.archive_base_uri, cfg.root_entity.name, gen)}/**/*.parquet"
-        "SELECT * FROM read_parquet(${quote_sql_str(files)})"
+        "SELECT * FROM ${cold_root(ctx,cfg,gen)?}"
     }
     check_tier_keys(ctx, keys, roots)?
     if gen > 0 { check_archive_indexes(ctx,cfg.root_entity,keys,roots)? }
@@ -135,7 +134,7 @@ priv fn check_tier_graph(ctx: DbContext, cfg: TierRootConfig, gen: i64, predicat
     if !physical.is_empty() && physical != keys { check_tier_keys(ctx,physical,roots)? }
     for ch in cfg.children {
         let pk = link_keys(cfg, ch, true)
-        let parent_rows = tier_parent_rows(cfg,ch,gen,"(${roots})")?
+        let parent_rows = tier_parent_rows(ctx,cfg,ch,gen,"(${roots})")?
         if pk != parent_identity(cfg,ch) {
             if parent_index(cfg,ch) is .Some(p) {
                 validate_tier_identity(cfg.children[p].entity,pk,false)?
@@ -147,10 +146,9 @@ priv fn check_tier_graph(ctx: DbContext, cfg: TierRootConfig, gen: i64, predicat
         let ids = child_keys(cfg,ch)
         validate_tier_identity(ch.entity, ids, external)?
         let children = if gen == 0 {
-            "SELECT * FROM ${entity_qualified_name(ch.entity)?} WHERE ${tier_child_predicate(cfg,ch,predicate)?}"
+            "SELECT * FROM ${entity_qualified_name(ch.entity)?} WHERE ${tier_child_predicate(ctx,cfg,ch,predicate)?}"
         } else {
-            let files = "${generation_child_parquet(cfg.archive_base_uri,cfg.root_entity.name,gen,ch.entity.name)}/**/*.parquet"
-            "SELECT * FROM read_parquet(${quote_sql_str(files)})"
+            "SELECT * FROM ${cold_child(ctx,cfg,gen,ch)?}"
         }
         check_tier_keys(ctx, ids, children)?
         if gen > 0 {
@@ -172,9 +170,9 @@ priv fn check_tier_graph(ctx: DbContext, cfg: TierRootConfig, gen: i64, predicat
     }
 }
 
-priv fn tier_child_predicate(cfg: TierRootConfig, ch: TierChildConfig, predicate: str) -> str fails { ProviderError } {
+priv fn tier_child_predicate(ctx: DbContext, cfg: TierRootConfig, ch: TierChildConfig, predicate: str) -> str needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let roots = "(SELECT * FROM ${entity_qualified_name(cfg.root_entity)?} WHERE ${predicate})"
-    tier_membership(cfg,ch,tier_parent_rows(cfg,ch,0,roots)?)
+    tier_membership(cfg,ch,tier_parent_rows(ctx,cfg,ch,0,roots)?)
 }
 
 // Relate old and new parents by stable match key. Corrections may use

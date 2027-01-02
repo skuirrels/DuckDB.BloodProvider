@@ -50,14 +50,9 @@ priv fn parent_identity(cfg: TierRootConfig, ch: TierChildConfig) -> Vec<str> {
     tier_keys(cfg)
 }
 
-priv fn archived_node(cfg: TierRootConfig, ch: TierChildConfig, gen: i64) -> str {
-    let files = "${generation_child_parquet(cfg.archive_base_uri,cfg.root_entity.name,gen,ch.entity.name)}/**/*.parquet"
-    "read_parquet(${quote_sql_str(files)})"
-}
-
 // Walk back to the root, then restrict each intermediate table by its
 // immediate parent. Never compare a grandchild FK directly with a root ID.
-priv fn tier_parent_rows(cfg: TierRootConfig, ch: TierChildConfig, gen: i64, roots: str) -> str fails { ProviderError } {
+priv fn tier_parent_rows(ctx: DbContext, cfg: TierRootConfig, ch: TierChildConfig, gen: i64, roots: str) -> str needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let path: Vec<u64> = []
     let next = parent_index(cfg,ch)
     while next is .Some(i) {
@@ -68,7 +63,7 @@ priv fn tier_parent_rows(cfg: TierRootConfig, ch: TierChildConfig, gen: i64, roo
     let rows = roots.clone()
     for i in 0..path.len() {
         let node = cfg.children[path[path.len()-1-i]]
-        let source = if gen == 0 { entity_qualified_name(node.entity)? } else { archived_node(cfg,node,gen) }
+        let source = if gen == 0 { entity_qualified_name(node.entity)? } else { cold_child(ctx,cfg,gen,node)? }
         let pred = tier_membership(cfg,node,rows)
         rows = "(SELECT * FROM ${source} WHERE ${pred})"
     }
@@ -81,4 +76,46 @@ priv fn tier_membership(cfg: TierRootConfig, ch: TierChildConfig, parents: str) 
         .None => "",
     }
     "${tier_link(cfg,ch,false)} IN (SELECT ${tier_link(cfg,ch,true)} FROM ${parents})${scope}"
+}
+
+// Publish descendants in their root's directory hierarchy, walking the
+// already staged parents by actual FK. Keep the child's physical columns
+// separate from Hive keys, even if the child uses the same names.
+priv fn write_cold_child(ctx: DbContext, cfg: TierRootConfig, ch: TierChildConfig,
+    gen: i64, source: str, writer: str)
+    needs { duckdb.sys.DuckDbApi, std.sys.Fs, std.Unsafe } fails { ProviderError } {
+    let dir = generation_child_parquet(cfg.archive_base_uri,cfg.root_entity.name,gen,ch.entity.name)
+    ensure_local_dir_if_path(dir)?
+    if cfg.partitions.is_empty() || execute_prepared_rows(ctx.connection(),"SELECT 1 FROM (${source}) LIMIT 1",[])?.is_empty() {
+        // An empty node still needs a schema-bearing file for recovery.
+        let path = quote_sql_str("${dir}/data.parquet")
+        let _ = ctx.execute_sql("COPY (${source}) TO ${path} (FORMAT PARQUET, ${writer})")?
+        return
+    }
+    let from_sql = "(${source}) n0"
+    let node = ch.clone()
+    let level = 0u64
+    loop {
+        let next = parent_index(cfg,node)
+        let parent = if next is .Some(i) { cold_child(ctx,cfg,gen,cfg.children[i])? } else { cold_root(ctx,cfg,gen)? }
+        let fk = tier_key_sql(link_keys(cfg,node,false),"n${level}.")
+        level = level + 1
+        let pk = tier_key_sql(link_keys(cfg,node,true),"n${level}.")
+        from_sql = "${from_sql} JOIN ${parent} n${level} ON ${fk}=${pk}"
+        if next is .Some(i) { node = cfg.children[i].clone() } else { break }
+        if level >= cfg.children.len() { fail ProviderError.new(.ModelValidation,"Cyclic archive graph") }
+    }
+    let used = Set.new<str>()
+    for c in ch.entity.columns { let _ = used.insert(std.text.ascii_lower_str(c.name)) }
+    let names: Vec<str> = []
+    let projection: Vec<str> = []
+    for part in archive_layout(cfg) {
+        let alias = part.alias.clone()
+        while !used.insert(std.text.ascii_lower_str(alias)) { alias = "__root_${alias}" }
+        names.push(quote_ident(alias))
+        projection.push("n${level}.${quote_ident(part.alias)} AS ${quote_ident(alias)}")
+    }
+    let sql = "SELECT n0.*, ${std.text.join(projection,", ")} FROM ${from_sql}"
+    let _ = ctx.execute_sql("COPY (${sql}) TO ${quote_sql_str(dir)} (FORMAT PARQUET, ${writer}, PARTITION_BY (${std.text.join(names,", ")}))")?
+    verify_replay(ctx,source,"SELECT * FROM ${cold_child(ctx,cfg,gen,ch)?}")?
 }

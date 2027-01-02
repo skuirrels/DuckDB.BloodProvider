@@ -1,0 +1,95 @@
+namespace duckdb.provider
+
+// The publication catalogue stores byte-length-prefixed relative paths.
+// Opening the view must not discover files added after publication.
+priv fn published_files(ctx: DbContext, cfg: TierRootConfig, gen: i64, node: str)
+    -> str needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let base = generation_dir(cfg.archive_base_uri,cfg.root_entity.name,gen)
+    if active_publication(ctx,cfg)? is .Some(expected) {
+        let rows = execute_prepared_rows(ctx.connection(),
+            "SELECT catalogue FROM __duckdb_tier_publications WHERE root_name=? AND archive_uri=? AND generation_id=? AND active",
+            [.Varchar(cfg.root_entity.name.clone()),.Varchar(cfg.archive_base_uri.clone()),.Int64(gen)])?
+        if rows.len() == 1 && rows[0][0] is .Varchar(catalogue) {
+            // Verify the same evidence as a checkpoint without downloading
+            // the archive. The v2.4 fingerprint concatenates records without LF.
+            let ctrl = load_tier_control(ctx,cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict,"Missing tier control")
+            if ctrl.generation_id != gen || !catalogue.ends_with("\n") {
+                fail ProviderError.new(.TierConflict,"Unexpected archive publication")
+            }
+            let evidence = std.bytes.Bytes.with_capacity(catalogue.len())
+            evidence.push_str(publication_prefix(cfg,gen,ctrl.watermark_cutoff,ctrl.contract_hash))
+            let names: Vec<str> = []
+            for line in catalogue.split("\n") {
+                if line.is_empty() { continue }
+                let size = line.split(":")[0].clone()
+                let n = parse_u64_opt(size) ?? fail ProviderError.new(.TierConflict,"Invalid archive catalogue")
+                let start = size.len()+1
+                if start >= line.len() || n >= line.len()-start || line.byte(start+n) != "|".byte(0) {
+                    fail ProviderError.new(.TierConflict,"Invalid archive path length")
+                }
+                let suffix = line[start+n+1..line.len()].clone()
+                let metadata = suffix.split("|")
+                if metadata.len() != 3 || metadata[2].len() != 64 {
+                    fail ProviderError.new(.TierConflict,"Invalid archive file evidence")
+                }
+                evidence.push_str(line)
+                let path = line[start..start+n]
+                if path.starts_with("${node}/") {
+                    names.push(quote_sql_str("${base}/${path}"))
+                }
+            }
+            if std.enc.hex_32(std.hash.blake3(evidence.view_of())) != expected {
+                fail ProviderError.new(.TierConflict,"Archive catalogue fingerprint mismatch")
+            }
+            if names.is_empty() { fail ProviderError.new(.TierConflict,"Missing published archive files") }
+            return "[${std.text.join(names,", ")}]"
+        }
+    }
+    if load_tier_control(ctx,cfg.root_entity.name)? is .Some(ctrl) && ctrl.generation_id == gen {
+        fail ProviderError.new(.TierConflict,"Active archive catalogue unavailable")
+    }
+    // Globs are only valid for a staged, unpublished candidate.
+    quote_sql_str("${base}/${node}/**/*.parquet")
+}
+
+priv fn cold_root(ctx: DbContext, cfg: TierRootConfig, gen: i64)
+    -> str needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let paths = published_files(ctx,cfg,gen,"root")?
+    let scan = "read_parquet(${paths}, hive_partitioning=false)"
+    if cfg.partitions.is_empty() { return scan }
+    // Calendar-only layouts can still prune by Hive path. Identity
+    // partitions must use the payload because text "NULL" can otherwise
+    // be indistinguishable from a SQL NULL on older engines.
+    let calendar_only = true
+    for part in cfg.partitions {
+        if part.transform is .Identity | .Year { calendar_only = false }
+    }
+    if calendar_only { return "read_parquet(${paths}, hive_partitioning=true, hive_types_autocast=false)" }
+    // New generations retain all typed columns in Parquet. A v2.4
+    // generation may only store partition values in Hive directory names.
+    let schema = execute_prepared_rows(ctx.connection(),"DESCRIBE SELECT * FROM ${scan}",[])?
+    let stored = Set.new<str>()
+    for row in schema { if row[0] is .Varchar(name) { let _ = stored.insert(name.clone()) } }
+    let missing: Vec<str> = []
+    for part in cfg.partitions {
+        if stored.contains(part.alias) { continue }
+        let alias = quote_ident(part.alias)
+        let value = partition_expression(part)
+        if part.transform is .Identity && part.source_column == part.alias {
+            for col in cfg.root_entity.columns {
+                if col.name == part.source_column {
+                    value = "CAST(${alias} AS ${col.store_type})"
+                }
+            }
+        }
+        missing.push("${value} AS ${alias}")
+    }
+    if missing.is_empty() { return scan }
+    "(SELECT * REPLACE (${std.text.join(missing,", ")}) FROM read_parquet(${paths}, hive_partitioning=true, hive_types_autocast=false))"
+}
+
+priv fn cold_child(ctx: DbContext, cfg: TierRootConfig, gen: i64, ch: TierChildConfig)
+    -> str needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let paths = published_files(ctx,cfg,gen,"child_${ch.entity.name}")?
+    "read_parquet(${paths}, hive_partitioning=false)"
+}
