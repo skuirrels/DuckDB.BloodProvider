@@ -1,0 +1,130 @@
+namespace duckdb.provider
+
+priv fn require_writable_lake(ctx: DbContext, catalog: str)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !(ctx.capabilities().profile is .DuckLake) {
+        fail ProviderError.new(.UnsupportedOperation,"Expected a DuckLake context")
+    }
+    let rows = execute_prepared_rows(ctx.connection(),
+        "SELECT readonly FROM duckdb_databases() WHERE lower(database_name)=lower(?) AND type='ducklake'",
+        [.Varchar(catalog.clone())])?
+    if rows.len() != 1 || !(rows[0][0] is .Bool(false)) {
+        fail ProviderError.new(.InvalidOption,"DuckLake maintenance requires a writable catalogue")
+    }
+}
+
+pub fn DuckLakeMaintenance.cleanup_old_files_before(m: DuckLakeMaintenance, ctx: DbContext, cutoff: str, opts: DuckLakeMaintenanceOptions)
+    -> Vec<str> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    lake_cleanup(ctx,m.catalog_name,"ducklake_cleanup_old_files",cutoff,opts)?
+}
+
+pub fn DuckLakeMaintenance.delete_orphaned_files_before(m: DuckLakeMaintenance, ctx: DbContext, cutoff: str, opts: DuckLakeMaintenanceOptions)
+    -> Vec<str> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    lake_cleanup(ctx,m.catalog_name,"ducklake_delete_orphaned_files",cutoff,opts)?
+}
+
+priv fn lake_cleanup(ctx: DbContext, catalog: str, operation: str, cutoff: str, opts: DuckLakeMaintenanceOptions)
+    -> Vec<str> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    require_writable_lake(ctx,catalog)?
+    if cutoff.trim().is_empty() { fail ProviderError.new(.InvalidOption,"Expected an age cutoff") }
+    let rows = execute_prepared_rows(ctx.connection(),
+        "SELECT path FROM ${operation}(${quote_sql_str(catalog)}, older_than => TIMESTAMPTZ ${quote_sql_str(cutoff)}, dry_run => ${opts.dry_run})",[])?
+    let paths: Vec<str> = []
+    for row in rows {
+        let .Varchar(path) = row[0] else { fail ProviderError.new(.Driver,"Expected a DuckLake file path") }
+        paths.push(path.clone())
+    }
+    paths
+}
+
+@derive(Eq, Show)
+pub struct DuckLakeTable {
+    pub schema: str
+    pub table: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct DuckLakeMergeOptions {
+    pub min_file_size: Option<u64>
+    pub max_file_size: Option<u64>
+    pub max_compacted_files: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct DuckLakeFlushResult {
+    pub schema: str
+    pub table: str
+    pub rows_flushed: i64
+}
+
+@derive(Eq, Show)
+pub struct DuckLakeRewriteResult {
+    pub schema: str
+    pub table: str
+    pub files_processed: i64
+    pub files_created: i64
+}
+
+priv fn maintenance_args(m: DuckLakeMaintenance, target: DuckLakeTable, flush: bool) -> str fails { ProviderError } {
+    if target.schema.trim().is_empty() || target.table.trim().is_empty() {
+        fail ProviderError.new(.InvalidOption,"Expected a schema and table")
+    }
+    let catalog = quote_sql_str(m.catalog_name)
+    let schema = quote_sql_str(target.schema)
+    let table = quote_sql_str(target.table)
+    if flush { return "${catalog}, schema_name => ${schema}, table_name => ${table}" }
+    "${catalog}, ${table}, schema => ${schema}"
+}
+
+pub fn DuckLakeMaintenance.flush_table(m: DuckLakeMaintenance, ctx: DbContext, target: DuckLakeTable)
+    -> Vec<DuckLakeFlushResult> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    require_writable_lake(ctx,m.catalog_name)?
+    let args = maintenance_args(m,target,true)?
+    let rows = execute_prepared_rows(ctx.connection(),
+        "SELECT schema_name,table_name,rows_flushed::BIGINT FROM ducklake_flush_inlined_data(${args})",[])?
+    let result: Vec<DuckLakeFlushResult> = []
+    for row in rows {
+        if row[0] is .Varchar(schema) && row[1] is .Varchar(table) && row[2] is .Int64(n) {
+            result.push(DuckLakeFlushResult {schema:schema.clone(),table:table.clone(),rows_flushed:n})
+        } else { fail ProviderError.new(.Driver,"Unexpected DuckLake flush result") }
+    }
+    result
+}
+
+pub fn DuckLakeMaintenance.merge_table(m: DuckLakeMaintenance, ctx: DbContext, target: DuckLakeTable, opts: DuckLakeMergeOptions)
+    -> Vec<DuckLakeRewriteResult> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let args = maintenance_args(m,target,false)?
+    if opts.min_file_size is .Some(lo) && opts.max_file_size is .Some(hi) && lo > hi {
+        fail ProviderError.new(.InvalidOption,"Inverted file size limits")
+    }
+    if opts.min_file_size is .Some(lo) { args = "${args}, min_file_size => ${lo}" }
+    if opts.max_file_size is .Some(hi) { args = "${args}, max_file_size => ${hi}" }
+    if opts.max_compacted_files is .Some(n) {
+        if n == 0 { fail ProviderError.new(.InvalidOption,"Expected a positive file count") }
+        args = "${args}, max_compacted_files => ${n}"
+    }
+    rewrite_result(ctx,m,"ducklake_merge_adjacent_files",args)?
+}
+
+pub fn DuckLakeMaintenance.rewrite_table(m: DuckLakeMaintenance, ctx: DbContext, target: DuckLakeTable, delete_threshold: f64)
+    -> Vec<DuckLakeRewriteResult> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if !(delete_threshold >= 0.0 && delete_threshold <= 1.0) {
+        fail ProviderError.new(.InvalidOption,"Delete threshold must be between zero and one")
+    }
+    let args = maintenance_args(m,target,false)?
+    rewrite_result(ctx,m,"ducklake_rewrite_data_files","${args}, delete_threshold => ${delete_threshold}")?
+}
+
+priv fn rewrite_result(ctx: DbContext, m: DuckLakeMaintenance, operation: str, args: str)
+    -> Vec<DuckLakeRewriteResult> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    require_writable_lake(ctx,m.catalog_name)?
+    let rows = execute_prepared_rows(ctx.connection(),
+        "SELECT schema_name,table_name,files_processed::BIGINT,files_created::BIGINT FROM ${operation}(${args})",[])?
+    let result: Vec<DuckLakeRewriteResult> = []
+    for row in rows {
+        if row[0] is .Varchar(schema) && row[1] is .Varchar(table) && row[2] is .Int64(n) && row[3] is .Int64(k) {
+            result.push(DuckLakeRewriteResult {schema:schema.clone(),table:table.clone(),files_processed:n,files_created:k})
+        } else { fail ProviderError.new(.Driver,"Unexpected DuckLake rewrite result") }
+    }
+    result
+}

@@ -475,3 +475,73 @@ test "nested archive follows each parent during correction, replay, retention an
         assert capture_archive_recovery_checkpoint(ctx,cfg)?.generation_id == 0
     }
 }
+
+@tag("object-storage")
+test "storage diagnostics and published file lists survive a restart" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("catalogue_guard_")?
+        defer dir.close()?
+        let hot = dir.join("hot.duckdb")?
+        for pass in 0..2 {
+            let ctx = DbContext.open(ProviderOptions.file(hot.clone(),false))?
+            defer ctx.close()
+            let base = storage_test_path(ctx,dir.join("cold")?,"catalogue_guard")?
+            let cfg = history_config("orders",base)
+            if pass == 0 {
+                ensure_tiered_stores_created(ctx,cfg)?
+                let empty = inspect_archive_storage(ctx,cfg,true)?
+                assert empty.listing is .Supported && empty.reading is .Untested
+                if is_remote_uri(base) {
+                    assert empty.writing is .Untested && empty.deletion is .Untested
+                } else {
+                    assert empty.writing is .Supported && empty.deletion is .Supported
+                }
+                let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-01')")?
+                let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+                let _ = archive_tier(ctx,cfg,"2025-02-01")?
+                let root = "${base}/orders/gen_1/root/ym=2025-01/unlisted.parquet"
+                let child = "${base}/orders/gen_1/child_lines/ym=2025-01/unlisted.parquet"
+                let _ = ctx.execute_sql("COPY (SELECT 2 AS id,DATE '2025-01-02' AS day,'2025-01' AS ym) TO ${quote_sql_str(root)} (FORMAT PARQUET)")?
+                let _ = ctx.execute_sql("COPY (SELECT 20 AS id,1 AS parent_id,'orders' AS kind) TO ${quote_sql_str(child)} (FORMAT PARQUET)")?
+            } else {
+                assert inspect_archive_storage(ctx,cfg,false)?.reading is .Supported
+                assert ctx.connection().query_scalar("SELECT count(*) FROM orders_tiered")? is .Int64(1)
+                assert ctx.connection().query_scalar("SELECT count(*) FROM orders_lines")? is .Int64(1)
+                assert (try capture_archive_recovery_checkpoint(ctx,cfg)).is_err()
+                assert (try restore_archive_tier(ctx,cfg,[.Int32(1)])).is_err()
+                let _ = ctx.execute_sql("DELETE FROM __duckdb_tier_control")?
+                assert inspect_archive_generations(ctx,cfg)?[0].state is .Unknown
+                assert (try plan_archive_generation_cleanup(ctx,cfg)).is_err()
+            }
+        }
+    }
+}
+
+@tag("object-storage")
+test "remote inventory separates interrupted writes from unknown prefixes" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("candidate_probe_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = storage_test_path(ctx,dir.join("cold")?,"markers")?
+        let cfg = archive_events("id",base.clone())
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-01',10)")?
+        let failed = try { provide { FailAtStage("archive.before_hot_delete") } {
+            archive_tier(ctx,cfg,"2025-02-01")?
+        } }
+        assert failed.is_err()
+        assert inspect_archive_generations(ctx,cfg)?[0].state is .Candidate
+        if is_remote_uri(base) {
+            let extra = "${base}/events/gen_2/root/unknown.parquet"
+            let _ = ctx.execute_sql("COPY events TO ${quote_sql_str(extra)} (FORMAT PARQUET)")?
+            let observed = inspect_archive_generations(ctx,cfg)?
+            assert observed.len() == 2 && observed[1].state is .Unknown
+            assert plan_archive_generation_cleanup(ctx,cfg)?.obsolete_generations.is_empty()
+        }
+        let _ = ctx.execute_sql("DELETE FROM __duckdb_tier_control")?
+        assert inspect_archive_generations(ctx,cfg)?[0].state is .Unknown
+        assert (try plan_archive_generation_cleanup(ctx,cfg)).is_err()
+    }
+}

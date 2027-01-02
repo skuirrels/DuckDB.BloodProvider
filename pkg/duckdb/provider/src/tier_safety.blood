@@ -1,0 +1,68 @@
+namespace duckdb.provider
+
+// Check actual projected columns on the same connection and snapshot used
+// by COPY and DELETE. A model fingerprint alone cannot detect live DDL.
+priv fn validate_hot_table(ctx: DbContext, entity: EntityMeta)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let table = entity_qualified_name(entity)?
+    let live = execute_prepared_rows(ctx.connection(),"DESCRIBE SELECT * FROM ${table}",[])?
+    let projection = std.text.join(["CAST(NULL AS ${c.store_type}) AS ${quote_ident(c.name)}" for c in entity.columns],", ")
+    let expected = execute_prepared_rows(ctx.connection(),"DESCRIBE SELECT ${projection}",[])?
+    let types = Map.new<str,str>()
+    for row in expected {
+        if row[0] is .Varchar(name) && row[1] is .Varchar(ty) { types.insert(name.clone(),ty.clone()) }
+    }
+    for row in live {
+        if row[0] is .Varchar(name) && row[1] is .Varchar(ty) {
+            if types.get_view(name) is .Some(mapped) && mapped == ty { continue }
+            fail ProviderError.new(.TierConflict,"Unmapped or changed column '${name}' in ${table}")
+        }
+        fail ProviderError.new(.TierConflict,"Cannot verify columns of ${table}")
+    }
+    if live.len() != entity.columns.len() {
+        fail ProviderError.new(.TierConflict,"Missing mapped columns in ${table}")
+    }
+}
+
+priv fn validate_hot_graph(ctx: DbContext, cfg: TierRootConfig)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    validate_hot_table(ctx,cfg.root_entity)?
+    for child in cfg.children { validate_hot_table(ctx,child.entity)? }
+}
+
+priv fn require_archive_writer(ctx: DbContext, cfg: TierRootConfig)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if cfg.read_only_view_mode { fail ProviderError.new(.InvalidOption,"Read-only tier registration cannot publish changes") }
+    if ctx.in_transaction()? { fail ProviderError.new(.InvalidOption,"Archive maintenance requires its own transaction") }
+}
+
+priv fn tier_child_view(ch: TierChildConfig) -> str {
+    ch.view_name.clone() ?? "${ch.entity.name}_tiered"
+}
+
+priv fn tier_view_owner(cfg: TierRootConfig, ch: TierChildConfig) -> str {
+    if ch.shared_root_scope_column.is_some() { return "shared:${ch.entity.name}" }
+    "child:${cfg.root_entity.name.len()}:${cfg.root_entity.name}:${ch.entity.name}"
+}
+
+priv fn check_view_name(mut names: Map<str,str>, name: str, owner: str) fails { ProviderError } {
+    let key = std.text.ascii_lower_str(name)
+    if key.trim().is_empty() || key.starts_with("__blood_tier_") ||
+        (names.get_view(key) is .Some(other) && other != owner) {
+        fail ProviderError.new(.ModelValidation,"Conflicting archive view name '${name}'")
+    }
+    names.insert(key,owner.clone())
+}
+
+// Persist across separate connections and independent root registrations.
+priv fn bind_archive_view(ctx: DbContext, name: str, owner: str)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let key = std.text.ascii_lower_str(name)
+    let _ = execute_prepared_non_query(ctx.connection(),
+        "INSERT INTO __blood_tier_views VALUES (?,?) ON CONFLICT DO NOTHING",
+        [.Varchar(key.clone()),.Varchar(owner.clone())])?
+    let found = execute_prepared_rows(ctx.connection(),
+        "SELECT 1 FROM __blood_tier_views WHERE view_name=? AND owner=?",
+        [.Varchar(key.clone()),.Varchar(owner.clone())])?
+    if found.is_empty() { fail ProviderError.new(.TierConflict,"Archive view '${name}' already belongs to another binding") }
+}

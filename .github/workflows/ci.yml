@@ -103,6 +103,7 @@ jobs:
           blood test --list --tag write-integrity
           blood test --list --tag storage-parity
           blood test --list --tag release-regressions
+          blood test --list --tag archive-guards
           blood test --list --tag object-storage
           cc -Wall -Wextra -Werror -pthread -fsyntax-only pkg/duckdb/sys/lake_hosts.c
 
@@ -119,7 +120,7 @@ jobs:
           scripts/test-minio.sh distributed
           scripts/test-minio.sh distributed --asan
 
-      - name: Test partition restore, retention, shared history and DuckLake against MinIO
+      - name: Test archive catalogues, candidate markers, partitioned graphs and DuckLake against MinIO
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: |

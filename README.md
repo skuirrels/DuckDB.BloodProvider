@@ -250,6 +250,10 @@ maint.flush_inlined_data(ctx)?
 maint.merge_adjacent_files(ctx)?
 ```
 
+For one table, pass a `DuckLakeTable { schema, table }` to `flush_table`, `merge_table` or `rewrite_table`. Flush results include the row count. Merge and rewrite return the files processed and created for each table. `DuckLakeMergeOptions` accepts optional `min_file_size` and `max_file_size` in bytes and a positive `max_compacted_files`. The rewrite deletion threshold ranges from 0 to 1. Set commit messages inside the transaction that publishes the snapshot.
+
+For cleanup, call `cleanup_old_files_before(ctx, cutoff, opts)` or `delete_orphaned_files_before(ctx, cutoff, opts)` on the maintenance object. Supply a timestamp with a time zone and use `DuckLakeMaintenanceOptions.safe_default()` to review the paths before opting into `execute()`. The older methods without a cutoff now respect DuckLake's configured retention policy. They no longer request cleanup of all files.
+
 ### Encryption at Rest (AES-256-GCM + `KeyVault` Effect)
 
 ```blood
@@ -474,6 +478,14 @@ Prefer `bulk_insert_typed` / `upsert_typed` over the `Map`-based overloads for h
 - Keep a trusted copy of `capture_archive_recovery_checkpoint` after each publication. To restore lost control metadata, call `plan_archive_recovery` and then `apply_archive_recovery`. Application rechecks the current publication, contract, location, cutoff and complete file catalogue inside a transaction. Verification reads Parquet contents to check SHA-256 and metadata for row counts. Budget for the extra object-store reads.
 - When upgrading from v2.2.0, capture new checkpoints. Their location and file identities are now `location_hash` and `ArchiveFileEvidence.path_hash`. Original paths remain in the local control catalogue. Archive failure events report the error category. Treat the original error returned to the caller as sensitive. If a legacy generation fails key validation, preserve the original files and review them before attempting a repair.
 - Use `inspect_archive_generations` to identify active, superseded, changed and unpublished generations. Cleanup excludes unregistered and changed files on local disk and remote stores. An unpublished generation may still have an active writer. `compact_archive` accepts an `ArchiveWriter` with compression and row-group settings. Use `plan_archive_column` and `apply_archive_column` to review a nullable root-column addition before rewriting the generation.
+
+### Archive changes since v2.4.0
+
+- Reopen each writer with `ensure_tiered_stores_created` to bind its views to the published file list. Rebuild shared views after all participants have reopened. A missing active catalogue requires recovery from a trusted checkpoint. Adding files to a generation does not publish them. Unlisted or changed files still block maintenance.
+- Map every physical column on roots and descendants. Publication checks column names and types against the live tables before deleting hot rows. Run archive operations outside caller transactions. `as_read_only_view()` requires an existing owner registration and disallows maintenance. Give each root and unrelated child a distinct view name.
+- Newly written Parquet files preserve typed partition values. Identity partitions read from the payload, which distinguishes the string `"NULL"` from SQL NULL. The provider cannot reconstruct values already lost in older archives. Review the original source before rewriting ambiguous legacy partitions.
+- Declare each source property once. Calendar transforms need a date or timestamp, and a calendar layout must include the lifecycle column. Identity-only layouts that omit the lifecycle column get a physical lifecycle bucket based on the configured granularity. Nonempty descendant files inherit the root layout. If a partition name collides with a child property, the directory key gains a `__root_` prefix. Existing flat child files remain readable. The next publication, including explicit compaction, writes the new layout.
+- `inspect_archive_storage(ctx, cfg, false)` checks listing and attempts a bounded read when files exist. Pass `true` to probe local write and deletion using a disposable Parquet file. Remote write and deletion stay `Untested` because DuckDB has no portable remote delete operation. Interrupted remote publications carry a generation marker. Missing or invalid evidence produces `Unknown`. Neither unknown nor unpublished generations qualify for cleanup.
 
 ### Provider APIs
 

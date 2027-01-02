@@ -26,8 +26,7 @@ priv fn recover_identical_replay(ctx: DbContext, cfg: TierRootConfig, ctrl: Tier
     claim_generation(ctx,cfg,ctrl)?
     let gen = ctrl.generation_id
     let table = entity_qualified_name(cfg.root_entity)?
-    let files = "${generation_root_parquet(cfg.archive_base_uri,cfg.root_entity.name,gen)}/**/*.parquet"
-    let cold = "read_parquet(${quote_sql_str(files)})"
+    let cold = cold_root(ctx,cfg,gen)?
     let keys = tier_keys(cfg)
     let key = tier_key_sql(keys,"")
     let filter = "${key} IN (SELECT ${key} FROM ${cold})"
@@ -39,16 +38,15 @@ priv fn recover_identical_replay(ctx: DbContext, cfg: TierRootConfig, ctrl: Tier
     let deletes: Vec<str> = []
     for ch in cfg.children {
         let child = entity_qualified_name(ch.entity)?
-        let history = "${generation_child_parquet(cfg.archive_base_uri,cfg.root_entity.name,gen,ch.entity.name)}/**/*.parquet"
         let fk = link_keys(cfg,ch,false)
         let on = "${tier_key_sql(fk,"d.")}=${tier_key_sql(link_keys(cfg,ch,true),"p.")}"
-        let live_parents = tier_parent_rows(cfg,ch,0,live_roots)?
-        let cold_parents = tier_parent_rows(cfg,ch,gen,cold_roots)?
+        let live_parents = tier_parent_rows(ctx,cfg,ch,0,live_roots)?
+        let cold_parents = tier_parent_rows(ctx,cfg,ch,gen,cold_roots)?
         let cols = "${tier_key_sql(parent_identity(cfg,ch),"p.")}, ${replay_columns(ch.entity,child_keys(cfg,ch),fk,"d.")}"
-        let pred = tier_child_predicate(cfg,ch,filter)?
+        let pred = tier_child_predicate(ctx,cfg,ch,filter)?
         verify_replay(ctx,
             "SELECT ${cols} FROM ${live_parents} p JOIN (SELECT * FROM ${child} WHERE ${pred}) d ON ${on}",
-            "SELECT ${cols} FROM ${cold_parents} p JOIN read_parquet(${quote_sql_str(history)}) d ON ${on}")?
+            "SELECT ${cols} FROM ${cold_parents} p JOIN ${cold_child(ctx,cfg,gen,ch)?} d ON ${on}")?
         deletes.push("DELETE FROM ${child} WHERE ${pred}")
     }
     refresh_tiered_views(ctx,cfg,gen)?

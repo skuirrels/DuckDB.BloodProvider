@@ -114,7 +114,6 @@ priv fn record_publication(ctx: DbContext, cfg: TierRootConfig, gen: i64)
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "Missing publication")
     if ctrl.generation_id != gen { fail ProviderError.new(.TierConflict, "Archive generation changed") }
-    if gen > 0 { check_tier_graph(ctx,cfg,gen,"TRUE")? }
     let files = archive_files(ctx, cfg, gen)?
     let hash = archive_fingerprint(cfg, gen, ctrl.watermark_cutoff, files)
     let _ = ctx.execute_sql("CREATE TABLE IF NOT EXISTS __duckdb_tier_publications(root_name VARCHAR, archive_uri VARCHAR, generation_id BIGINT, fingerprint VARCHAR, catalogue VARCHAR, active BOOLEAN, PRIMARY KEY(root_name, archive_uri, generation_id))")?
@@ -122,6 +121,8 @@ priv fn record_publication(ctx: DbContext, cfg: TierRootConfig, gen: i64)
         [.Varchar(ctrl.root_name.clone()), .Varchar(ctrl.archive_uri.clone())])?
     let _ = execute_prepared_non_query(ctx.connection(), "INSERT OR REPLACE INTO __duckdb_tier_publications VALUES (?,?,?,?,?,true)",
         [.Varchar(ctrl.root_name.clone()), .Varchar(ctrl.archive_uri.clone()), .Int64(gen), .Varchar(move hash), .Varchar(file_catalogue(files)?)])?
+    // Validate exactly the files bound to the pending publication.
+    if gen > 0 { check_tier_graph(ctx,cfg,gen,"TRUE")? }
 }
 
 priv fn active_publication(ctx: DbContext, cfg: TierRootConfig) -> Option<str>
@@ -143,7 +144,11 @@ pub fn capture_archive_recovery_checkpoint(ctx: DbContext, cfg: TierRootConfig) 
     }
     let files = archive_files(ctx, cfg, ctrl.generation_id)?
     let hash = archive_fingerprint(cfg, ctrl.generation_id, ctrl.watermark_cutoff, files)
-    if active_publication(ctx, cfg)? is .Some(expected) && hash != expected {
+    let active = active_publication(ctx,cfg)?
+    if ctrl.generation_id > 0 && active.is_none() {
+        fail ProviderError.new(.TierConflict,"Publication evidence missing. Recover from a trusted checkpoint")
+    }
+    if active is .Some(expected) && hash != expected {
         fail ProviderError.new(.TierConflict, "Archive no longer matches publication")
     }
     ArchiveRecoveryCheckpoint {
@@ -186,13 +191,14 @@ pub fn plan_archive_recovery(ctx: DbContext, cfg: TierRootConfig, checkpoint: Ar
 
 pub fn apply_archive_recovery(ctx: DbContext, cfg: TierRootConfig, plan: ArchiveRecoveryPlan)
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    require_archive_writer(ctx,cfg)?
     let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     errdefer rollback_best_effort(ctx)
     if plan_archive_recovery(ctx, cfg, plan.checkpoint)? != plan {
         fail ProviderError.new(.TierConflict, "Stale archive recovery plan")
     }
     if load_tier_control(ctx, cfg.root_entity.name)? is .Some(ctrl) {
-        claim_generation(ctx, cfg, ctrl)?
+        claim_control(ctx, cfg, ctrl)?
     } else {
         ensure_control_table(ctx)?
         let wm: duckdb.driver.DuckDbValue = match plan.checkpoint.watermark_cutoff { .Some(s) => .Varchar(s.clone()), .None => .Null }
@@ -201,8 +207,8 @@ pub fn apply_archive_recovery(ctx: DbContext, cfg: TierRootConfig, plan: Archive
             [.Varchar(cfg.root_entity.name.clone()), .Int64(plan.checkpoint.generation_id), move wm, .Varchar(cfg.archive_base_uri.clone()), .Varchar(plan.checkpoint.contract_hash.clone())])?
     }
     register_child_ownership(ctx,cfg)?
-    refresh_tiered_views(ctx, cfg, plan.checkpoint.generation_id)?
     record_publication(ctx, cfg, plan.checkpoint.generation_id)?
+    refresh_tiered_views(ctx, cfg, plan.checkpoint.generation_id)?
     if active_publication(ctx, cfg)? != .Some(plan.checkpoint.fingerprint.clone()) {
         fail ProviderError.new(.TierConflict, "Archive changed while publishing recovery")
     }
