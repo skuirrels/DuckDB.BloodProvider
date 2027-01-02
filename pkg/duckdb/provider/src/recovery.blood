@@ -90,9 +90,13 @@ priv fn archive_fingerprint(cfg: TierRootConfig, gen: i64, cutoff: Option<str>, 
     publication_fingerprint(cfg,gen,cutoff,files,compute_tier_contract_hash(cfg))
 }
 
+priv fn publication_prefix(cfg: TierRootConfig, gen: i64, cutoff: Option<str>, contract: str) -> str {
+    "${contract}|${cfg.archive_base_uri}|${gen}|${cutoff}|"
+}
+
 priv fn publication_fingerprint(cfg: TierRootConfig, gen: i64, cutoff: Option<str>, files: Vec<ArchiveFile>, contract: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(256)
-    buf.push_str("${contract}|${cfg.archive_base_uri}|${gen}|${cutoff}|")
+    buf.push_str(publication_prefix(cfg,gen,cutoff,contract))
     for file in files {
         buf.push_str("${file.relative_path.len()}:${file.relative_path}|${file.bytes}|${file.rows}|${file.sha256}")
     }
@@ -150,6 +154,12 @@ pub fn capture_archive_recovery_checkpoint(ctx: DbContext, cfg: TierRootConfig) 
     }
     if active is .Some(expected) && hash != expected {
         fail ProviderError.new(.TierConflict, "Archive no longer matches publication")
+    }
+    if active.is_some() {
+        let exact = execute_prepared_rows(ctx.connection(),
+            "SELECT 1 FROM __duckdb_tier_publications WHERE root_name=? AND archive_uri=? AND generation_id=? AND active AND catalogue=?",
+            [.Varchar(ctrl.root_name.clone()),.Varchar(ctrl.archive_uri.clone()),.Int64(ctrl.generation_id),.Varchar(file_catalogue(files)?)])?
+        if exact.is_empty() { fail ProviderError.new(.TierConflict,"Publication catalogue differs from archive files") }
     }
     ArchiveRecoveryCheckpoint {
         root_name: ctrl.root_name

@@ -263,6 +263,7 @@ pub fn preflight_tiered_storage(
         fail ProviderError.new(.UnsupportedOperation, "Tiered storage is not supported on profile ${ctx.capabilities().profile}")
     }
     let views = Map.new<str,str>()
+    let existing_owners = Set.new<str>()
     let seen_roots = Set.new<str>()
     let scopes = Map.new<str, str>()
     let physical = Map.new<str,str>()
@@ -296,6 +297,8 @@ pub fn preflight_tiered_storage(
         }
         // Verify contract hash if control row exists
         if load_tier_control(ctx, r.root_entity.name)? is .Some(rec) {
+            let _ = existing_owners.insert("root:${r.root_entity.name}")
+            for node in r.children { let _ = existing_owners.insert(tier_view_owner(r,node)) }
             let expected = compute_tier_contract_hash(r)
             if rec.contract_hash != expected || rec.archive_uri != r.archive_base_uri {
                 fail ProviderError.new(
@@ -305,19 +308,7 @@ pub fn preflight_tiered_storage(
             }
         }
     }
-    // Check owners already registered on other connections before creating
-    // any tables or control rows. The unique binding also guards races.
-    let registry = execute_prepared_rows(ctx.connection(),
-        "SELECT 1 FROM duckdb_tables() WHERE database_name=current_database() AND schema_name=current_schema() AND table_name='__blood_tier_views'",[])?
-    if !registry.is_empty() {
-        let bindings = execute_prepared_rows(ctx.connection(),"SELECT view_name,owner FROM __blood_tier_views",[])?
-        for binding in bindings {
-            if binding[0] is .Varchar(name) && binding[1] is .Varchar(owner) &&
-                views.get_view(name) is .Some(requested) && requested != owner {
-                fail ProviderError.new(.TierConflict,"Archive view '${name}' already belongs to another binding")
-            }
-        }
-    }
+    check_archive_bindings(ctx,views,existing_owners)?
 }
 
 priv fn load_tier_control(
@@ -384,6 +375,7 @@ pub fn refresh_tiered_views(
     gen_id: i64,
 ) needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     if cfg.read_only_view_mode { fail ProviderError.new(.InvalidOption,"Read-only registration cannot refresh views") }
+    preflight_tiered_storage(ctx,[cfg.clone()])?
     let hash = compute_tier_contract_hash(cfg)
     let control = load_tier_control(ctx,cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict,"Cannot bind an unregistered archive")
     if control.contract_hash != hash || control.archive_uri != cfg.archive_base_uri || control.generation_id != gen_id {
@@ -535,6 +527,9 @@ pub fn refresh_shared_child_tiered_view(
             fail ProviderError.new(.ModelValidation,"Invalid shared archive view binding")
         }
     }
+    let names = Map.new<str,str>()
+    check_view_name(mut names,target,tier_view_owner(matched_roots[0],matched_children[0]))?
+    check_archive_bindings(ctx,names,Set.new<str>())?
     let qview = quote_ident(target)
     // Persist the union over per-root views. Their definitions follow
     // publication and rollback, including after the database is reopened.
@@ -1154,14 +1149,16 @@ pub fn apply_archive_column(ctx: DbContext, cfg: TierRootConfig, plan: ArchiveCo
     if ctrl.contract_hash != compute_tier_contract_hash(cfg) || ctrl.archive_uri != cfg.archive_base_uri {
         fail ProviderError.new(.TierConflict, "Cannot evolve a different archive contract")
     }
+    // Keep the original contract while reading its publication.
+    claim_generation(ctx,cfg,ctrl)?
     let _ = ctx.execute_sql("ALTER TABLE ${entity_qualified_name(cfg.root_entity)?} ADD COLUMN ${quote_ident(name)} ${store_type}")?
-    let qctrl = quote_ident(TIER_CONTROL_TABLE)
-    let _ = execute_prepared_non_query(ctx.connection(),
-        "UPDATE ${qctrl} SET contract_hash = ? WHERE root_name = ?",
-        [.Varchar(compute_tier_contract_hash(next)), .Varchar(cfg.root_entity.name.clone())])?
     if ctrl.generation_id > 0 {
         let _ = rewrite_archive(ctx, next, TierReconcileOptions.default(), .Some(name.clone()), false, .None)?
     } else {
+        let qctrl = quote_ident(TIER_CONTROL_TABLE)
+        let _ = execute_prepared_non_query(ctx.connection(),
+            "UPDATE ${qctrl} SET contract_hash = ? WHERE root_name = ?",
+            [.Varchar(compute_tier_contract_hash(next)), .Varchar(cfg.root_entity.name.clone())])?
         record_publication(ctx, next, 0)?
         refresh_tiered_views(ctx, next, 0)?
     }
@@ -1178,7 +1175,7 @@ priv fn rewrite_archive(
     restore_filter: Option<str>,
 ) -> i64 needs { duckdb.sys.DuckDbApi, TierFailureHook, std.sys.Fs, std.Unsafe } fails { ProviderError } {
     let ctrl = load_tier_control(ctx, cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict, "No tier control record for '${cfg.root_entity.name}'")
-    claim_generation(ctx, cfg, ctrl)?
+    if added_column.is_none() { claim_generation(ctx, cfg, ctrl)? }
     if ctrl.generation_id <= 0 && (!reconcile_hot || ctrl.watermark_cutoff.is_none()) { return 0 }
     TierFailureHook.checkpoint("reconcile.before_write")?
 
@@ -1261,8 +1258,8 @@ priv fn rewrite_archive(
     let qctrl = quote_ident(TIER_CONTROL_TABLE)
     let _ = execute_prepared_non_query(
         ctx.connection(),
-        "UPDATE ${qctrl} SET \"generation_id\" = ?, \"updated_at\" = CURRENT_TIMESTAMP WHERE \"root_name\" = ?",
-        [.Int64(published_gen), .Varchar(cfg.root_entity.name.clone())],
+        "UPDATE ${qctrl} SET \"generation_id\" = ?, contract_hash = ?, \"updated_at\" = CURRENT_TIMESTAMP WHERE \"root_name\" = ?",
+        [.Int64(published_gen), .Varchar(compute_tier_contract_hash(cfg)), .Varchar(cfg.root_entity.name.clone())],
     )?
     record_publication(ctx, cfg, published_gen)?
     refresh_tiered_views(ctx, cfg, published_gen)?

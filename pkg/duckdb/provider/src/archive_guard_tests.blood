@@ -374,3 +374,44 @@ test "read-only DuckLake refuses scoped maintenance" {
         assert (try m.cleanup_old_files_before(reader,"2024-01-01",DuckLakeMaintenanceOptions.execute())) is .Err(e) && e.kind is .InvalidOption
     }
 }
+
+@tag("archive-guards")
+test "truncated active catalogue cannot hide a partition or be republished" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base).with_partition(TierPartitionColumn.by_month("day","ym"))
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-01',10),(2,'2025-02-01',20)")?
+        let _ = archive_tier(ctx,cfg,"2025-03-01")?
+        let cp = capture_archive_recovery_checkpoint(ctx,cfg)?
+        let _ = ctx.execute_sql("UPDATE __duckdb_tier_publications SET catalogue=split_part(catalogue,chr(10),1)||chr(10) WHERE active")?
+        assert (try ensure_tiered_stores_created(ctx,cfg)).is_err()
+        assert (try capture_archive_recovery_checkpoint(ctx,cfg)).is_err()
+        assert (try get_archive_conflicts(ctx,cfg,2)).is_err()
+        assert (try reconcile_archive_tier(ctx,cfg,TierReconcileOptions.default())).is_err()
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events_tiered")? is .Int64(2)
+        apply_archive_recovery(ctx,cfg,plan_archive_recovery(ctx,cfg,cp)?)?
+        assert capture_archive_recovery_checkpoint(ctx,cfg)? == cp
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events_tiered")? is .Int64(2)
+    }
+}
+
+@tag("archive-guards")
+test "registering an archive preserves unrelated existing views" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base)
+        let _ = ctx.execute_sql("CREATE VIEW Events_Tiered AS SELECT 99 AS id")?
+        assert (try ensure_tiered_stores_created(ctx,cfg)) is .Err(e) && e.kind is .TierConflict
+        assert load_tier_control(ctx,"events")?.is_none()
+        assert ctx.connection().query_scalar("SELECT id FROM events_tiered")? is .Int32(99)
+    }
+}

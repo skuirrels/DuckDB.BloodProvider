@@ -66,3 +66,39 @@ priv fn bind_archive_view(ctx: DbContext, name: str, owner: str)
         [.Varchar(key.clone()),.Varchar(owner.clone())])?
     if found.is_empty() { fail ProviderError.new(.TierConflict,"Archive view '${name}' already belongs to another binding") }
 }
+
+priv fn check_archive_bindings(ctx: DbContext, views: Map<str,str>, existing_owners: Set<str>)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let registered = Set.new<str>()
+    let owners = Set.new<str>()
+    // Check owners already registered on other connections before creating
+    // any tables or control rows. The unique binding also guards races.
+    let registry = execute_prepared_rows(ctx.connection(),
+        "SELECT 1 FROM duckdb_tables() WHERE database_name=current_database() AND schema_name=current_schema() AND table_name='__blood_tier_views'",[])?
+    if !registry.is_empty() {
+        let bindings = execute_prepared_rows(ctx.connection(),"SELECT view_name,owner FROM __blood_tier_views",[])?
+        for binding in bindings {
+            if binding[0] is .Varchar(key) && binding[1] is .Varchar(value) {
+                let _ = registered.insert(key.clone())
+                let _ = owners.insert(value.clone())
+            }
+            if binding[0] is .Varchar(name) && binding[1] is .Varchar(owner) &&
+                views.get_view(name) is .Some(requested) && requested != owner {
+                fail ProviderError.new(.TierConflict,"Archive view '${name}' already belongs to another binding")
+            }
+        }
+    }
+    // v2.4 stored the control record before a view registry existed.
+    // Only a previously unregistered owner can adopt its legacy views.
+    let live = execute_prepared_rows(ctx.connection(),
+        "SELECT view_name FROM duckdb_views() WHERE database_name=current_database() AND schema_name=current_schema() AND NOT internal",[])?
+    for row in live {
+        if row[0] is .Varchar(name) {
+            let key = std.text.ascii_lower_str(name)
+            if views.get_view(key) is .Some(owner) && !registered.contains(key) &&
+                (!existing_owners.contains(owner) || owners.contains(owner)) {
+                fail ProviderError.new(.TierConflict,"Archive view '${name}' conflicts with an existing view")
+            }
+        }
+    }
+}
