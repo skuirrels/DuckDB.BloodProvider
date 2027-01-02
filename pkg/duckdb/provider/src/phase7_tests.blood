@@ -245,11 +245,11 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
         })
         assert (try preflight_tiered_storage(ctx, [cfg.clone(), move other_root])).is_err()
 
-        // 2. Initialize stores & insert hot rows spanning Jan, Feb, Mar
+        // 2. Initialize stores & insert hot rows spanning Jan, Feb, Apr
         ensure_tiered_stores_created(ctx, cfg)?
         preflight_tiered_storage(ctx, [cfg.clone()])?
 
-        let _ = ctx.execute_sql("INSERT INTO \"orders\" VALUES (1, DATE '2026-01-15', 100.0), (2, DATE '2026-02-10', 200.0), (3, DATE '2026-03-05', 300.0)")?
+        let _ = ctx.execute_sql("INSERT INTO \"orders\" VALUES (1, DATE '2026-01-15', 100.0), (2, DATE '2026-02-10', 200.0), (3, DATE '2026-04-05', 300.0)")?
         let _ = ctx.execute_sql("INSERT INTO \"order_lines\" VALUES (10, 1, 'SKU-A'), (20, 2, 'SKU-B'), (30, 3, 'SKU-C')")?
 
         // 3. Archive rows before 2026-03-01 (Jan + Feb -> Hive-partitioned Parquet gen 1; Mar stays hot)
@@ -284,13 +284,13 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
         // 4. Deterministic crash injection via TierFailureHook at archive.before_hot_delete
         let _ = ctx.execute_sql("INSERT INTO \"orders\" VALUES (4, DATE '2026-03-01', 400.0)")?
         let crash_res = try { provide { FailAtStage("archive.before_hot_delete") } {
-            archive_tier(ctx, cfg, "2026-03-02")?
+            archive_tier(ctx, cfg, "2026-04-01")?
         } }
         assert crash_res.is_err()
         // Rollback keeps the previous generation active. Retry skips the abandoned files.
         assert capture_archive_recovery_checkpoint(ctx, cfg)?.generation_id == cp.generation_id
         assert get_archive_conflicts(ctx, cfg, 10)?.is_empty()
-        let retry = provide { TierFailureHook.Noop } { archive_tier(ctx, cfg, "2026-03-02")? }
+        let retry = provide { TierFailureHook.Noop } { archive_tier(ctx, cfg, "2026-04-01")? }
         assert retry.archived_root_rows == 1
         assert retry.generation_id == 3
         // Create a real late-arrival conflict to exercise the independent reconcile guard.
@@ -329,7 +329,7 @@ test "Tiered Storage Engine: archive, Hive partitions, TierFailureHook crash rec
 
         // 6. Retention planning & publish + remote purge rejection
         // Order #4 (2026-03-01) is the last cold row -> dropping it cleanly transitions cold view to gen 0 (hot-only)
-        let ret_plan = plan_archive_retention(ctx, cfg, "2026-03-02")?
+        let ret_plan = plan_archive_retention(ctx, cfg, "2026-04-01")?
         assert ret_plan.rows_to_drop == 1
         let gen_after_ret = publish_archive_retention(ctx, cfg, ret_plan)?
         assert gen_after_ret == 0

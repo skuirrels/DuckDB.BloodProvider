@@ -18,24 +18,28 @@ priv fn archive_source_id(entity: EntityMeta, current: str) -> str fails { Provi
     fail ProviderError.new(.ModelValidation,"Archive ownership requires a physical table")
 }
 
-// Two roots can be opened on different connections without ever being
-// passed to the same preflight. Persist one ownership rule per child.
-priv fn register_child_ownership(ctx: DbContext, cfg: TierRootConfig)
+// Physical tables have one root or one compatible child binding, even
+// when different aliases are opened on separate connections.
+priv fn bind_tier_source(ctx: DbContext, entity: EntityMeta, binding: str, current: str)
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    if cfg.children.is_empty() { return }
+    let name = std.text.ascii_lower_str(entity.name)
+    let source = archive_source_id(entity,current)?
+    let _ = execute_prepared_non_query(ctx.connection(),
+        "INSERT INTO __blood_tier_ownership VALUES (?,?,?) ON CONFLICT DO NOTHING",
+        [.Varchar(name.clone()),.Varchar(binding.clone()),.Varchar(source.clone())])?
+    let rows = execute_prepared_rows(ctx.connection(),
+        "SELECT 1 FROM __blood_tier_ownership WHERE child=? AND binding=? AND physical_name=?",
+        [.Varchar(name.clone()),.Varchar(binding.clone()),.Varchar(source.clone())])?
+    if rows.is_empty() { fail ProviderError.new(.TierConflict,"Archive ownership conflict on ${name}") }
+}
+
+priv fn register_tier_ownership(ctx: DbContext, cfg: TierRootConfig)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let (_, current) = active_catalog_and_schema(ctx.connection())?
     let _ = ctx.execute_sql("CREATE TABLE IF NOT EXISTS __blood_tier_ownership (child VARCHAR PRIMARY KEY, binding VARCHAR NOT NULL, physical_name VARCHAR UNIQUE NOT NULL)")?
+    bind_tier_source(ctx,cfg.root_entity,"root:${cfg.root_entity.name}",current)?
     for ch in cfg.children {
-        let child = std.text.ascii_lower_str(ch.entity.name)
-        let binding = child_ownership(cfg,ch)?
-        let source = archive_source_id(ch.entity,current)?
-        let _ = execute_prepared_non_query(ctx.connection(),
-            "INSERT INTO __blood_tier_ownership VALUES (?,?,?) ON CONFLICT DO NOTHING",
-            [.Varchar(child.clone()),.Varchar(binding.clone()),.Varchar(source.clone())])?
-        let rows = execute_prepared_rows(ctx.connection(),
-            "SELECT 1 FROM __blood_tier_ownership WHERE child=? AND binding=? AND physical_name=?",
-            [.Varchar(child.clone()),.Varchar(binding.clone()),.Varchar(source.clone())])?
-        if rows.is_empty() { fail ProviderError.new(.TierConflict,"Archive child ownership conflict on ${child}") }
+        bind_tier_source(ctx,ch.entity,child_ownership(cfg,ch)?,current)?
     }
 }
 
@@ -50,17 +54,16 @@ pub fn upgrade_archive_child_contract(ctx: DbContext, cfg: TierRootConfig)
 
 pub fn upgrade_archive_contract(ctx: DbContext, cfg: TierRootConfig)
     -> ArchiveRecoveryCheckpoint needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
-    if !cfg.parents.is_empty() || tier_contract_hash(cfg,false) == compute_tier_contract_hash(cfg) {
-        fail ProviderError.new(.InvalidOption,"Expected a legacy model with children or an explicit physical mapping")
-    }
     require_archive_writer(ctx,cfg)?
     let _ = ctx.execute_sql("BEGIN TRANSACTION")?
     errdefer rollback_best_effort(ctx)
     let ctrl = load_tier_control(ctx,cfg.root_entity.name)? ?? fail ProviderError.new(.TierConflict,"Missing archive control")
-    let legacy = tier_contract_hash(cfg,false)
-    if ctrl.contract_hash != legacy || ctrl.archive_uri != cfg.archive_base_uri {
-        fail ProviderError.new(.TierConflict,"Expected the original v2.3 contract and archive location")
+    let legacy = ctrl.contract_hash.clone()
+    let v23 = cfg.parents.is_empty() && legacy == tier_contract_hash(cfg,false)
+    if legacy == compute_tier_contract_hash(cfg) || (!v23 && legacy != tier_contract_hash(cfg,true)) || ctrl.archive_uri != cfg.archive_base_uri {
+        fail ProviderError.new(.TierConflict,"Expected a matching legacy contract and archive location")
     }
+    validate_hot_graph(ctx,cfg)?
     let old = active_publication(ctx,cfg)?
     if old.is_some() || ctrl.generation_id > 0 || ctrl.watermark_cutoff.is_some() {
         let files = archive_files(ctx,cfg,ctrl.generation_id)?
@@ -72,10 +75,62 @@ pub fn upgrade_archive_contract(ctx: DbContext, cfg: TierRootConfig)
         [.Varchar(compute_tier_contract_hash(cfg)),.Varchar(cfg.root_entity.name.clone()),.Varchar(legacy.clone())])?
     if updated != 1 { fail ProviderError.new(.TierConflict,"Legacy archive changed") }
     preflight_tiered_storage(ctx,[cfg.clone()])?
-    register_child_ownership(ctx,cfg)?
+    register_tier_ownership(ctx,cfg)?
     record_publication(ctx,cfg,ctrl.generation_id)?
     refresh_tiered_views(ctx,cfg,ctrl.generation_id)?
     let checkpoint = capture_archive_recovery_checkpoint(ctx,cfg)?
     let _ = ctx.execute_sql("COMMIT")?
     checkpoint
+}
+
+// Remember membership by public view. Reopening one writer or refreshing
+// a subset must never replace a peer's history. Build all identifiers from
+// the bound entity and root names, never from stored SQL fragments.
+priv fn refresh_shared_members(ctx: DbContext, target: str, entity: EntityMeta, roots: [str])
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let name = std.text.ascii_lower_str(target)
+    let _ = ctx.execute_sql("CREATE TABLE IF NOT EXISTS __blood_tier_members(view_name VARCHAR,root_name VARCHAR,PRIMARY KEY(view_name,root_name))")?
+    let saved = execute_prepared_rows(ctx.connection(),
+        "SELECT root_name FROM __blood_tier_members WHERE view_name=?",[.Varchar(name.clone())])?
+    let additions = roots.to_vec()
+    if saved.is_empty() {
+        // Adopt pre-registry views by their deterministic per-root arms.
+        let prior = execute_prepared_rows(ctx.connection(),
+            "SELECT sql FROM duckdb_views() WHERE database_name=current_database() AND schema_name=current_schema() AND lower(view_name)=?",[.Varchar(name.clone())])?
+        if !prior.is_empty() && prior[0][0] is .Varchar(sql) {
+            let bindings = execute_prepared_rows(ctx.connection(),"SELECT root_name FROM __duckdb_tier_control",[])?
+            for row in bindings {
+                if row[0] is .Varchar(root) && sql.contains(shared_arm_name(root,entity.name)) {
+                    additions.push(root.clone())
+                }
+            }
+        }
+    }
+    for root in additions {
+        let _ = execute_prepared_non_query(ctx.connection(),
+            "INSERT INTO __blood_tier_members VALUES (?,?) ON CONFLICT DO NOTHING",[.Varchar(name.clone()),.Varchar(root.clone())])?
+    }
+    let members = execute_prepared_rows(ctx.connection(),
+        "SELECT root_name FROM __blood_tier_members WHERE view_name=? ORDER BY root_name",[.Varchar(name.clone())])?
+    let arms: Vec<str> = []
+    // Preserve the public ordinal contract across peers with different
+    // model orders. Individual arms always project by column name.
+    let prior_columns = execute_prepared_rows(ctx.connection(),
+        "SELECT column_name FROM duckdb_columns() WHERE database_name=current_database() AND schema_name=current_schema() AND lower(table_name)=? ORDER BY column_index",
+        [.Varchar(name.clone())])?
+    let columns: Vec<str> = []
+    for row in prior_columns {
+        if row[0] is .Varchar(column) { columns.push(quote_ident(column)) }
+    }
+    if columns.is_empty() {
+        for col in entity.columns { columns.push(quote_ident(col.name)) }
+    }
+    if columns.len() != entity.columns.len() { fail ProviderError.new(.TierConflict,"Shared view projection changed") }
+    let projection = std.text.join(columns,", ")
+    for row in members {
+        let .Varchar(root) = row[0] else { fail ProviderError.new(.TierConflict,"Invalid shared view member") }
+        arms.push("SELECT ${projection} FROM ${quote_ident(shared_arm_name(root,entity.name))}")
+    }
+    let _ = ctx.execute_sql("CREATE OR REPLACE VIEW ${quote_ident(target)} AS ${std.text.join(arms, " UNION ALL ")}")?
+    remember_tier_view(ctx,target)?
 }

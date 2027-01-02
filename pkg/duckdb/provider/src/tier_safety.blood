@@ -5,6 +5,15 @@ namespace duckdb.provider
 priv fn validate_hot_table(ctx: DbContext, entity: EntityMeta)
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let table = entity_qualified_name(entity)?
+    if entity.source is .Physical { schema, table: physical } {
+        let (_, current) = active_catalog_and_schema(ctx.connection())?
+        let generated = generated_column_names(ctx,schema ?? current,physical,false)?
+        for col in entity.columns {
+            if generated.contains(col.name) != (col.value_gen is .Computed) {
+                fail ProviderError.new(.TierConflict,"Generated column mapping changed for ${table}.${col.name}")
+            }
+        }
+    }
     let live = execute_prepared_rows(ctx.connection(),"DESCRIBE SELECT * FROM ${table}",[])?
     let projection = std.text.join(["CAST(NULL AS ${c.store_type}) AS ${quote_ident(c.name)}" for c in entity.columns],", ")
     let expected = execute_prepared_rows(ctx.connection(),"DESCRIBE SELECT ${projection}",[])?
@@ -59,7 +68,7 @@ priv fn bind_archive_view(ctx: DbContext, name: str, owner: str)
     needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     let key = std.text.ascii_lower_str(name)
     let _ = execute_prepared_non_query(ctx.connection(),
-        "INSERT INTO __blood_tier_views VALUES (?,?) ON CONFLICT DO NOTHING",
+        "INSERT INTO __blood_tier_views(view_name,owner) VALUES (?,?) ON CONFLICT DO NOTHING",
         [.Varchar(key.clone()),.Varchar(owner.clone())])?
     let found = execute_prepared_rows(ctx.connection(),
         "SELECT 1 FROM __blood_tier_views WHERE view_name=? AND owner=?",
@@ -99,6 +108,65 @@ priv fn check_archive_bindings(ctx: DbContext, views: Map<str,str>, existing_own
                 (!existing_owners.contains(owner) || owners.contains(owner)) {
                 fail ProviderError.new(.TierConflict,"Archive view '${name}' conflicts with an existing view")
             }
+        }
+    }
+}
+
+// Verify the engine's actual computed values before removing the cold copy.
+// The live expression can change without changing a column name or type.
+priv fn verify_generated_restore(ctx: DbContext, entity: EntityMeta, keys: Vec<str>, source: str)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    for col in entity.columns {
+        if col.value_gen is .Computed {
+            let cols = std.text.join([quote_ident(c.name) for c in entity.columns],", ")
+            let key = tier_key_sql(keys,"")
+            let live = "SELECT ${cols} FROM ${entity_qualified_name(entity)?} WHERE ${key} IN (SELECT ${key} FROM ${source})"
+            verify_replay(ctx,live,"SELECT ${cols} FROM ${source}")?
+            return
+        }
+    }
+}
+
+priv fn has_tier_view_definitions(ctx: DbContext) -> bool
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let columns = execute_prepared_rows(ctx.connection(),
+        "SELECT 1 FROM duckdb_columns() WHERE database_name=current_database() AND schema_name=current_schema() AND table_name='__blood_tier_views' AND column_name='definition_hash'",[])?
+    !columns.is_empty()
+}
+
+// A successful SELECT alone also accepts hot tables, temporary shadows
+// and unrelated views. Resolve the exact registered binding in this schema.
+priv fn require_tier_reader(ctx: DbContext, name: str, owner: str)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let key = std.text.ascii_lower_str(name)
+    let rows = execute_prepared_rows(ctx.connection(),
+        "SELECT 1 FROM __blood_tier_views b JOIN duckdb_views() v ON lower(v.view_name)=b.view_name WHERE v.database_name=current_database() AND v.schema_name=current_schema() AND b.view_name=? AND b.owner=? AND b.definition_hash=sha256(v.sql) AND NOT EXISTS (SELECT 1 FROM duckdb_tables() WHERE temporary AND lower(table_name)=b.view_name) AND NOT EXISTS (SELECT 1 FROM duckdb_views() WHERE temporary AND lower(view_name)=b.view_name)",
+        [.Varchar(key.clone()),.Varchar(owner.clone())])?
+    if rows.len() != 1 { fail ProviderError.new(.TierConflict,"Missing registered archive view '${name}'") }
+    let _ = execute_prepared_rows(ctx.connection(),"SELECT * FROM ${quote_ident(name)} LIMIT 0",[])?
+}
+
+// Bind readers to the definition actually recorded by DuckDB. A view can
+// be replaced under the same name while the owner row still exists.
+priv fn remember_tier_view(ctx: DbContext, name: str)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    let _ = execute_prepared_non_query(ctx.connection(),
+        "UPDATE __blood_tier_views b SET definition_hash=sha256(v.sql) FROM duckdb_views() v WHERE v.database_name=current_database() AND v.schema_name=current_schema() AND lower(v.view_name)=b.view_name AND b.view_name=?",
+        [.Varchar(std.text.ascii_lower_str(name))])?
+}
+
+// Root and exclusive child views may have several registered names. Keep
+// their aliases on the same generation when the active writer changes.
+priv fn refresh_tier_aliases(ctx: DbContext, name: str, owner: str)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    remember_tier_view(ctx,name)?
+    let aliases = execute_prepared_rows(ctx.connection(),
+        "SELECT v.view_name FROM __blood_tier_views b JOIN duckdb_views() v ON lower(v.view_name)=b.view_name WHERE v.database_name=current_database() AND v.schema_name=current_schema() AND b.owner=? AND b.view_name<>? AND (b.definition_hash IS NULL OR b.definition_hash=sha256(v.sql))",
+        [.Varchar(owner.clone()),.Varchar(std.text.ascii_lower_str(name))])?
+    for row in aliases {
+        if row[0] is .Varchar(alias) {
+            let _ = ctx.execute_sql("CREATE OR REPLACE VIEW ${quote_ident(alias)} AS SELECT * FROM ${quote_ident(name)}")?
+            remember_tier_view(ctx,alias)?
         }
     }
 }

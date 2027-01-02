@@ -1,0 +1,393 @@
+namespace duckdb.provider
+
+layer MissingPartition(path: str, point: str): TierFailureHook needs { std.sys.Fs } {
+    fn checkpoint(stage: str) fails { ProviderError } {
+        if stage == point {
+            if (try std.sys.Fs.remove(path)).is_err() { fail ProviderError.new(.TierConflict,"Test partition did not exist") }
+        }
+    }
+}
+
+@tag("publication-safety")
+test "a vanished candidate partition cannot become the active publication" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base.clone()).with_partition(TierPartitionColumn.by_month("day","ym"))
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-15',10),(2,'2025-02-15',20)")?
+        let path = "${base}/events/gen_1/root/ym=2025-02/data_0.parquet"
+        let failed = try { provide { MissingPartition(path,"archive.before_control_publish") } { archive_tier(ctx,cfg,"2025-03-01")? } }
+        assert failed is .Err(e) && !e.message.contains("Test partition did not exist")
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events")? is .Int64(2)
+        assert capture_archive_recovery_checkpoint(ctx,cfg)?.generation_id == 0
+        let r = archive_tier(ctx,cfg,"2025-03-01")?
+        assert r.archived_root_rows == 2
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events_tiered")? is .Int64(2)
+    }
+}
+
+@tag("publication-safety")
+test "restore rejects changing a stored value into a generated column" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base.clone())
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-05',42)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let revised = cfg.clone()
+        revised.root_entity.columns[2].value_gen = .Computed
+        revised.root_entity.columns[2].computed_sql = .Some("id + 1")
+        assert compute_tier_contract_hash(cfg) != compute_tier_contract_hash(revised)
+        assert (try restore_archive_tier(ctx,revised,[.Int32(1)])).is_err()
+        assert ctx.connection().query_scalar("SELECT v FROM events_tiered")? is .Int32(42)
+        assert restore_archive_tier(ctx,cfg,[.Int32(1)])? == 1
+        assert ctx.connection().query_scalar("SELECT v FROM events")? is .Int32(42)
+    }
+}
+
+@tag("publication-safety")
+test "restore rejects altered physical generation even with the original model" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base)
+        cfg.root_entity.columns[2] = ColumnDef.new("v","INTEGER").with_computed_sql("id + 1")
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events(id,day) VALUES (1,'2025-01-05')")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("DROP TABLE events")?
+        let _ = ctx.execute_sql("CREATE TABLE events(id INTEGER PRIMARY KEY,day DATE,v INTEGER GENERATED ALWAYS AS (id+2))")?
+        assert (try restore_archive_tier(ctx,cfg,[.Int32(1)])).is_err()
+        assert ctx.connection().query_scalar("SELECT v FROM events_tiered")? is .Int32(2)
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events")? is .Int64(0)
+    }
+}
+
+@tag("publication-safety")
+test "late duplicate rolls back previously flushed native appender chunks" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let entity = EntityMeta.table("items").with_column(ColumnDef.new("id","BIGINT").as_primary_key())
+        let _ = ctx.ensure_entity_created(entity)?
+        let items: Vec<i64> = []
+        for i in 0..300000 { items.push(i.to_i64()) }
+        items.push(1)
+        let result = try ctx.bulk_insert_typed(entity,items.view_of()) { id, mut app => app.append_i64(id) catch { e => fail ProviderError.from_driver(e) } }
+        assert result is .Err(e) && std.text.ascii_lower_str(e.message).contains("duplicate")
+        assert ctx.connection().query_scalar("SELECT count(*) = 0 FROM items")? is .Bool(true)
+    }
+}
+
+@tag("publication-safety")
+test "monthly retention preserves the partial period" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base.clone()).with_granularity(.Month)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-05',42)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let plan = plan_archive_retention(ctx,cfg,"2025-01-15")?
+        assert plan.rows_to_drop == 0
+        assert plan.drop_before_cutoff == "2025-01-01"
+        let _ = publish_archive_retention(ctx,cfg,plan)?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events_tiered")? is .Int64(1)
+    }
+}
+
+@tag("publication-safety")
+test "monthly archive and daily timestamp retention use aligned cutoffs" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base).with_granularity(.Month)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-02',1),(2,'2025-02-01',2)")?
+        let result = archive_tier(ctx,cfg,"2025-02-15")?
+        assert result.archived_root_rows == 1 && result.watermark_cutoff == "2025-02-01"
+        assert ctx.connection().query_scalar("SELECT id FROM events")? is .Int32(2)
+        let daily = cfg.clone().with_granularity(.Day)
+        daily.root_entity.columns[1].store_type = "TIMESTAMP"
+        assert aligned_boundary(ctx,daily,"2025-02-15 13:14:15",false)? == "2025-02-15"
+    }
+}
+
+@tag("publication-safety")
+test "calendar pruning never excludes a zoned instant across month boundaries" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base).with_partition(TierPartitionColumn.by_month("day","ym"))
+        cfg.root_entity.columns[1].store_type = "TIMESTAMPTZ"
+        let _ = ctx.execute_sql("SET TimeZone='UTC'")?
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-31 23:00:00+00',42)")?
+        let _ = archive_tier(ctx,cfg,"2025-03-01")?
+        let _ = ctx.execute_sql("SET TimeZone='Europe/Paris'")?
+        let q = QueryBuilder.from_table("events_tiered").filter(col("day").eq(lit_str("2025-02-01")))
+        assert ctx.execute_query(q)?.collect_and_close()?.len() == 1
+        assert ctx.execute_query(q.clone().with_tier_partition_pruning(cfg))?.collect_and_close()?.len() == 1
+    }
+}
+
+@tag("publication-safety")
+test "independent roots cannot drain a single physical hot table" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base.clone())
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-05',42)")?
+        let other = cfg.clone()
+        other.root_entity.name = "other"
+        assert (try preflight_tiered_storage(ctx,[cfg.clone(),other.clone()])).is_err()
+        assert (try ensure_tiered_stores_created(ctx,other)).is_err()
+        assert (try archive_tier(ctx,other,"2025-02-01")).is_err()
+        assert load_tier_control(ctx,"other")?.is_none()
+        assert ctx.connection().query_scalar("SELECT id FROM events_tiered")? is .Int32(1)
+    }
+}
+
+@tag("publication-safety")
+test "read-only binding rejects hot table and temporary shadows" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base.clone())
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-05',42)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let reader = cfg.clone().with_tiered_view("events").as_read_only_view()
+        assert (try ensure_tiered_stores_created(ctx,reader)).is_err()
+        ensure_tiered_stores_created(ctx,cfg.clone().as_read_only_view())?
+        let _ = ctx.execute_sql("CREATE TEMP TABLE events_tiered AS SELECT * FROM events")?
+        assert (try ensure_tiered_stores_created(ctx,cfg.clone().as_read_only_view())).is_err()
+    }
+}
+
+@tag("publication-safety")
+test "bootstrap cannot replace an ordinary publication" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base.clone())
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-05',42)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (2,'2025-01-07',70)")?
+        assert (try bootstrap_archive_tier(ctx,cfg,"2025-01-01","2025-02-01")).is_err()
+        assert ctx.connection().query_scalar("SELECT id FROM events")? is .Int32(2)
+    }
+}
+
+@tag("publication-safety")
+test "bootstrap retries never consume late rows or change the window" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base).with_granularity(.Month)
+        ensure_tiered_stores_created(ctx,cfg)?
+        assert (try bootstrap_archive_tier(ctx,cfg,"2025-01-02","2025-02-01")).is_err()
+        assert (try bootstrap_archive_tier(ctx,cfg,"2025-01-01","2025-01-20")).is_err()
+        let initial = bootstrap_archive_tier(ctx,cfg,"2025-01-01","2025-02-01")?
+        assert initial.archived_root_rows == 0
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (2,'2025-01-07',70)")?
+        let retry = bootstrap_archive_tier(ctx,cfg,"2025-01-01","2025-02-01")?
+        assert retry.archived_root_rows == 0 && retry.generation_id == initial.generation_id
+        assert (try bootstrap_archive_tier(ctx,cfg,"2024-12-01","2025-02-01")).is_err()
+        assert ctx.connection().query_scalar("SELECT id FROM events")? is .Int32(2)
+    }
+}
+
+@tag("publication-safety")
+test "registering a shared view automatically retains all participants" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let a = history_config("orders",base.clone())
+        let b = history_config("returns",base.clone())
+        a.children[0].view_name = .Some("all_lines")
+        b.children[0].view_name = .Some("all_lines")
+        ensure_tiered_stores_created(ctx,a)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (21,1,'orders')")?
+        let _ = archive_tier(ctx,a,"2025-02-01")?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM all_lines")? is .Int64(1)
+        ensure_tiered_stores_created(ctx,b)?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM all_lines")? is .Int64(1)
+        let _ = ctx.execute_sql("INSERT INTO returns VALUES (2,'2025-02-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (22,2,'returns')")?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM all_lines")? is .Int64(2)
+        let _ = archive_tier(ctx,b,"2025-03-01")?
+        ensure_tiered_stores_created(ctx,a)?
+        refresh_shared_child_tiered_view(ctx,a.children[0].entity,[a.clone()],.Some("all_lines"))?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM all_lines")? is .Int64(2)
+    }
+}
+
+@tag("publication-safety")
+test "split collections page separately for each parent with explicit global fallback" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let _ = ctx.execute_sql("CREATE TABLE parents AS SELECT * FROM (VALUES (1),(2)) t(id)")?
+        let _ = ctx.execute_sql("CREATE TABLE items AS SELECT * FROM (VALUES (1,1),(1,2),(2,3),(2,4)) t(parent_id,n)")?
+        let q = QueryBuilder.from_table("parents").order_by(col("id"),false).as_split_query()
+        let rows = ctx.execute_split_query(q, "id", [
+            SplitCollection { query: QueryBuilder.from_table("items").order_by(col("n"),false).limit(1), foreign_key: "parent_id" },
+        ])?
+        assert rows.len() == 2
+        assert rows[0].collections[0].len() == 1
+        assert rows[1].collections[0].len() == 1
+        assert rows[0].collections[0][0][1] is .Int32(1)
+        assert rows[1].collections[0][0][1] is .Int32(3)
+        let children = [SplitCollection { query: QueryBuilder.from_table("items").order_by(col("n"),false).offset(1).limit(1), foreign_key: "parent_id" }]
+        let next = ctx.execute_split_query(q,"id",children)?
+        assert next[0].collections[0][0][1] is .Int32(2)
+        assert next[1].collections[0][0][1] is .Int32(4)
+        let global = ctx.execute_split_query_global(q,"id",children)?
+        assert global[0].collections[0].len() == 1 && global[1].collections[0].is_empty()
+        let unordered = [SplitCollection { query: QueryBuilder.from_table("items").limit(1), foreign_key: "parent_id" }]
+        assert (try ctx.execute_split_query(q,"id",unordered)).is_err()
+    }
+}
+
+@tag("publication-safety")
+test "a missing root partition during child export cannot be adopted" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = history_config("orders",base.clone())
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-01'),(2,'2025-02-01')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (10,1,'orders')")?
+        let path = "${base}/orders/gen_1/root/ym=2025-02/data_0.parquet"
+        let failed = try { provide { MissingPartition(path,"archive.after_root_copy") } { archive_tier(ctx,cfg,"2025-03-01")? } }
+        assert failed is .Err(e) && e.kind is .TierConflict && !e.message.contains("Test partition did not exist")
+        assert ctx.connection().query_scalar("SELECT count(*) FROM orders")? is .Int64(2)
+        assert ctx.connection().query_scalar("SELECT count(*) FROM lines")? is .Int64(1)
+        assert capture_archive_recovery_checkpoint(ctx,cfg)?.generation_id == 0
+    }
+}
+
+@tag("publication-safety")
+test "retention rejects a changed verified candidate before commit" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base.clone()).with_partition(TierPartitionColumn.by_month("day","ym"))
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-01',10),(2,'2025-02-01',20),(3,'2025-03-01',30)")?
+        let _ = archive_tier(ctx,cfg,"2025-04-01")?
+        let prior = capture_archive_recovery_checkpoint(ctx,cfg)?
+        let plan = plan_archive_retention(ctx,cfg,"2025-02-01")?
+        let path = "${base}/events/gen_2/root/ym=2025-03/data_0.parquet"
+        let failed = try { provide { MissingPartition(path,"retention.after_verify") } { publish_archive_retention_with_hook(ctx,cfg,plan)? } }
+        assert failed is .Err(e) && !e.message.contains("Test partition did not exist")
+        assert capture_archive_recovery_checkpoint(ctx,cfg)? == prior
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events_tiered")? is .Int64(3)
+    }
+}
+
+@tag("publication-safety")
+test "reader aliases follow a writer publishing under another view name" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-02',10)")?
+        let writer = cfg.clone().with_tiered_view("other_view")
+        let _ = archive_tier(ctx,writer,"2025-02-01")?
+        ensure_tiered_stores_created(ctx,cfg.clone().as_read_only_view())?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events_tiered")? is .Int64(1)
+        let _ = archive_tier(ctx,cfg,"2025-03-01")?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM other_view")? is .Int64(1)
+    }
+}
+
+@tag("publication-safety")
+test "shared registration preserves the existing public projection order" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let a = history_config("orders",base.clone())
+        let b = history_config("returns",base.clone())
+        a.children[0].view_name = .Some("history")
+        b.children[0].view_name = .Some("history")
+        b.children[0].entity = EntityMeta.table("lines")
+            .with_column(ColumnDef.new("parent_id","INTEGER"))
+            .with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("kind","VARCHAR"))
+        ensure_tiered_stores_created(ctx,a)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-02')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (77,1,'orders')")?
+        ensure_tiered_stores_created(ctx,b)?
+        assert ctx.connection().query_scalar("SELECT * FROM history")? is .Int32(77)
+    }
+}
+
+@tag("publication-safety")
+test "read-only registrations reject a replaced archive view" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-02',10)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("CREATE OR REPLACE VIEW events_tiered AS SELECT * FROM events")?
+        assert (try ensure_tiered_stores_created(ctx,cfg.clone().as_read_only_view())).is_err()
+    }
+}

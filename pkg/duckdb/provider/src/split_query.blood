@@ -15,6 +15,18 @@ pub struct SplitRow {
 
 pub fn DbContext.execute_split_query(ctx: DbContext, roots: QueryBuilder, key: str, children: [SplitCollection])
     -> Vec<SplitRow> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    execute_split_page(ctx,roots,key,children,true)?
+}
+
+// Explicit compatibility path for callers who want to limit a collection
+// across all parents, before joining it to this page.
+pub fn DbContext.execute_split_query_global(ctx: DbContext, roots: QueryBuilder, key: str, children: [SplitCollection])
+    -> Vec<SplitRow> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    execute_split_page(ctx,roots,key,children,false)?
+}
+
+priv fn execute_split_page(ctx: DbContext, roots: QueryBuilder, key: str, children: [SplitCollection], per_parent: bool)
+    -> Vec<SplitRow> needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
     if !roots.is_split_query || children.is_empty() {
         fail ProviderError.new(.QueryTranslation, "A split root and at least one collection are required")
     }
@@ -50,7 +62,14 @@ pub fn DbContext.execute_split_query(ctx: DbContext, roots: QueryBuilder, key: s
     // projection or apply the root LIMIT to the collection.
     for child in children {
         if keys.is_empty() { break }
-        let plan = ctx.get_command_plan(child.query)?
+        let query = child.query.clone()
+        let paged = per_parent && (query.limit.is_some() || query.offset.is_some())
+        if paged {
+            if query.order_by.is_empty() { fail ProviderError.new(.QueryTranslation,"Paged split collections require explicit ordering") }
+            query.limit = .None
+            query.offset = .None
+        }
+        let plan = ctx.get_command_plan(query)?
         let values: Vec<str> = []
         let reserved = Set.new<str>()
         for arg in plan.parameters {
@@ -68,7 +87,18 @@ pub fn DbContext.execute_split_query(ctx: DbContext, roots: QueryBuilder, key: s
         // Joins need not preserve the child ORDER BY. Capture its ordinal
         // before joining and restore it within each collection.
         let seq = "__blood_child_${std.sync.next_unique_id()}"
-        let sql = "SELECT p.ord, c.* FROM (SELECT row_number() OVER () AS ${seq}, src.* FROM (${plan.command_text}) src) c JOIN (VALUES ${std.text.join(values, ", ")}) p(ord,id) ON c.${quote_ident(child.foreign_key)}=p.id ORDER BY p.ord, c.${seq}"
+        // Apply the page after matching the actual parent rows. The
+        // ordinal preserves arbitrary projected order expressions and ties.
+        let qualify = ""
+        if paged {
+            let position = "row_number() OVER (PARTITION BY p.ord ORDER BY c.${seq})"
+            let skip = child.query.offset ?? 0u64
+            qualify = " QUALIFY ${position} > ${skip}"
+            if child.query.limit is .Some(take) {
+                qualify = "${qualify} AND ${position} <= (${skip}::HUGEINT + ${take}::HUGEINT)"
+            }
+        }
+        let sql = "SELECT p.ord, c.* FROM (SELECT row_number() OVER () AS ${seq}, src.* FROM (${plan.command_text}) src) c JOIN (VALUES ${std.text.join(values, ", ")}) p(ord,id) ON c.${quote_ident(child.foreign_key)}=p.id${qualify} ORDER BY p.ord, c.${seq}"
         let rows = ctx.sql_query_dynamic_command(sql, plan.parameters.view_of())?
         defer rows.close()
         let current = rows.next_row()?

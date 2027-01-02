@@ -117,5 +117,30 @@ priv fn write_cold_child(ctx: DbContext, cfg: TierRootConfig, ch: TierChildConfi
     }
     let sql = "SELECT n0.*, ${std.text.join(projection,", ")} FROM ${from_sql}"
     let _ = ctx.execute_sql("COPY (${sql}) TO ${quote_sql_str(dir)} (FORMAT PARQUET, ${writer}, PARTITION_BY (${std.text.join(names,", ")}))")?
-    verify_replay(ctx,source,"SELECT * FROM ${cold_child(ctx,cfg,gen,ch)?}")?
+}
+
+// All nodes must be present before checking any of them. Read the exact
+// paths pinned in the catalogue, then recheck their bytes before commit.
+// The source queries still see the original transaction snapshot.
+priv fn verify_candidate_rows(ctx: DbContext, cfg: TierRootConfig, gen: i64,
+    files: Vec<ArchiveFile>, roots: str, children: Vec<str>)
+    needs { duckdb.sys.DuckDbApi, std.Unsafe } fails { ProviderError } {
+    if gen == 0 { return }
+    let base = generation_dir(cfg.archive_base_uri,cfg.root_entity.name,gen)
+    for i in 0..(cfg.children.len()+1) {
+        let node = if i == 0 { "root" } else { "child_${cfg.children[i-1].entity.name}" }
+        let paths: Vec<str> = []
+        for file in files {
+            if file.relative_path.starts_with("${node}/") {
+                paths.push(quote_sql_str("${base}/${file.relative_path}"))
+            }
+        }
+        let projection = if i == 0 {
+            std.text.join([quote_ident(c.name) for c in cfg.root_entity.columns],", ")
+        } else { "*" }
+        let scan = "read_parquet([${std.text.join(paths,", ")}],hive_partitioning=false)"
+        let actual = "SELECT ${projection} FROM ${scan}"
+        if i == 0 { verify_replay(ctx,roots,actual)? }
+        else { verify_replay(ctx,children[i-1],actual)? }
+    }
 }

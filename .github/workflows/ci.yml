@@ -104,6 +104,7 @@ jobs:
           blood test --list --tag storage-parity
           blood test --list --tag release-regressions
           blood test --list --tag archive-guards
+          blood test --list --tag publication-safety
           blood test --list --tag object-storage
           cc -Wall -Wextra -Werror -pthread -fsyntax-only pkg/duckdb/sys/lake_hosts.c
 
@@ -111,7 +112,11 @@ jobs:
         run: blood test --show-output
 
       - name: Run full test suite under AddressSanitizer
-        run: blood test --asan --show-output
+        # This case reopens the database after each injected failure before
+        # testing reconciliation. Allow extra time only for it under ASan.
+        run: >-
+          blood test --asan --show-output --slowest 5
+          --timeout='duckdb.provider.archive failures restart cleanly and reconciliation preserves schema and shared children=120'
 
       - name: Check concurrent reservations, tracked writes and migrations against PostgreSQL and MinIO
         if: runner.os == 'Linux'
@@ -120,7 +125,7 @@ jobs:
           scripts/test-minio.sh distributed
           scripts/test-minio.sh distributed --asan
 
-      - name: Test archive catalogues, candidate markers, partitioned graphs and DuckLake against MinIO
+      - name: Test publication rollback, shared archive reopening, tiered graphs and DuckLake against MinIO
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: |
