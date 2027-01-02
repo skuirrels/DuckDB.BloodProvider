@@ -215,6 +215,9 @@ pub fn ensure_tiered_stores_created(
         if load_tier_control(ctx,cfg.root_entity.name)?.is_none() {
             fail ProviderError.new(.TierConflict,"Reader requires an existing archive")
         }
+        if !has_tier_view_definitions(ctx)? {
+            fail ProviderError.new(.TierConflict,"Reopen the archive writer to register its view definitions")
+        }
         require_tier_reader(ctx,cfg.resolved_view_name(),"root:${cfg.root_entity.name}")?
         for ch in cfg.children { require_tier_reader(ctx,tier_child_view(ch),tier_view_owner(cfg,ch))? }
         return
@@ -411,7 +414,10 @@ pub fn refresh_tiered_views(
     if gen_id > 0 && active_publication(ctx,cfg)?.is_none() {
         fail ProviderError.new(.TierConflict,"Cannot bind an archive view without publication evidence")
     }
-    let _ = ctx.execute_sql("CREATE TABLE IF NOT EXISTS __blood_tier_views(view_name VARCHAR PRIMARY KEY, owner VARCHAR NOT NULL)")?
+    let _ = ctx.execute_sql("CREATE TABLE IF NOT EXISTS __blood_tier_views(view_name VARCHAR PRIMARY KEY, owner VARCHAR NOT NULL, definition_hash VARCHAR)")?
+    if !has_tier_view_definitions(ctx)? {
+        let _ = ctx.execute_sql("ALTER TABLE __blood_tier_views ADD COLUMN definition_hash VARCHAR")?
+    }
     bind_archive_view(ctx,cfg.resolved_view_name(),"root:${cfg.root_entity.name}")?
     for ch in cfg.children { bind_archive_view(ctx,tier_child_view(ch),tier_view_owner(cfg,ch))? }
     let qview = quote_ident(cfg.resolved_view_name())
@@ -449,6 +455,7 @@ pub fn refresh_tiered_views(
         "CREATE OR REPLACE VIEW ${qview} AS /* blood_tier_contract:${hash} */ SELECT ${hot_proj} FROM ${qroot} UNION ALL SELECT ${cold_proj} FROM ${cold_root(ctx,cfg,gen_id)?}"
     }
     let _ = ctx.execute_sql(root_view_sql)?
+    refresh_tier_aliases(ctx,cfg.resolved_view_name(),"root:${cfg.root_entity.name}")?
 
     for ch in cfg.children {
         let ch_view_name = tier_child_view(ch)
@@ -478,7 +485,7 @@ pub fn refresh_tiered_views(
         if ch.shared_root_scope_column.is_some() {
             validate_hot_table(ctx,ch.entity)?
             refresh_shared_members(ctx,ch_view_name,ch.entity,[cfg.root_entity.name.clone()])?
-        }
+        } else { refresh_tier_aliases(ctx,ch_view_name,tier_view_owner(cfg,ch))? }
     }
 }
 
@@ -566,6 +573,7 @@ pub fn refresh_shared_child_tiered_view(
             if single != qview {
                 bind_archive_view(ctx,target,tier_view_owner(r,ch))?
                 let _ = ctx.execute_sql("CREATE OR REPLACE VIEW ${qview} AS SELECT * FROM ${single}")?
+                remember_tier_view(ctx,target)?
             }
             return
         }

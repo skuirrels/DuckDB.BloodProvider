@@ -113,10 +113,24 @@ priv fn refresh_shared_members(ctx: DbContext, target: str, entity: EntityMeta, 
     let members = execute_prepared_rows(ctx.connection(),
         "SELECT root_name FROM __blood_tier_members WHERE view_name=? ORDER BY root_name",[.Varchar(name.clone())])?
     let arms: Vec<str> = []
-    let projection = std.text.join([quote_ident(col.name) for col in entity.columns],", ")
+    // Preserve the public ordinal contract across peers with different
+    // model orders. Individual arms always project by column name.
+    let prior_columns = execute_prepared_rows(ctx.connection(),
+        "SELECT column_name FROM duckdb_columns() WHERE database_name=current_database() AND schema_name=current_schema() AND lower(table_name)=? ORDER BY column_index",
+        [.Varchar(name.clone())])?
+    let columns: Vec<str> = []
+    for row in prior_columns {
+        if row[0] is .Varchar(column) { columns.push(quote_ident(column)) }
+    }
+    if columns.is_empty() {
+        for col in entity.columns { columns.push(quote_ident(col.name)) }
+    }
+    if columns.len() != entity.columns.len() { fail ProviderError.new(.TierConflict,"Shared view projection changed") }
+    let projection = std.text.join(columns,", ")
     for row in members {
         let .Varchar(root) = row[0] else { fail ProviderError.new(.TierConflict,"Invalid shared view member") }
         arms.push("SELECT ${projection} FROM ${quote_ident(shared_arm_name(root,entity.name))}")
     }
     let _ = ctx.execute_sql("CREATE OR REPLACE VIEW ${quote_ident(target)} AS ${std.text.join(arms, " UNION ALL ")}")?
+    remember_tier_view(ctx,target)?
 }

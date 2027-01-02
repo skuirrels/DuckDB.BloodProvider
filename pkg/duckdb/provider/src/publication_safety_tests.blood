@@ -330,3 +330,64 @@ test "retention rejects a changed verified candidate before commit" {
         assert ctx.connection().query_scalar("SELECT count(*) FROM events_tiered")? is .Int64(3)
     }
 }
+
+@tag("publication-safety")
+test "reader aliases follow a writer publishing under another view name" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-02',10)")?
+        let writer = cfg.clone().with_tiered_view("other_view")
+        let _ = archive_tier(ctx,writer,"2025-02-01")?
+        ensure_tiered_stores_created(ctx,cfg.clone().as_read_only_view())?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM events_tiered")? is .Int64(1)
+        let _ = archive_tier(ctx,cfg,"2025-03-01")?
+        assert ctx.connection().query_scalar("SELECT count(*) FROM other_view")? is .Int64(1)
+    }
+}
+
+@tag("publication-safety")
+test "shared registration preserves the existing public projection order" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let a = history_config("orders",base.clone())
+        let b = history_config("returns",base.clone())
+        a.children[0].view_name = .Some("history")
+        b.children[0].view_name = .Some("history")
+        b.children[0].entity = EntityMeta.table("lines")
+            .with_column(ColumnDef.new("parent_id","INTEGER"))
+            .with_column(ColumnDef.new("id","INTEGER").as_primary_key())
+            .with_column(ColumnDef.new("kind","VARCHAR"))
+        ensure_tiered_stores_created(ctx,a)?
+        let _ = ctx.execute_sql("INSERT INTO orders VALUES (1,'2025-01-02')")?
+        let _ = ctx.execute_sql("INSERT INTO lines VALUES (77,1,'orders')")?
+        ensure_tiered_stores_created(ctx,b)?
+        assert ctx.connection().query_scalar("SELECT * FROM history")? is .Int32(77)
+    }
+}
+
+@tag("publication-safety")
+test "read-only registrations reject a replaced archive view" {
+    provide { std.sys.Host, std.Unsafe, duckdb.driver.DuckDbRuntime, DbDiagnostics.Noop, TierFailureHook.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("archive_guard_")?
+        defer dir.close()?
+        let ctx = DbContext.open(ProviderOptions.in_memory())?
+        defer ctx.close()
+        let base = dir.join("cold")?
+        let cfg = archive_events("id",base)
+        ensure_tiered_stores_created(ctx,cfg)?
+        let _ = ctx.execute_sql("INSERT INTO events VALUES (1,'2025-01-02',10)")?
+        let _ = archive_tier(ctx,cfg,"2025-02-01")?
+        let _ = ctx.execute_sql("CREATE OR REPLACE VIEW events_tiered AS SELECT * FROM events")?
+        assert (try ensure_tiered_stores_created(ctx,cfg.clone().as_read_only_view())).is_err()
+    }
+}
